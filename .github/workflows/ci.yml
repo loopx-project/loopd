@@ -51,18 +51,20 @@ jobs:
           cache: npm
       - uses: actions/setup-go@v5
         with:
-          go-version-file: cmd/loopctl/go.mod
+          go-version-file: cmd/loop-runner/go.mod
           cache: false
       - name: Install Node toolchain dependencies
         run: npm ci
-      - name: Compile pre-compiled loopd daemon and static loopctl
+      - name: Compile pre-compiled loopd daemon, static loopctl, and loop-runner
         shell: bash
         run: |
           set -euo pipefail
           npx tsc -p loopd/tsconfig.json
           mkdir -p bin
           (cd cmd/loopctl && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../../bin/loopctl .)
+          (cd cmd/loop-runner && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../../bin/loop-runner .)
           test -x bin/loopctl
+          test -x bin/loop-runner
       - name: Run loopd unit tests and DST invariant/crash suite
         shell: bash
         run: |

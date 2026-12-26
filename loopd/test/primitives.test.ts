@@ -75,11 +75,11 @@ async function expectLoopdError(
   }
 }
 
-test("router registers all 33 core methods, validates args, and maps errors cleanly", async () => {
+test("router registers all 38 core methods, validates args, and maps errors cleanly", async () => {
   const { router, db } = createTestEnv();
   try {
-    assert.equal(PRIMITIVE_METHODS.length, 33);
-    assert.equal(router.methods.length, 33);
+    assert.equal(PRIMITIVE_METHODS.length, 38);
+    assert.equal(router.methods.length, 38);
     for (const m of PRIMITIVE_METHODS) {
       assert.equal(router.has(m), true, `missing method ${m}`);
     }
@@ -98,7 +98,7 @@ test("router registers all 33 core methods, validates args, and maps errors clea
 test("static hygiene: zero forbidden external lock or locale-collation tokens in loopd/src/primitives", () => {
   const primDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/primitives");
   const files = fs.readdirSync(primDir).filter((f) => f.endsWith(".ts"));
-  assert.equal(files.length, 12);
+  assert.equal(files.length, 13);
   const banned = [
     "withFileMutation" + "Lock",
     "fl" + "ock",

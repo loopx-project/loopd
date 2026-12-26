@@ -19,7 +19,7 @@ function makeTempDir(prefix = "loopd-storage-test-"): string {
 }
 
 describe("loopd/storage WAL Group Commit Engine", () => {
-  it("activates SQLite WAL + required PRAGMAs and initializes all 12 primitive tables", async () => {
+  it("activates SQLite WAL + required PRAGMAs and initializes all 14 primitive tables", async () => {
     const dir = makeTempDir();
     const dbPath = join(dir, "nested", "loopd.sqlite");
     const engine = new WalEngine(dbPath, { readPoolSize: 4 });
@@ -196,6 +196,32 @@ describe("loopd/storage WAL Group Commit Engine", () => {
           "effect_id",
           "request_digest",
           "response_json",
+          "created_at_ms",
+        ],
+        board_members: [
+          "goal_id",
+          "agent_id",
+          "role",
+          "state",
+          "channels_json",
+          "parked_since_seq",
+          "mentions_only",
+          "last_read_seq",
+          "last_post_seq",
+          "updated_at_ms",
+        ],
+        board_messages: [
+          "seq",
+          "goal_id",
+          "channel",
+          "sender",
+          "mentions_json",
+          "kind",
+          "refs_json",
+          "artifacts_json",
+          "visibility",
+          "body",
+          "effect_id",
           "created_at_ms",
         ],
       };
@@ -559,14 +585,20 @@ describe("loopd/storage WAL Group Commit Engine", () => {
         db.prepare(
           "INSERT INTO idempotency_receipts (effect_id, request_digest, response_json, created_at_ms) VALUES (?, ?, ?, ?)",
         ).run("eff-turn-1", sha256Hex("turn-1"), '{"ok":true}', now);
-        return "all-12-tables";
+        db.prepare(
+          "INSERT INTO board_members (goal_id, agent_id, role, state, channels_json, parked_since_seq, mentions_only, last_read_seq, last_post_seq, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ).run("g1", "agent-a", "worker", "working", '["main"]', null, 1, 0, 1, now);
+        db.prepare(
+          "INSERT INTO board_messages (goal_id, channel, sender, mentions_json, kind, refs_json, artifacts_json, visibility, body, effect_id, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ).run("g1", "main", "agent-a", '["all"]', "update", "[]", "[]", "public", "hello", "eff-msg-1", now);
+        return "all-14-tables";
       }),
     ];
 
     // Close immediately without awaiting timer; close() must flush and checkpoint cleanly.
     await Promise.all([engine1.close(), engine1.close()]);
     const results = await Promise.all(pendingWrites);
-    assert.deepEqual(results, ["all-12-tables"]);
+    assert.deepEqual(results, ["all-14-tables"]);
     assert.equal(engine1.isClosed, true);
 
     // Closed engine rejects new writes and throws on reads.

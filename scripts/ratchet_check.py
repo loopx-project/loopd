@@ -23,6 +23,13 @@ LOCK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 LOCALE_COMPARE_RE = re.compile(r"(?:\?\.|\.)\s*localeCompare\b")
 HARD_KERNEL_CAP_LOC = 8000
+HARD_TOTAL_CAP_LOC = 32000
+HARD_TOTAL_CAP_BYTES = 1572864
+MILESTONE_HARD_CAPS = {
+    "max_loopd_core_loc": ("HARD_KERNEL_CAP_LOC", HARD_KERNEL_CAP_LOC),
+    "max_total_loc": ("HARD_TOTAL_CAP_LOC", HARD_TOTAL_CAP_LOC),
+    "max_total_bytes": ("HARD_TOTAL_CAP_BYTES", HARD_TOTAL_CAP_BYTES),
+}
 EVAL_SUITE_PREFIXES = ("tests/long_horizon/", "benchmarks/")
 HARD_EVAL_SUITE_CAP_LOC = 5000
 HARD_EVAL_SUITE_CAP_BYTES = 262144
@@ -184,7 +191,7 @@ def scan_repo(repo: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[dic
         violations.append({"check": "kernel_milestone", "value": milestone_str,
                            "message": f"invalid kernel_milestone '{milestone_str}': expected 'v<major>.<minor>'"})
     for key, actual, hard_cap in (
-        ("max_total_loc", total_loc, None),
+        ("max_total_loc", total_loc, HARD_TOTAL_CAP_LOC),
         ("max_loopd_core_loc", loopd_loc, HARD_KERNEL_CAP_LOC),
         ("max_eval_suite_loc", eval_suite_loc, HARD_EVAL_SUITE_CAP_LOC),
     ):
@@ -193,14 +200,14 @@ def scan_repo(repo: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[dic
             continue
         ceiling = int(cfg[key])
         if hard_cap is not None and ceiling > hard_cap:
-            chk = "kernel_hard_cap" if key == "max_loopd_core_loc" else "eval_suite_hard_cap"
+            chk = "kernel_hard_cap" if key == "max_loopd_core_loc" else ("total_hard_cap" if key == "max_total_loc" else "eval_suite_hard_cap")
             violations.append({"check": chk, "key": key, "ceiling": ceiling, "hard_cap": hard_cap,
                                "message": f"{key} ceiling {ceiling} exceeds hard cap ({hard_cap})"})
         if actual > ceiling:
             violations.append({"check": "loc_ceiling", "key": key, "actual": actual, "max": ceiling,
                                "message": f"{key} exceeded: {actual} > {ceiling}"})
     for key, actual, hard_cap in (
-        ("max_total_bytes", total_bytes, None),
+        ("max_total_bytes", total_bytes, HARD_TOTAL_CAP_BYTES),
         ("max_eval_suite_bytes", eval_suite_bytes, HARD_EVAL_SUITE_CAP_BYTES),
     ):
         if key not in cfg:
@@ -209,7 +216,8 @@ def scan_repo(repo: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[dic
             continue
         max_bytes = int(cfg[key])
         if hard_cap is not None and max_bytes > hard_cap:
-            violations.append({"check": "eval_suite_hard_cap", "key": key, "ceiling": max_bytes, "hard_cap": hard_cap,
+            chk = "total_hard_cap" if key == "max_total_bytes" else "eval_suite_hard_cap"
+            violations.append({"check": chk, "key": key, "ceiling": max_bytes, "hard_cap": hard_cap,
                                "message": f"{key} ceiling {max_bytes} B exceeds hard cap ({hard_cap} B)"})
         if actual > max_bytes:
             violations.append({"check": "bytes_ceiling", "key": key, "actual": actual, "max": max_bytes,
@@ -260,11 +268,12 @@ def check_base_ref(repo: Path, cfg_rel: str, cfg: dict[str, Any], base_ref: str,
                                "message": f"refusing removal of ceiling key {k} (base={base_cfg[k]})"})
             continue
         base_val, head_val = int(base_cfg[k]), int(cfg[k])
-        if k == "max_loopd_core_loc" and milestone_advanced:
-            if head_val > HARD_KERNEL_CAP_LOC:
+        if k in MILESTONE_HARD_CAPS and milestone_advanced:
+            cap_name, hard_cap = MILESTONE_HARD_CAPS[k]
+            if head_val > hard_cap:
                 violations.append({"check": "ratchet_monotonicity", "key": k, "base": base_val, "current": head_val,
-                                   "hard_cap": HARD_KERNEL_CAP_LOC,
-                                   "message": f"refusing milestone ceiling increase on {k} ({base_ms_str} -> {head_ms_str}): {head_val} exceeds HARD_KERNEL_CAP_LOC ({HARD_KERNEL_CAP_LOC})"})
+                                   "hard_cap": hard_cap,
+                                   "message": f"refusing milestone ceiling increase on {k} ({base_ms_str} -> {head_ms_str}): {head_val} exceeds {cap_name} ({hard_cap})"})
             continue
         if head_val > base_val:
             violations.append({"check": "ratchet_monotonicity", "key": k, "base": base_val, "current": head_val,
@@ -329,6 +338,8 @@ def main(argv: list[str] | None = None) -> int:
         "passed": not violations, "dry_run": args.dry_run,
         "mode": "readme-only" if args.check_readme else "full",
         "kernel_milestone": milestone_str, "hard_kernel_cap_loc": HARD_KERNEL_CAP_LOC,
+        "hard_total_cap_loc": HARD_TOTAL_CAP_LOC,
+        "hard_total_cap_bytes": HARD_TOTAL_CAP_BYTES,
         "hard_eval_suite_cap_loc": HARD_EVAL_SUITE_CAP_LOC,
         "hard_eval_suite_cap_bytes": HARD_EVAL_SUITE_CAP_BYTES,
         "metrics": metrics, "ceilings": {k: int(cfg[k]) for k in MONOTONIC_KEYS if k in cfg},

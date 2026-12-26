@@ -7,7 +7,11 @@ export interface StorageBackend {
   enqueueWrite<T>(fn: (db: DatabaseSync) => T): Promise<T>;
   read<T>(fn: (db: DatabaseSync) => T): T;
   stats(): Record<string, unknown>;
-  subscribeCommit?(listener: (maxSeq: number) => void, onClose?: () => void, shouldNotify?: () => boolean): () => void;
+  recordCommitNotice?(notice: unknown): void;
+  subscribeCommit?(
+    listener: (maxSeq: number, notices?: readonly unknown[]) => void, onClose?: () => void,
+    options?: (() => boolean) | { shouldNotify?: (notices: readonly unknown[]) => boolean; needsLedgerSeq?: () => boolean },
+  ): () => void;
 }
 
 const STMT_CACHE = new WeakMap<DatabaseSync, Map<string, StatementSync>>();
@@ -43,6 +47,13 @@ export const GATE_KINDS: readonly GateKind[] = ["automated", "human"] as const;
 
 export type HumanDecision = "approve" | "reject" | "redirect";
 export const HUMAN_DECISIONS: readonly HumanDecision[] = ["approve", "reject", "redirect"] as const;
+
+export type BoardMemberState = "working" | "waiting" | "stopped" | "killed";
+export const BOARD_MEMBER_STATES: readonly BoardMemberState[] = ["working", "waiting", "stopped", "killed"] as const;
+export type BoardMessageKind = "brief" | "update" | "review" | "blocker" | "handoff" | "done" | "decision";
+export const BOARD_MESSAGE_KINDS: readonly BoardMessageKind[] = ["brief", "update", "review", "blocker", "handoff", "done", "decision"] as const;
+export type BoardVisibility = "public" | "agent_only" | "quiet_for_people";
+export const BOARD_VISIBILITIES: readonly BoardVisibility[] = ["public", "agent_only", "quiet_for_people"] as const;
 
 export type BudgetReservationStatus = "active" | "settled" | "released";
 
@@ -138,25 +149,36 @@ export interface VerifierEvaluationRecord {
   missing_gates: string[]; failed_gates: string[]; gates: VerifierGateEvaluation[];
 }
 
-export interface WatchParams {
-  goal_id?: string | null;
-  after_seq: number;
-  timeout_ms: number;
-  kinds?: readonly string[];
-  limit: number;
+export interface BoardMemberRecord {
+  goal_id: string; agent_id: string; role: string; state: BoardMemberState;
+  channels: string[]; parked_since_seq: number | null; mentions_only: boolean;
+  last_read_seq: number; last_post_seq: number; updated_at_ms: number;
 }
-
-export interface WatchResult {
-  events: LedgerEventRecord[];
-  next_seq: number | null;
-  timed_out: boolean;
+export interface BoardMessageRecord {
+  seq: number; goal_id: string; channel: string; sender: string; mentions: string[];
+  kind: BoardMessageKind; refs: number[]; artifacts: string[]; visibility: BoardVisibility;
+  body: string; body_cut?: boolean; effect_id: string | null; created_at_ms: number;
 }
-
+export interface BoardCommitNotice {
+  type: "board.posted"; seq: number; goal_id: string; channel: string; sender: string; mentions: readonly string[];
+}
+export interface BoardWatchParams {
+  goal_id: string; agent_id: string; channels: readonly string[]; after_seq: number;
+  mentions_only: boolean; timeout_ms: number; limit: number;
+}
+export interface BoardWatchResult { messages: BoardMessageRecord[]; head_seq: number; timed_out: boolean; }
+export interface WatchParams { goal_id?: string | null; after_seq: number; timeout_ms: number; kinds?: readonly string[]; limit: number; }
+export interface WatchResult { events: LedgerEventRecord[]; next_seq: number | null; timed_out: boolean; }
 export interface WatchHub {
-  readonly activeCount: number;
-  readonly maxWaiters: number;
+  readonly activeCount: number; readonly maxWaiters: number;
+  readonly ledgerWaiterCount?: number; readonly boardWaiterCount?: number; readonly isAborted?: boolean;
   watch(params: WatchParams, readFn: () => LedgerEventRecord[]): Promise<WatchResult>;
+  watchBoard(
+    params: BoardWatchParams, readFn: () => BoardMessageRecord[],
+    onPark?: () => void, onWake?: () => void, getHeadSeq?: () => number,
+  ): Promise<BoardWatchResult>;
   notifyCommit(maxSeq: number): void;
+  notifyBoardCommit(events: readonly BoardCommitNotice[]): void;
   abortAll(reason?: string): void;
 }
 

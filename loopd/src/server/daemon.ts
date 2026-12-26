@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { LedgerWatchHub, createPrimitivesRouter } from "../primitives/index.ts";
+import { LedgerWatchHub, bindWatchHubToStorage, createPrimitivesRouter } from "../primitives/index.ts";
 import { SCHEMA_VERSION, WalEngine } from "../storage/index.ts";
 import { defaultSocketPath } from "./cli_fallback.ts";
 import { UdsServer, type RpcDispatcher } from "./uds_server.ts";
@@ -190,11 +190,7 @@ export async function startDaemon(config: DaemonConfig): Promise<RunningDaemon> 
   });
 
   const watchHub = new LedgerWatchHub();
-  const unsubscribeCommit = wal.subscribeCommit(
-    (maxSeq) => watchHub.notifyCommit(maxSeq),
-    () => watchHub.abortAll("Storage engine closed"),
-    () => watchHub.activeCount > 0,
-  );
+  const unsubscribeCommit = bindWatchHubToStorage(wal, watchHub);
 
   const router = createPrimitivesRouter(wal, Date.now, { watchHub });
   const dispatch = adaptRouterDispatcher(router);

@@ -18,9 +18,10 @@ import (
 
 type Config struct {
 	Socket, GoalID, Owner, Adapter, CmdTemplate, Repo, Workdir string
-	NoWorktree, Once, DryRun                                   bool
+	Channel, Role, NotifyOnDone                                string
+	NoWorktree, Once, DryRun, Board                            bool
 	LeaseTTLMs, WatchTimeoutMs                                 int64
-	ReserveUnits, MaxTasks                                     int
+	ReserveUnits, MaxTasks, MaxHops                            int
 	KillGrace                                                  time.Duration
 }
 type Runner struct {
@@ -36,7 +37,11 @@ type rpcResp struct {
 	Goal, Lease, Turn idSt
 	Tasks             []Task
 	Admitted          *bool
-	NextSeq           *int64 `json:"next_seq"`
+	NextSeq           *int64         `json:"next_seq"`
+	CursorSeq         int64          `json:"cursor_seq"`
+	HeadSeq           int64          `json:"head_seq"`
+	TimedOut          bool           `json:"timed_out"`
+	Messages          []BoardMessage `json:"messages"`
 }
 
 func main() {
@@ -56,6 +61,11 @@ func main() {
 	flag.BoolVar(&cfg.Once, "once", false, "run at most 1 ready task then exit")
 	flag.IntVar(&cfg.MaxTasks, "max-tasks", 0, "max tasks to run (0 = unlimited)")
 	flag.BoolVar(&cfg.DryRun, "dry-run", false, "print ready task without mutating loopd")
+	flag.BoolVar(&cfg.Board, "board", false, "enable opt-in board perception, registration, and posting")
+	flag.StringVar(&cfg.Channel, "channel", "main", "board channel name")
+	flag.StringVar(&cfg.Role, "role", "worker", "board member role")
+	flag.StringVar(&cfg.NotifyOnDone, "notify-on-done", "", "comma-separated board mention targets on task settle")
+	flag.IntVar(&cfg.MaxHops, "max-hops", 3, "max consecutive no-progress board-triggered rounds before escalating")
 	flag.Parse()
 	sock, err := ResolveSocket(cfg.Socket)
 	if cfg.GoalID == "" || err != nil {
@@ -81,7 +91,14 @@ func skipCode(err error, codes string) error {
 	return err
 }
 func (r *Runner) Run(ctx context.Context) error {
+	if r.Cfg.Board && !r.Cfg.DryRun {
+		if err := r.boardRegister(ctx, "working"); err != nil {
+			return skipCode(err, "")
+		}
+		defer func() { _ = r.boardRegister(context.Background(), "stopped") }()
+	}
 	var afterSeq int64
+	bs := &boardState{}
 	for ran := 0; ctx.Err() == nil; {
 		g, err := r.rpc(ctx, 0, "goal.get", M{"id": r.Cfg.GoalID})
 		if err != nil || strings.Contains("|completed|failed|canceled|", "|"+g.Goal.Status+"|") {
@@ -95,16 +112,21 @@ func (r *Runner) Run(ctx context.Context) error {
 			return err
 		}
 		acted := false
+		bs.prog, bs.unread = false, false
 		for _, task := range tl.Tasks {
-			if ok, err := r.runTask(ctx, task); err != nil {
+			if ok, err := r.runTask(ctx, task, bs); err != nil {
 				return err
 			} else if ok {
 				acted, ran = true, ran+1
 				break
 			}
 		}
-		if r.Cfg.Once || (r.Cfg.MaxTasks > 0 && ran >= r.Cfg.MaxTasks) {
+		if (r.Cfg.Board && r.boardCheckHops(acted, bs)) || r.Cfg.Once || (r.Cfg.MaxTasks > 0 && ran >= r.Cfg.MaxTasks) {
 			return nil
+		} else if !acted && r.Cfg.Board {
+			if err := r.boardWatch(ctx, bs); err != nil {
+				return err
+			}
 		} else if !acted {
 			if w, err := r.rpc(ctx, time.Duration(r.Cfg.WatchTimeoutMs)*time.Millisecond+10*time.Second, "turn.watch", M{"goal_id": r.Cfg.GoalID, "after_seq": afterSeq, "timeout_ms": r.Cfg.WatchTimeoutMs}); err != nil {
 				return skipCode(err, "|UNAVAILABLE|")
@@ -115,7 +137,7 @@ func (r *Runner) Run(ctx context.Context) error {
 	}
 	return nil
 }
-func (r *Runner) runTask(ctx context.Context, task Task) (bool, error) {
+func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState) (bool, error) {
 	resKey, ttl, leaseStart := "task:"+task.ID, cmp.Or(time.Duration(r.Cfg.LeaseTTLMs)*time.Millisecond, 60*time.Second), time.Now()
 	lr, err := r.rpc(ctx, 0, "lease.acquire", M{"resource_key": resKey, "owner": r.Cfg.Owner, "ttl_ms": ttl.Milliseconds()})
 	if err != nil {
@@ -147,6 +169,10 @@ func (r *Runner) runTask(ctx context.Context, task Task) (bool, error) {
 		return false, err
 	}
 	turnID = cmp.Or(br.Turn.ID, turnID)
+	snap, boardHeader := BoardSnapshot{}, ""
+	if r.Cfg.Board && r.Client.Call(ctx, 0, "board.snapshot", M{"goal_id": r.Cfg.GoalID, "agent_id": r.Cfg.Owner, "channel": cmp.Or(r.Cfg.Channel, "main"), "message_limit": 20, "max_bytes": 16384}, &snap) == nil {
+		boardHeader, bs.unread = FormatStatePanel(snap), len(snap.UnreadMessages) > 0
+	}
 	execCtx, cancelExec := context.WithCancel(ctx)
 	defer cancelExec()
 	hbCtx, stopHB := context.WithCancel(ctx)
@@ -185,6 +211,13 @@ func (r *Runner) runTask(ctx context.Context, task Task) (bool, error) {
 	} else {
 		defer cleanup()
 		env := append(os.Environ(), "LOOP_GOAL_ID="+r.Cfg.GoalID, "LOOP_TASK_ID="+task.ID, "LOOP_TASK_TITLE="+task.Title)
+		if r.Cfg.Board {
+			env = append(env, "LOOP_AGENT_ID="+r.Cfg.Owner, "LOOP_BOARD_CHANNEL="+cmp.Or(r.Cfg.Channel, "main"))
+			if boardHeader != "" {
+				prompt = boardHeader + "\n" + prompt
+				r.boardAdvance(execCtx, snap.UnreadMessages, bs)
+			}
+		}
 		out = ClassifyOutcome(RunProcess(execCtx, argv, ProcOpts{Dir: dir, Stdin: prompt, Env: env, KillGrace: r.Cfg.KillGrace}))
 	}
 	stopHB()
@@ -204,7 +237,8 @@ func (r *Runner) runTask(ctx context.Context, task Task) (bool, error) {
 			return true, err
 		}
 	}
-	sp := M{"turn_id": turnID, "effect_id": "settle-" + turnID, "status": out.Status, "progress": out.Status == "completed" || out.Status == "handover", "fencing_token": tok, "result": resObj}
+	bs.prog = out.Status == "completed" || out.Status == "handover"
+	sp := M{"turn_id": turnID, "effect_id": "settle-" + turnID, "status": out.Status, "progress": bs.prog, "fencing_token": tok, "result": resObj}
 	if out.FailureClass != "" {
 		sp["failure_class"] = out.FailureClass
 	}
@@ -226,5 +260,8 @@ func (r *Runner) runTask(ctx context.Context, task Task) (bool, error) {
 	}
 	err = call(method, tp)
 	_ = call("lease.release", leaseRef)
+	if r.Cfg.Board && err == nil {
+		r.boardPostOutcome(task.ID, turnID, out)
+	}
 	return true, err
 }

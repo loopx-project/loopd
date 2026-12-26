@@ -1,11 +1,12 @@
 import type { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 2 as const;
+export const SCHEMA_VERSION = 3 as const;
 
 export const SCHEMA_TABLES = [
   "goals", "tasks", "task_deps", "leases", "turns", "ledger_events",
   "budgets", "budget_entries", "budget_reservations",
   "verifier_gates", "verifier_results", "idempotency_receipts",
+  "board_members", "board_messages",
 ] as const;
 
 export type SchemaTableName = (typeof SCHEMA_TABLES)[number];
@@ -20,6 +21,24 @@ CREATE TABLE IF NOT EXISTS budget_reservations (
   request_digest TEXT NOT NULL,
   created_at_ms INTEGER NOT NULL,
   resolved_at_ms INTEGER
+);
+`;
+
+const BOARD_TABLES_DDL = `
+CREATE TABLE IF NOT EXISTS board_members (
+  goal_id TEXT NOT NULL, agent_id TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'worker',
+  state TEXT NOT NULL DEFAULT 'working' CHECK(state IN ('working','waiting','stopped','killed')),
+  channels_json TEXT NOT NULL DEFAULT '["main"]', parked_since_seq INTEGER,
+  mentions_only INTEGER NOT NULL DEFAULT 1, last_read_seq INTEGER NOT NULL DEFAULT 0,
+  last_post_seq INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL, PRIMARY KEY (goal_id, agent_id)
+);
+CREATE TABLE IF NOT EXISTS board_messages (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT, goal_id TEXT NOT NULL, channel TEXT NOT NULL DEFAULT 'main',
+  sender TEXT NOT NULL, mentions_json TEXT NOT NULL DEFAULT '[]',
+  kind TEXT NOT NULL DEFAULT 'update' CHECK(kind IN ('brief','update','review','blocker','handoff','done','decision')),
+  refs_json TEXT NOT NULL DEFAULT '[]', artifacts_json TEXT NOT NULL DEFAULT '[]',
+  visibility TEXT NOT NULL DEFAULT 'public' CHECK(visibility IN ('public','agent_only','quiet_for_people')),
+  body TEXT NOT NULL CHECK(length(CAST(body AS BLOB)) <= 65536), effect_id TEXT, created_at_ms INTEGER NOT NULL
 );
 `;
 
@@ -147,7 +166,7 @@ CREATE TABLE IF NOT EXISTS idempotency_receipts (
   response_json TEXT NOT NULL,
   created_at_ms INTEGER NOT NULL
 );
-`;
+${BOARD_TABLES_DDL}`;
 
 const V2_INDEXES_DDL = `
 CREATE UNIQUE INDEX IF NOT EXISTS idx_verifier_results_effect_id ON verifier_results (effect_id) WHERE effect_id IS NOT NULL;
@@ -155,6 +174,13 @@ CREATE INDEX IF NOT EXISTS idx_budget_reservations_turn_status ON budget_reserva
 CREATE INDEX IF NOT EXISTS idx_budget_reservations_goal_status ON budget_reservations (goal_id, status);
 CREATE INDEX IF NOT EXISTS idx_tasks_goal_ready ON tasks (goal_id, status, not_before_ms);
 CREATE INDEX IF NOT EXISTS idx_verifier_gates_task ON verifier_gates (task_id);
+`;
+
+const V3_INDEXES_DDL = `
+CREATE INDEX IF NOT EXISTS idx_board_messages_goal_channel_seq ON board_messages (goal_id, channel, seq);
+CREATE INDEX IF NOT EXISTS idx_board_messages_goal_seq ON board_messages (goal_id, seq);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_board_messages_effect_id ON board_messages (effect_id) WHERE effect_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_board_members_goal_state ON board_members (goal_id, state);
 `;
 
 const SCHEMA_INDEXES_DDL = `
@@ -173,7 +199,7 @@ CREATE INDEX IF NOT EXISTS idx_budget_entries_replan ON budget_entries (replan_i
 CREATE INDEX IF NOT EXISTS idx_verifier_gates_goal ON verifier_gates (goal_id, required);
 CREATE INDEX IF NOT EXISTS idx_verifier_results_gate_created ON verifier_results (gate_id, created_at_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_verifier_results_goal_created ON verifier_results (goal_id, created_at_ms DESC);
-${V2_INDEXES_DDL}`;
+${V2_INDEXES_DDL}${V3_INDEXES_DDL}`;
 
 export const SCHEMA_DDL = `${SCHEMA_TABLES_DDL}${SCHEMA_INDEXES_DDL}`;
 
@@ -206,9 +232,10 @@ const V2_COLUMN_MIGRATIONS: ReadonlyArray<readonly [string, ReadonlyArray<readon
   ]],
 ];
 
-/** Idempotently upgrades a v0.1 database in-place to Schema v2 without data loss. */
+/** Idempotently upgrades a v0.1/v0.2 database in-place to Schema v3 without data loss. */
 export function migrateSchema(db: DatabaseSync): void {
   db.exec(BUDGET_RESERVATIONS_DDL);
+  db.exec(BOARD_TABLES_DDL);
   for (const [table, columns] of V2_COLUMN_MIGRATIONS) {
     const infoRows = db.prepare(`PRAGMA table_info(${table})`).all() as unknown as Array<{ name: string }>;
     if (infoRows.length === 0) continue;
@@ -221,9 +248,10 @@ export function migrateSchema(db: DatabaseSync): void {
     db.exec("UPDATE turns SET status = 'running' WHERE status = 'active';");
   }
   db.exec(V2_INDEXES_DDL);
+  db.exec(V3_INDEXES_DDL);
 }
 
-/** Idempotently initializes all 12 tables, v1->v2 migrations, and secondary indexes. */
+/** Idempotently initializes all 14 tables, v1/v2->v3 migrations, and secondary indexes. */
 export function initSchema(db: DatabaseSync): void {
   db.exec(SCHEMA_TABLES_DDL);
   migrateSchema(db);

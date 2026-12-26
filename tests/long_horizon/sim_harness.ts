@@ -157,7 +157,7 @@ export class LiveLoopd {
         const probe = await UdsRpcClient.connect(this.socketPath);
         try {
           const h = await probe.callOk("system.health");
-          if (h.status === "ok" && Number(h.pid) === child.pid && Number(h.schema_version) === 2) return;
+          if (h.status === "ok" && Number(h.pid) === child.pid && Number(h.schema_version) >= 2) return;
         } finally { probe.close(); }
       } catch { await sleep(20); }
     }

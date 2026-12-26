@@ -1339,6 +1339,12 @@ func TestV02ValidationErrorsAndHelp(t *testing.T) {
 		{"budget", "release", "--help"},
 		{"verify", "decide", "--help"},
 		{"verify", "register", "--help"},
+		{"board", "--help"},
+		{"board", "register", "--help"},
+		{"board", "post", "--help"},
+		{"board", "read", "--help"},
+		{"board", "wait", "--help"},
+		{"board", "snapshot", "--help"},
 	}
 	for _, argv := range helpInvocations {
 		code, stdout, stderr := runCLI(argv, "")
@@ -1346,4 +1352,295 @@ func TestV02ValidationErrorsAndHelp(t *testing.T) {
 			t.Fatalf("help argv=%v failed: code=%d stdout=%q stderr=%q", argv, code, stdout, stderr)
 		}
 	}
+}
+
+func TestV03BoardSubcommandsAndValidation(t *testing.T) {
+	srv := startTestUDSServer(t, func(req recordedReq) ([]byte, time.Duration, bool) {
+		return okFrame(req.ID, map[string]any{
+			"echo_method": req.Method,
+			"echo_params": req.Params,
+		}), 0, false
+	})
+
+	cases := []struct {
+		name         string
+		args         []string
+		wantMethod   string
+		expectParams map[string]any
+		absentParams []string
+	}{
+		{
+			name: "board register full flags",
+			args: []string{
+				"--socket", srv.socketPath, "board", "register",
+				"--goal", "g1", "--agent", "worker-1",
+				"--role", "reviewer", "--state", "working",
+				"--channels", "main,backend", "--mentions-only=false",
+			},
+			wantMethod: "board.register",
+			expectParams: map[string]any{
+				"goal_id":       "g1",
+				"agent_id":      "worker-1",
+				"role":          "reviewer",
+				"state":         "working",
+				"channels":      []any{"main", "backend"},
+				"mentions_only": false,
+			},
+		},
+		{
+			name:       "board register minimal defaults",
+			args:       []string{"--socket", srv.socketPath, "board", "register", "--goal", "g1", "--agent", "w2"},
+			wantMethod: "board.register",
+			expectParams: map[string]any{
+				"goal_id":  "g1",
+				"agent_id": "w2",
+			},
+			absentParams: []string{"role", "state", "channels", "mentions_only"},
+		},
+		{
+			name: "board post all flags with positional body",
+			args: []string{
+				"--socket", srv.socketPath, "board", "post",
+				"--goal", "g1", "--sender", "worker-1",
+				"--channel", "backend", "--mention", "reviewer,coordinator",
+				"--kind", "handoff", "--refs", "12,15",
+				"--artifact", "artifact://sha256/abc (report.md, 4KB)",
+				"--artifact", "logs/build.txt",
+				"--visibility", "agent_only",
+				"--if-channel-seq", "15",
+				"--effect-id", "eff-post-1",
+				"--strict-mentions=false",
+				"PR ready for review",
+			},
+			wantMethod: "board.post",
+			expectParams: map[string]any{
+				"goal_id":         "g1",
+				"sender":          "worker-1",
+				"channel":         "backend",
+				"mentions":        []any{"reviewer", "coordinator"},
+				"kind":            "handoff",
+				"refs":            []any{float64(12), float64(15)},
+				"artifacts":       []any{"artifact://sha256/abc (report.md, 4KB)", "logs/build.txt"},
+				"visibility":      "agent_only",
+				"if_channel_seq":  float64(15),
+				"effect_id":       "eff-post-1",
+				"strict_mentions": false,
+				"body":            "PR ready for review",
+			},
+		},
+		{
+			name:       "board post minimal with --body",
+			args:       []string{"--socket", srv.socketPath, "board", "post", "--goal", "g1", "--sender", "w1", "--body", "all green"},
+			wantMethod: "board.post",
+			expectParams: map[string]any{
+				"goal_id": "g1",
+				"sender":  "w1",
+				"body":    "all green",
+			},
+			absentParams: []string{"channel", "mentions", "kind", "refs", "artifacts", "visibility", "if_channel_seq", "effect_id", "strict_mentions"},
+		},
+		{
+			name: "board read incremental with advance-cursor",
+			args: []string{
+				"--socket", srv.socketPath, "board", "read",
+				"--goal", "g1", "--agent", "worker-1",
+				"--channel", "main", "--after-seq", "10",
+				"--kinds", "done,blocker", "--limit", "25",
+				"--max-bytes", "8192", "--advance-cursor",
+			},
+			wantMethod: "board.read",
+			expectParams: map[string]any{
+				"goal_id":        "g1",
+				"agent_id":       "worker-1",
+				"channel":        "main",
+				"after_seq":      float64(10),
+				"kinds":          []any{"done", "blocker"},
+				"limit":          float64(25),
+				"max_bytes":      float64(8192),
+				"advance_cursor": true,
+			},
+			absentParams: []string{"seqs"},
+		},
+		{
+			name: "board read point citation seqs",
+			args: []string{
+				"--socket", srv.socketPath, "board", "read",
+				"--goal", "g1", "--seqs", "12,15",
+			},
+			wantMethod: "board.read",
+			expectParams: map[string]any{
+				"goal_id": "g1",
+				"seqs":    []any{float64(12), float64(15)},
+			},
+			absentParams: []string{"agent_id", "after_seq", "advance_cursor"},
+		},
+		{
+			name: "board wait all flags",
+			args: []string{
+				"--socket", srv.socketPath, "board", "wait",
+				"--goal", "g1", "--agent", "worker-1",
+				"--channels", "main,backend", "--after-seq", "7",
+				"--mentions-only=false", "--timeout-ms", "12000", "--limit", "30",
+			},
+			wantMethod: "board.watch",
+			expectParams: map[string]any{
+				"goal_id":       "g1",
+				"agent_id":      "worker-1",
+				"channels":      []any{"main", "backend"},
+				"after_seq":     float64(7),
+				"mentions_only": false,
+				"timeout_ms":    float64(12000),
+				"limit":         float64(30),
+			},
+		},
+		{
+			name:       "board watch alias omits optional defaults",
+			args:       []string{"--socket", srv.socketPath, "board", "watch", "--goal", "g1", "--agent", "w1"},
+			wantMethod: "board.watch",
+			expectParams: map[string]any{
+				"goal_id":  "g1",
+				"agent_id": "w1",
+			},
+			absentParams: []string{"channels", "after_seq", "mentions_only", "timeout_ms", "limit"},
+		},
+		{
+			name: "board snapshot all flags with no-messages",
+			args: []string{
+				"--socket", srv.socketPath, "board", "snapshot",
+				"--goal", "g1", "--agent", "worker-1", "--channel", "main",
+				"--since-seq", "5", "--no-messages", "--message-limit", "10", "--max-bytes", "4096",
+			},
+			wantMethod: "board.snapshot",
+			expectParams: map[string]any{
+				"goal_id":          "g1",
+				"agent_id":         "worker-1",
+				"channel":          "main",
+				"since_seq":        float64(5),
+				"include_messages": false,
+				"message_limit":    float64(10),
+				"max_bytes":        float64(4096),
+			},
+		},
+		{
+			name:       "board snapshot minimal",
+			args:       []string{"--socket", srv.socketPath, "board", "snapshot", "g1"},
+			wantMethod: "board.snapshot",
+			expectParams: map[string]any{
+				"goal_id": "g1",
+			},
+			absentParams: []string{"agent_id", "channel", "since_seq", "include_messages", "max_bytes"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, stdout, stderr := runCLI(tc.args, "")
+			if code != ExitOK {
+				t.Fatalf("exit code = %d, want %d (stdout=%q stderr=%q)", code, ExitOK, stdout, stderr)
+			}
+			if stderr != "" {
+				t.Fatalf("unexpected stderr: %q", stderr)
+			}
+			req := srv.lastReq(t)
+			if req.Method != tc.wantMethod {
+				t.Fatalf("method = %q, want %q", req.Method, tc.wantMethod)
+			}
+			for k, wantVal := range tc.expectParams {
+				gotVal, ok := req.Params[k]
+				if !ok {
+					t.Errorf("missing param %q in %v", k, req.Params)
+					continue
+				}
+				if !reflect.DeepEqual(gotVal, wantVal) {
+					t.Errorf("param %q = %#v, want %#v", k, gotVal, wantVal)
+				}
+			}
+			for _, k := range tc.absentParams {
+				if v, ok := req.Params[k]; ok {
+					t.Errorf("unexpected param %q = %#v", k, v)
+				}
+			}
+		})
+	}
+
+	t.Run("board wait auto-extends socket timeout past short --timeout", func(t *testing.T) {
+		slowSrv := startTestUDSServer(t, func(req recordedReq) ([]byte, time.Duration, bool) {
+			return okFrame(req.ID, map[string]any{
+				"messages":  []any{},
+				"head_seq":  3,
+				"timed_out": true,
+			}), 120 * time.Millisecond, false
+		})
+
+		code, _, _ := runCLI([]string{"--socket", slowSrv.socketPath, "--timeout", "30ms", "health"}, "")
+		if code != ExitUsageConn {
+			t.Fatalf("expected regular RPC with 30ms timeout to fail, got exit %d", code)
+		}
+
+		// Leading --timeout extended to max(30ms, 200ms + 5000ms).
+		code, stdout, stderr := runCLI([]string{
+			"--socket", slowSrv.socketPath, "--timeout", "30ms",
+			"board", "wait", "--goal", "g1", "--agent", "w1", "--timeout-ms", "200",
+		}, "")
+		if code != ExitOK {
+			t.Fatalf("board wait with leading --timeout failed: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+
+		// Trailing --timeout also extended cleanly.
+		code, stdout, stderr = runCLI([]string{
+			"board", "wait", "--goal", "g1", "--agent", "w1", "--timeout-ms", "200",
+			"--socket", slowSrv.socketPath, "--timeout", "30ms",
+		}, "")
+		if code != ExitOK {
+			t.Fatalf("board wait with trailing --timeout failed: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+	})
+
+	t.Run("board validation errors exit 2", func(t *testing.T) {
+		bad := []struct {
+			name string
+			args []string
+		}{
+			{"board missing subcommand", []string{"board"}},
+			{"board unknown subcommand", []string{"board", "bogus"}},
+			{"register missing goal", []string{"board", "register", "--agent", "w1"}},
+			{"register missing agent", []string{"board", "register", "--goal", "g1"}},
+			{"register invalid state", []string{"board", "register", "--goal", "g1", "--agent", "w1", "--state", "idle"}},
+			{"post missing goal", []string{"board", "post", "--sender", "w1", "hi"}},
+			{"post missing sender", []string{"board", "post", "--goal", "g1", "hi"}},
+			{"post empty body", []string{"board", "post", "--goal", "g1", "--sender", "w1", "   "}},
+			{"post invalid kind", []string{"board", "post", "--goal", "g1", "--sender", "w1", "--kind", "chat", "hi"}},
+			{"post invalid visibility", []string{"board", "post", "--goal", "g1", "--sender", "w1", "--visibility", "secret", "hi"}},
+			{"post negative if-channel-seq", []string{"board", "post", "--goal", "g1", "--sender", "w1", "--if-channel-seq", "-1", "hi"}},
+			{"post invalid refs", []string{"board", "post", "--goal", "g1", "--sender", "w1", "--refs", "0", "hi"}},
+			{"post non-numeric refs", []string{"board", "post", "--goal", "g1", "--sender", "w1", "--refs", "abc", "hi"}},
+			{"read missing goal", []string{"board", "read"}},
+			{"read advance-cursor without agent", []string{"board", "read", "--goal", "g1", "--advance-cursor"}},
+			{"read negative after-seq", []string{"board", "read", "--goal", "g1", "--after-seq", "-1"}},
+			{"read zero limit", []string{"board", "read", "--goal", "g1", "--limit", "0"}},
+			{"read zero max-bytes", []string{"board", "read", "--goal", "g1", "--max-bytes", "0"}},
+			{"read invalid seqs", []string{"board", "read", "--goal", "g1", "--seqs", "-3"}},
+			{"read invalid kinds", []string{"board", "read", "--goal", "g1", "--kinds", "badkind"}},
+			{"wait missing goal", []string{"board", "wait", "--agent", "w1"}},
+			{"wait missing agent", []string{"board", "wait", "--goal", "g1"}},
+			{"wait negative after-seq", []string{"board", "wait", "--goal", "g1", "--agent", "w1", "--after-seq", "-1"}},
+			{"wait negative timeout-ms", []string{"board", "wait", "--goal", "g1", "--agent", "w1", "--timeout-ms", "-1"}},
+			{"wait zero limit", []string{"board", "wait", "--goal", "g1", "--agent", "w1", "--limit", "0"}},
+			{"snapshot missing goal", []string{"board", "snapshot"}},
+			{"snapshot negative since-seq", []string{"board", "snapshot", "--goal", "g1", "--since-seq", "-1"}},
+			{"snapshot zero max-bytes", []string{"board", "snapshot", "--goal", "g1", "--max-bytes", "0"}},
+			{"snapshot zero message-limit", []string{"board", "snapshot", "--goal", "g1", "--message-limit", "0"}},
+		}
+		for _, tc := range bad {
+			t.Run(tc.name, func(t *testing.T) {
+				code, _, stderr := runCLI(tc.args, "")
+				if code != ExitUsageConn {
+					t.Fatalf("args=%v exit=%d, want %d (stderr=%q)", tc.args, code, ExitUsageConn, stderr)
+				}
+				if strings.TrimSpace(stderr) == "" {
+					t.Fatalf("expected stderr error for args=%v", tc.args)
+				}
+			})
+		}
+	})
 }

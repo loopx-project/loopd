@@ -33,7 +33,7 @@ test-go:
 test: test-go
 	$(NODE) --no-warnings --experimental-sqlite --experimental-strip-types --test loopd/test/*.test.ts
 
-dst: build-loopd build-loopctl
+dst: build-loopd build-loopctl build-runner
 	$(NODE) --no-warnings --experimental-sqlite --experimental-strip-types --test tests/dst/*.test.ts
 
 bench: build-loopd build-loopctl

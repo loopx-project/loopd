@@ -92,7 +92,7 @@ async function spawnDaemon(socketPath: string, dbPath: string): Promise<DaemonHa
       const c = await UdsRpcClient.connect(socketPath);
       try {
         const h = await c.callOk("system.health");
-        if (h.status === "ok" && Number(h.pid) === child.pid) { assert.equal(Number(h.schema_version), 2); return { child, pid: child.pid!, stderr, exitPromise }; }
+        if (h.status === "ok" && Number(h.pid) === child.pid) { assert.ok(Number(h.schema_version) >= 2); return { child, pid: child.pid!, stderr, exitPromise }; }
       } finally { c.close(); }
     } catch { await sleep(20); }
   }
