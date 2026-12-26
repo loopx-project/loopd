@@ -93,7 +93,7 @@ export class WalEngine {
   readonly #synchronous: string;
 
   readonly #queue: QueuedWrite[] = [];
-  readonly #commitListeners = new Set<WalCommitListener>();
+  readonly #commitListeners = new Map<WalCommitListener, (() => boolean) | undefined>();
   readonly #closeListeners = new Set<() => void>();
   #commitSeqStmt: StatementSync | null = null;
   #timer: ReturnType<typeof setTimeout> | null = null;
@@ -194,31 +194,17 @@ export class WalEngine {
     return this.#closed;
   }
 
-  /**
-   * Registers a post-COMMIT listener invoked synchronously right after each
-   * SQLite WAL commit completes with the current MAX(ledger_events.seq).
-   * Optional onClose callback fires when the engine closes. Returns unsubscribe fn.
-   */
-  subscribeCommit(listener: WalCommitListener, onClose?: () => void): () => void {
+  /** Registers a post-COMMIT listener; skips MAX(seq) SQL when shouldNotify returns false. */
+  subscribeCommit(listener: WalCommitListener, onClose?: () => void, shouldNotify?: () => boolean): () => void {
     if (this.#closing || this.#closed) {
-      if (onClose) {
-        try {
-          onClose();
-        } catch {
-          // Isolate close callback errors.
-        }
-      }
+      if (onClose) { try { onClose(); } catch { /* isolate close callback errors */ } }
       return () => {};
     }
-    this.#commitListeners.add(listener);
-    if (onClose) {
-      this.#closeListeners.add(onClose);
-    }
+    this.#commitListeners.set(listener, shouldNotify);
+    if (onClose) this.#closeListeners.add(onClose);
     return () => {
       this.#commitListeners.delete(listener);
-      if (onClose) {
-        this.#closeListeners.delete(onClose);
-      }
+      if (onClose) this.#closeListeners.delete(onClose);
     };
   }
 
@@ -584,13 +570,14 @@ export class WalEngine {
 
   #notifyCommitListeners(): void {
     if (this.#commitListeners.size === 0) return;
+    let active: WalCommitListener[] | null = null;
+    for (const [listener, shouldNotify] of this.#commitListeners) {
+      if (!shouldNotify || shouldNotify()) { (active ??= []).push(listener); }
+    }
+    if (!active) return;
     const maxSeq = this.#readCommitMaxSeq();
-    for (const listener of [...this.#commitListeners]) {
-      try {
-        listener(maxSeq);
-      } catch {
-        // Isolate subscriber errors from WAL commit completion.
-      }
+    for (const listener of active) {
+      try { listener(maxSeq); } catch { /* isolate subscriber errors */ }
     }
   }
 

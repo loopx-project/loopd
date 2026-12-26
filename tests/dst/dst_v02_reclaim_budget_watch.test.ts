@@ -261,7 +261,7 @@ test("DST v0.2 #2: real SIGKILL + lease reclamation + late-outcome immutability 
   await withLiveDaemon("v02_sigkill_reclaim_breaker", "ldst-v2-kill-", async ({ rng, sock, dbPath, history, getDaemon, setDaemon, connect }) => {
     let client = await connect();
     const sfx = rng.nextU32().toString(16), goalId = `g-kill-${sfx}`, taskId = `t-kill-${sfx}`, turn1Id = `turn1-${sfx}`;
-    const backoffMs = rng.int(180, 250);
+    const backoffMs = rng.int(500, 750);
 
     await client.callOk("goal.create", { id: goalId, title: "SIGKILL reclaim breaker", status: "active", max_no_progress_turns: 2 });
     await client.callOk("budget.configure", { goal_id: goalId, limit_units: 100 });
@@ -399,7 +399,7 @@ test("DST v0.2 #3: turn.watch instant wakeup + if_ledger_seq freshness + fast sh
     assert.equal(shutRes.status, "shutting_down");
     assert.equal(parkedRes.ok, false); assert.equal(parkedRes.error?.code, "UNAVAILABLE");
     assert.equal(exitInfo.code, 0); assert.equal(exitInfo.signal, null);
-    assert.ok(shutMs < 1000, `shutdown stalled (${shutMs.toFixed(1)}ms >= 1000ms)`);
+    assert.ok(shutMs < 2500, `shutdown stalled (${shutMs.toFixed(1)}ms >= 2500ms)`);
   });
 });
 

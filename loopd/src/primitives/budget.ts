@@ -6,7 +6,7 @@ import {
 } from "./errors.ts";
 import { releaseTurnReservations } from "./tx_helpers.ts";
 import {
-  appendLedgerEvent, canonicalJson, checkIdempotencyReceipt, requireGoalExists,
+  appendLedgerEvent, canonicalJson, checkIdempotencyReceipt, prepareCached, requireGoalExists,
   sha256Hex, storeIdempotencyReceipt,
   type BudgetEntryRecord, type BudgetReservationRecord, type BudgetReservationStatus,
   type BudgetStatusRecord, type Clock, type StorageBackend,
@@ -62,7 +62,7 @@ function rowToEntry(row: BudgetEntryRow): BudgetEntryRecord {
 }
 
 function loadBudgetOrThrow(db: DatabaseSync, goalId: string): BudgetRow {
-  const row = db.prepare(SELECT_BUDGET_SQL).get(goalId) as BudgetRow | undefined;
+  const row = prepareCached(db, SELECT_BUDGET_SQL).get(goalId) as BudgetRow | undefined;
   if (!row) throw new LoopdError("NOT_FOUND", `Budget not configured for goal: ${goalId}`, { goal_id: goalId });
   return row;
 }
@@ -143,10 +143,9 @@ export function createBudgetHandlers(storage: StorageBackend, clock: Clock) {
 
         const now = clock();
         const nextReserved = budgetRow.reserved_units + units;
-        db.prepare(
-          "INSERT INTO budget_reservations (effect_id, goal_id, turn_id, units, status, request_digest, created_at_ms, resolved_at_ms) VALUES (?, ?, ?, ?, 'active', ?, ?, NULL)",
-        ).run(effectId, goalId, turnId, units, requestDigest, now);
-        db.prepare("UPDATE budgets SET reserved_units = ?, updated_at_ms = ? WHERE goal_id = ?").run(nextReserved, now, goalId);
+        prepareCached(db, "INSERT INTO budget_reservations (effect_id, goal_id, turn_id, units, status, request_digest, created_at_ms, resolved_at_ms) VALUES (?, ?, ?, ?, 'active', ?, ?, NULL)")
+          .run(effectId, goalId, turnId, units, requestDigest, now);
+        prepareCached(db, "UPDATE budgets SET reserved_units = ?, updated_at_ms = ? WHERE goal_id = ?").run(nextReserved, now, goalId);
 
         appendLedgerEvent(db, {
           goal_id: goalId, turn_id: turnId, kind: "budget.reserved",
@@ -206,8 +205,7 @@ export function createBudgetHandlers(storage: StorageBackend, clock: Clock) {
         let settleMode: "none" | "by_effect" | "by_turn" = "none";
 
         if (reservationEffectId !== null) {
-          const resRow = db
-            .prepare("SELECT effect_id, goal_id, units, status FROM budget_reservations WHERE effect_id = ?")
+          const resRow = prepareCached(db, "SELECT effect_id, goal_id, units, status FROM budget_reservations WHERE effect_id = ?")
             .get(reservationEffectId) as { effect_id: string; goal_id: string; units: number; status: BudgetReservationStatus } | undefined;
           if (!resRow) throw new LoopdError("NOT_FOUND", `Budget reservation not found: ${reservationEffectId}`, { reservation_effect_id: reservationEffectId });
           if (resRow.goal_id !== goalId || resRow.status !== "active") {
@@ -217,9 +215,8 @@ export function createBudgetHandlers(storage: StorageBackend, clock: Clock) {
           }
           resUnits = resRow.units;
           settleMode = "by_effect";
-        } else if (turnId !== null) {
-          const activeRows = db
-            .prepare("SELECT units FROM budget_reservations WHERE goal_id = ? AND turn_id = ? AND status = 'active'")
+        } else if (turnId !== null && budgetRow.reserved_units > 0) {
+          const activeRows = prepareCached(db, "SELECT units FROM budget_reservations WHERE goal_id = ? AND turn_id = ? AND status = 'active'")
             .all(goalId, turnId) as unknown as Array<{ units: number }>;
           for (const row of activeRows) resUnits += row.units;
           if (activeRows.length > 0) settleMode = "by_turn";
@@ -231,17 +228,16 @@ export function createBudgetHandlers(storage: StorageBackend, clock: Clock) {
 
         const now = clock();
         if (settleMode === "by_effect") {
-          const upd = db.prepare("UPDATE budget_reservations SET status = 'settled', resolved_at_ms = ? WHERE effect_id = ? AND status = 'active'").run(now, reservationEffectId);
+          const upd = prepareCached(db, "UPDATE budget_reservations SET status = 'settled', resolved_at_ms = ? WHERE effect_id = ? AND status = 'active'").run(now, reservationEffectId);
           if (Number(upd.changes) !== 1) throw new LoopdError("CONFLICT", `Concurrent settlement conflict on reservation ${reservationEffectId}`, { reservation_effect_id: reservationEffectId });
         } else if (settleMode === "by_turn") {
-          db.prepare("UPDATE budget_reservations SET status = 'settled', resolved_at_ms = ? WHERE goal_id = ? AND turn_id = ? AND status = 'active'").run(now, goalId, turnId);
+          prepareCached(db, "UPDATE budget_reservations SET status = 'settled', resolved_at_ms = ? WHERE goal_id = ? AND turn_id = ? AND status = 'active'").run(now, goalId, turnId);
         }
 
         const nextSpent = budgetRow.spent_units + units;
-        db.prepare("UPDATE budgets SET spent_units = spent_units + ?, reserved_units = MAX(0, reserved_units - ?), updated_at_ms = ? WHERE goal_id = ?").run(units, resUnits, now, goalId);
-        db.prepare(
-          "INSERT INTO budget_entries (effect_id, goal_id, turn_id, todo_id, replan_id, effect_ref, units, kind, request_digest, voided, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)",
-        ).run(effectId, goalId, turnId, todoId, replanId, effectRef, units, kind, requestDigest, now);
+        prepareCached(db, "UPDATE budgets SET spent_units = spent_units + ?, reserved_units = MAX(0, reserved_units - ?), updated_at_ms = ? WHERE goal_id = ?").run(units, resUnits, now, goalId);
+        prepareCached(db, "INSERT INTO budget_entries (effect_id, goal_id, turn_id, todo_id, replan_id, effect_ref, units, kind, request_digest, voided, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)")
+          .run(effectId, goalId, turnId, todoId, replanId, effectRef, units, kind, requestDigest, now);
 
         appendLedgerEvent(db, {
           goal_id: goalId, turn_id: turnId, kind: "budget.spent",
