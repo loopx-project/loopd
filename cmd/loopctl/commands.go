@@ -17,7 +17,12 @@ import (
 	"time"
 )
 
-const Version = "0.1.0"
+const Version = "0.2.0"
+
+const (
+	DefaultWatchTimeoutMS    = 25000
+	WatchClientTimeoutBuffer = 5 * time.Second
+)
 
 const (
 	ExitOK        = 0
@@ -220,11 +225,11 @@ Commands:
   rpc <method> [json]    Invoke any protocol RPC method directly
   daemon                 Manage loopd process (start|stop|status)
   goal                   Goal lifecycle (create|get|list|transition)
-  task                   Task DAG operations (add|get|list|claim|complete|fail|supersede)
+  task                   Task DAG operations (add|get|list|claim|complete|fail|supersede|wait|requeue)
   lease                  Fenced leases (acquire|renew|release|sweep)
-  turn                   Turn & ledger (begin|event|settle|recover|ledger)
-  budget                 Budget accounting (configure|admit|spend|void|status)
-  verify                 Verifier gates (gate|record|eval)
+  turn                   Turn & ledger (begin|event|settle|recover|ledger|watch)
+  budget                 Budget accounting (configure|admit|spend|void|release|status)
+  verify                 Verifier gates (gate|register|record|decide|eval)
 `)
 }
 
@@ -424,6 +429,67 @@ func fillPos(pos []string, targets ...*string) {
 			idx++
 		}
 	}
+}
+
+func validateEnum(flagName, value string, allowed ...string) error {
+	for _, a := range allowed {
+		if value == a {
+			return nil
+		}
+	}
+	return &UsageError{Msg: fmt.Sprintf("--%s must be one of: %s", flagName, strings.Join(allowed, ", "))}
+}
+
+func validateNonNegative(flagName string, opt optInt64) error {
+	if opt.set && opt.val < 0 {
+		return &UsageError{Msg: fmt.Sprintf("--%s must be >= 0", flagName)}
+	}
+	return nil
+}
+
+func validatePositive(flagName string, opt optInt64) error {
+	if opt.set && opt.val <= 0 {
+		return &UsageError{Msg: fmt.Sprintf("--%s must be > 0", flagName)}
+	}
+	return nil
+}
+
+func buildWaitSpec(resumeAtMS optInt64, condition, reason, gateID string) (map[string]any, error) {
+	if err := validatePositive("resume-at-ms", resumeAtMS); err != nil {
+		return nil, err
+	}
+	ws := map[string]any{}
+	if resumeAtMS.set {
+		ws["resume_at_ms"] = resumeAtMS.val
+	}
+	if condition != "" {
+		ws["condition"] = condition
+	}
+	if reason != "" {
+		ws["reason"] = reason
+	}
+	if gateID != "" {
+		ws["gate_id"] = gateID
+	}
+	return ws, nil
+}
+
+func resolveWatchClientTimeout(baseTimeout time.Duration, timeoutMS optInt64) time.Duration {
+	watchMS := int64(DefaultWatchTimeoutMS)
+	if timeoutMS.set {
+		watchMS = timeoutMS.val
+	}
+	if watchMS < 0 {
+		watchMS = 0
+	}
+	if watchMS > 3600000 {
+		watchMS = 3600000
+	}
+	minTimeout := time.Duration(watchMS)*time.Millisecond + WatchClientTimeoutBuffer
+	if baseTimeout < minTimeout {
+		return minTimeout
+	}
+	return baseTimeout
 }
 
 func runNoArgRPC(cfg *globalConfig, name, method string, args []string, stdout, stderr io.Writer) int {
@@ -738,23 +804,51 @@ func runDaemonStatus(cfg *globalConfig, args []string, stdout, stderr io.Writer)
 func runGoal(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 	return dispatchSub("goal", "create|get|list|transition", args, map[string]func([]string) int{
 		"create": func(a []string) int {
-			var id, title, specStr string
-			return runSubRPC(cfg, "goal create", "loopctl goal create [--id <id>] --title <title> [--spec <json>]", "goal.create", a,
+			var id, title, specStr, circuitBreakerAction string
+			var maxNoProgressTurns optInt64
+			return runSubRPC(cfg, "goal create", "loopctl goal create [--id <id>] --title <title> [--spec <json>] [--max-no-progress-turns <n>] [--circuit-breaker-action waiting_human|paused|failed]", "goal.create", a,
 				func(fs *flag.FlagSet) {
 					bindStr(fs, &id, "Goal ID", "id")
 					bindStr(fs, &title, "Goal title", "title")
 					bindStr(fs, &specStr, "Optional JSON spec", "spec")
+					bindInt(fs, &maxNoProgressTurns, "Consecutive no-progress turn limit before circuit breaker trips", "max-no-progress-turns")
+					bindStr(fs, &circuitBreakerAction, "Circuit breaker action (waiting_human|paused|failed)", "circuit-breaker-action")
 				},
 				func(pos []string) (map[string]any, error) {
 					fillPos(pos, &title)
 					if strings.TrimSpace(title) == "" {
 						return nil, &UsageError{Msg: "--title (or positional title) is required"}
 					}
+					if err := validateNonNegative("max-no-progress-turns", maxNoProgressTurns); err != nil {
+						return nil, err
+					}
 					p := map[string]any{"title": title}
 					if id != "" {
 						p["id"] = id
 					}
-					if specStr != "" {
+					if maxNoProgressTurns.set {
+						p["max_no_progress_turns"] = maxNoProgressTurns.val
+					}
+					if circuitBreakerAction != "" {
+						if err := validateEnum("circuit-breaker-action", circuitBreakerAction, "waiting_human", "paused", "failed"); err != nil {
+							return nil, err
+						}
+						specObj := map[string]any{}
+						if specStr != "" {
+							raw, err := parseJSONArg("spec", specStr)
+							if err != nil {
+								return nil, err
+							}
+							if err := json.Unmarshal(raw, &specObj); err != nil {
+								return nil, &UsageError{Msg: "--spec must be a JSON object"}
+							}
+							if specObj == nil {
+								specObj = map[string]any{}
+							}
+						}
+						specObj["circuit_breaker_action"] = circuitBreakerAction
+						p["spec"] = specObj
+					} else if specStr != "" {
 						raw, err := parseJSONArg("spec", specStr)
 						if err != nil {
 							return nil, err
@@ -800,19 +894,30 @@ func runGoal(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 				}, stdout, stderr)
 		},
 		"transition": func(a []string) int {
-			var id, toStatus, reason string
-			var expectedVersion optInt64
-			return runSubRPC(cfg, "goal transition", "loopctl goal transition <id> <status> [--expected-version <n>] [--reason <text>]", "goal.transition", a,
+			var id, toStatus, reason, condition, gateID string
+			var expectedVersion, resumeAtMS, ifLedgerSeq optInt64
+			return runSubRPC(cfg, "goal transition", "loopctl goal transition <id> <status> [--expected-version <n>] [--reason <text>] [--resume-at-ms <n>] [--condition <str>] [--gate-id <id>] [--if-ledger-seq <n>]", "goal.transition", a,
 				func(fs *flag.FlagSet) {
 					bindStr(fs, &id, "Goal ID", "id")
 					bindStr(fs, &toStatus, "Target status", "to", "status")
 					bindStr(fs, &reason, "Transition reason", "reason")
 					bindInt(fs, &expectedVersion, "Expected CAS version", "expected-version")
+					bindInt(fs, &resumeAtMS, "Resume timestamp in epoch ms", "resume-at-ms")
+					bindStr(fs, &condition, "External wait condition", "condition")
+					bindStr(fs, &gateID, "Associated gate ID", "gate-id", "gate")
+					bindInt(fs, &ifLedgerSeq, "Freshness gate max ledger sequence", "if-ledger-seq")
 				},
 				func(pos []string) (map[string]any, error) {
 					fillPos(pos, &id, &toStatus)
 					if id == "" || toStatus == "" {
 						return nil, &UsageError{Msg: "goal id and target status (--to/--status) are required"}
+					}
+					if err := validateNonNegative("if-ledger-seq", ifLedgerSeq); err != nil {
+						return nil, err
+					}
+					waitSpec, err := buildWaitSpec(resumeAtMS, condition, "", gateID)
+					if err != nil {
+						return nil, err
 					}
 					p := map[string]any{"id": id, "to_status": toStatus}
 					if expectedVersion.set {
@@ -821,31 +926,53 @@ func runGoal(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					if reason != "" {
 						p["reason"] = reason
 					}
+					if len(waitSpec) > 0 || ((toStatus == "waiting_external" || toStatus == "waiting_human") && reason != "") {
+						if reason != "" {
+							waitSpec["reason"] = reason
+						}
+						p["wait_spec"] = waitSpec
+					}
+					if ifLedgerSeq.set {
+						p["if_ledger_seq"] = ifLedgerSeq.val
+					}
 					return p, nil
 				}, stdout, stderr)
 		},
 	}, stdout, stderr)
 }
 
-// --- task add|get|list|claim|complete|fail|supersede ---
+// --- task add|get|list|claim|complete|fail|supersede|wait|requeue ---
 
 func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
-	return dispatchSub("task", "add|get|list|claim|complete|fail|supersede", args, map[string]func([]string) int{
+	return dispatchSub("task", "add|get|list|claim|complete|fail|supersede|wait|requeue", args, map[string]func([]string) int{
 		"add": func(a []string) int {
 			var id, goalID, title, payloadStr string
 			var deps stringList
-			return runSubRPC(cfg, "task add", "loopctl task add --goal <goal_id> --title <title> [--id <id>] [--depends-on <ids>] [--payload <json>]", "task.add", a,
+			var maxAttempts, notBeforeMS, ifLedgerSeq optInt64
+			return runSubRPC(cfg, "task add", "loopctl task add --goal <goal_id> --title <title> [--id <id>] [--depends-on <ids>] [--payload <json>] [--max-attempts <n>] [--not-before-ms <n>] [--if-ledger-seq <n>]", "task.add", a,
 				func(fs *flag.FlagSet) {
 					bindStr(fs, &id, "Task ID", "id")
 					bindStr(fs, &goalID, "Goal ID", "goal", "goal-id")
 					bindStr(fs, &title, "Task title", "title")
 					bindStr(fs, &payloadStr, "JSON payload", "payload")
 					fs.Var(&deps, "depends-on", "Upstream task IDs")
+					bindInt(fs, &maxAttempts, "Maximum task attempts (>= 1)", "max-attempts")
+					bindInt(fs, &notBeforeMS, "Earliest claim epoch ms", "not-before-ms")
+					bindInt(fs, &ifLedgerSeq, "Freshness gate max ledger sequence", "if-ledger-seq")
 				},
 				func(pos []string) (map[string]any, error) {
 					fillPos(pos, &goalID, &title)
 					if goalID == "" || title == "" {
 						return nil, &UsageError{Msg: "--goal and --title are required"}
+					}
+					if err := validatePositive("max-attempts", maxAttempts); err != nil {
+						return nil, err
+					}
+					if err := validateNonNegative("not-before-ms", notBeforeMS); err != nil {
+						return nil, err
+					}
+					if err := validateNonNegative("if-ledger-seq", ifLedgerSeq); err != nil {
+						return nil, err
 					}
 					p := map[string]any{"goal_id": goalID, "title": title}
 					if id != "" {
@@ -860,6 +987,15 @@ func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 							return nil, err
 						}
 						p["payload"] = raw
+					}
+					if maxAttempts.set {
+						p["max_attempts"] = maxAttempts.val
+					}
+					if notBeforeMS.set {
+						p["not_before_ms"] = notBeforeMS.val
+					}
+					if ifLedgerSeq.set {
+						p["if_ledger_seq"] = ifLedgerSeq.val
 					}
 					return p, nil
 				}, stdout, stderr)
@@ -879,11 +1015,13 @@ func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 		"list": func(a []string) int {
 			var goalID, status, owner string
 			var limit optInt64
-			return runSubRPC(cfg, "task list", "loopctl task list [--goal <goal_id>] [--status <status>] [--owner <owner>] [--limit <n>]", "task.list", a,
+			var readyOnly optBool
+			return runSubRPC(cfg, "task list", "loopctl task list [--goal <goal_id>] [--status <status>] [--owner <owner>] [--ready-only] [--limit <n>]", "task.list", a,
 				func(fs *flag.FlagSet) {
 					bindStr(fs, &goalID, "Goal ID", "goal", "goal-id")
 					bindStr(fs, &status, "Task status", "status")
 					bindStr(fs, &owner, "Owner ID", "owner")
+					fs.Var(&readyOnly, "ready-only", "Return only runnable pending tasks")
 					bindInt(fs, &limit, "Max tasks", "limit")
 				},
 				func([]string) (map[string]any, error) {
@@ -897,6 +1035,9 @@ func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					if owner != "" {
 						p["owner"] = owner
 					}
+					if readyOnly.set {
+						p["ready_only"] = readyOnly.val
+					}
 					if limit.set {
 						p["limit"] = limit.val
 					}
@@ -905,18 +1046,22 @@ func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 		},
 		"claim": func(a []string) int {
 			var id, owner string
-			var fencingToken, expectedVersion optInt64
-			return runSubRPC(cfg, "task claim", "loopctl task claim <id> --owner <owner> [--fencing-token <n>] [--expected-version <n>]", "task.claim", a,
+			var fencingToken, expectedVersion, ifLedgerSeq optInt64
+			return runSubRPC(cfg, "task claim", "loopctl task claim <id> --owner <owner> [--fencing-token <n>] [--expected-version <n>] [--if-ledger-seq <n>]", "task.claim", a,
 				func(fs *flag.FlagSet) {
 					bindStr(fs, &id, "Task ID", "id")
 					bindStr(fs, &owner, "Owner ID", "owner")
 					bindInt(fs, &fencingToken, "Lease fencing token", "fencing-token", "token")
 					bindInt(fs, &expectedVersion, "Expected CAS version", "expected-version")
+					bindInt(fs, &ifLedgerSeq, "Freshness gate max ledger sequence", "if-ledger-seq")
 				},
 				func(pos []string) (map[string]any, error) {
 					fillPos(pos, &id, &owner)
 					if id == "" || owner == "" {
 						return nil, &UsageError{Msg: "task id and --owner are required"}
+					}
+					if err := validateNonNegative("if-ledger-seq", ifLedgerSeq); err != nil {
+						return nil, err
 					}
 					p := map[string]any{"id": id, "owner": owner}
 					if fencingToken.set {
@@ -925,24 +1070,31 @@ func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					if expectedVersion.set {
 						p["expected_version"] = expectedVersion.val
 					}
+					if ifLedgerSeq.set {
+						p["if_ledger_seq"] = ifLedgerSeq.val
+					}
 					return p, nil
 				}, stdout, stderr)
 		},
 		"complete": func(a []string) int {
 			var id, owner, resultStr string
-			var fencingToken, expectedVersion optInt64
-			return runSubRPC(cfg, "task complete", "loopctl task complete <id> [--owner <owner>] [--fencing-token <n>] [--expected-version <n>] [--result <json>]", "task.complete", a,
+			var fencingToken, expectedVersion, ifLedgerSeq optInt64
+			return runSubRPC(cfg, "task complete", "loopctl task complete <id> [--owner <owner>] [--fencing-token <n>] [--expected-version <n>] [--if-ledger-seq <n>] [--result <json>]", "task.complete", a,
 				func(fs *flag.FlagSet) {
 					bindStr(fs, &id, "Task ID", "id")
 					bindStr(fs, &owner, "Owner ID", "owner")
 					bindStr(fs, &resultStr, "JSON result", "result")
 					bindInt(fs, &fencingToken, "Lease fencing token", "fencing-token", "token")
 					bindInt(fs, &expectedVersion, "Expected CAS version", "expected-version")
+					bindInt(fs, &ifLedgerSeq, "Freshness gate max ledger sequence", "if-ledger-seq")
 				},
 				func(pos []string) (map[string]any, error) {
 					fillPos(pos, &id)
 					if id == "" {
 						return nil, &UsageError{Msg: "task id is required"}
+					}
+					if err := validateNonNegative("if-ledger-seq", ifLedgerSeq); err != nil {
+						return nil, err
 					}
 					p := map[string]any{"id": id}
 					if owner != "" {
@@ -953,6 +1105,9 @@ func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					}
 					if expectedVersion.set {
 						p["expected_version"] = expectedVersion.val
+					}
+					if ifLedgerSeq.set {
+						p["if_ledger_seq"] = ifLedgerSeq.val
 					}
 					if resultStr != "" {
 						raw, err := parseJSONArg("result", resultStr)
@@ -965,20 +1120,40 @@ func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 				}, stdout, stderr)
 		},
 		"fail": func(a []string) int {
-			var id, owner, errVal string
-			var fencingToken, expectedVersion optInt64
-			return runSubRPC(cfg, "task fail", "loopctl task fail <id> [--owner <owner>] [--error <text|json>] [--fencing-token <n>] [--expected-version <n>]", "task.fail", a,
+			var id, owner, errVal, failureClass string
+			var fencingToken, expectedVersion, delayMS, notBeforeMS, ifLedgerSeq optInt64
+			var autoRequeue optBool
+			return runSubRPC(cfg, "task fail", "loopctl task fail <id> [--owner <owner>] [--error <text|json>] [--failure-class retryable|fatal|outcome_unknown] [--auto-requeue] [--delay-ms <n>] [--fencing-token <n>] [--expected-version <n>] [--if-ledger-seq <n>]", "task.fail", a,
 				func(fs *flag.FlagSet) {
 					bindStr(fs, &id, "Task ID", "id")
 					bindStr(fs, &owner, "Owner ID", "owner")
 					bindStr(fs, &errVal, "Failure error or reason", "error", "reason")
+					bindStr(fs, &failureClass, "Failure class (retryable|fatal|outcome_unknown)", "failure-class")
+					fs.Var(&autoRequeue, "auto-requeue", "Automatically requeue retryable failure if attempts remain")
+					bindInt(fs, &delayMS, "Retry backoff delay in ms", "delay-ms")
+					bindInt(fs, &notBeforeMS, "Earliest retry epoch ms", "not-before-ms")
 					bindInt(fs, &fencingToken, "Lease fencing token", "fencing-token", "token")
 					bindInt(fs, &expectedVersion, "Expected CAS version", "expected-version")
+					bindInt(fs, &ifLedgerSeq, "Freshness gate max ledger sequence", "if-ledger-seq")
 				},
 				func(pos []string) (map[string]any, error) {
 					fillPos(pos, &id)
 					if id == "" {
 						return nil, &UsageError{Msg: "task id is required"}
+					}
+					if failureClass != "" {
+						if err := validateEnum("failure-class", failureClass, "retryable", "fatal", "outcome_unknown"); err != nil {
+							return nil, err
+						}
+					}
+					if err := validateNonNegative("delay-ms", delayMS); err != nil {
+						return nil, err
+					}
+					if err := validateNonNegative("not-before-ms", notBeforeMS); err != nil {
+						return nil, err
+					}
+					if err := validateNonNegative("if-ledger-seq", ifLedgerSeq); err != nil {
+						return nil, err
 					}
 					p := map[string]any{"id": id}
 					if owner != "" {
@@ -992,11 +1167,26 @@ func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 							p["error"] = errVal
 						}
 					}
+					if failureClass != "" {
+						p["failure_class"] = failureClass
+					}
+					if autoRequeue.set {
+						p["auto_requeue"] = autoRequeue.val
+					}
+					if delayMS.set {
+						p["delay_ms"] = delayMS.val
+					}
+					if notBeforeMS.set {
+						p["not_before_ms"] = notBeforeMS.val
+					}
 					if fencingToken.set {
 						p["fencing_token"] = fencingToken.val
 					}
 					if expectedVersion.set {
 						p["expected_version"] = expectedVersion.val
+					}
+					if ifLedgerSeq.set {
+						p["if_ledger_seq"] = ifLedgerSeq.val
 					}
 					return p, nil
 				}, stdout, stderr)
@@ -1004,8 +1194,8 @@ func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 		"supersede": func(a []string) int {
 			var id, newTaskID, title, payloadStr string
 			var deps stringList
-			var fencingToken, expectedVersion optInt64
-			return runSubRPC(cfg, "task supersede", "loopctl task supersede <id> [--new-task-id <id>] [--title <title>] [--depends-on <ids>] [--payload <json>] [--fencing-token <n>] [--expected-version <n>]", "task.supersede", a,
+			var fencingToken, expectedVersion, ifLedgerSeq optInt64
+			return runSubRPC(cfg, "task supersede", "loopctl task supersede <id> [--new-task-id <id>] [--title <title>] [--depends-on <ids>] [--payload <json>] [--fencing-token <n>] [--expected-version <n>] [--if-ledger-seq <n>]", "task.supersede", a,
 				func(fs *flag.FlagSet) {
 					bindStr(fs, &id, "Task ID", "id")
 					bindStr(fs, &newTaskID, "Replacement task ID", "new-task-id", "by", "superseded-by")
@@ -1014,11 +1204,15 @@ func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					fs.Var(&deps, "depends-on", "Replacement task dependencies")
 					bindInt(fs, &fencingToken, "Lease fencing token", "fencing-token", "token")
 					bindInt(fs, &expectedVersion, "Expected CAS version", "expected-version")
+					bindInt(fs, &ifLedgerSeq, "Freshness gate max ledger sequence", "if-ledger-seq")
 				},
 				func(pos []string) (map[string]any, error) {
 					fillPos(pos, &id, &newTaskID)
 					if id == "" || (newTaskID == "" && title == "") {
 						return nil, &UsageError{Msg: "task id and --new-task-id/--by (or --title) are required"}
+					}
+					if err := validateNonNegative("if-ledger-seq", ifLedgerSeq); err != nil {
+						return nil, err
 					}
 					p := map[string]any{"id": id}
 					if newTaskID != "" {
@@ -1043,6 +1237,130 @@ func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					if expectedVersion.set {
 						p["expected_version"] = expectedVersion.val
 					}
+					if ifLedgerSeq.set {
+						p["if_ledger_seq"] = ifLedgerSeq.val
+					}
+					return p, nil
+				}, stdout, stderr)
+		},
+		"wait": func(a []string) int {
+			var id, status, condition, reason, gateID, owner string
+			var resumeAtMS, fencingToken, expectedVersion, ifLedgerSeq optInt64
+			var keepLease optBool
+			return runSubRPC(cfg, "task wait", "loopctl task wait <id> --status waiting_external|waiting_human [--resume-at-ms <n>] [--condition <str>] [--reason <str>] [--gate-id <id>] [--owner <str>] [--fencing-token <n>] [--expected-version <n>] [--if-ledger-seq <n>] [--keep-lease]", "task.wait", a,
+				func(fs *flag.FlagSet) {
+					bindStr(fs, &id, "Task ID", "id")
+					bindStr(fs, &status, "Wait status (waiting_external|waiting_human)", "status")
+					bindInt(fs, &resumeAtMS, "Resume timestamp in epoch ms", "resume-at-ms")
+					bindStr(fs, &condition, "External wait condition", "condition")
+					bindStr(fs, &reason, "Wait reason", "reason")
+					bindStr(fs, &gateID, "Associated gate ID", "gate-id", "gate")
+					bindStr(fs, &owner, "Owner ID", "owner")
+					bindInt(fs, &fencingToken, "Lease fencing token", "fencing-token", "token")
+					bindInt(fs, &expectedVersion, "Expected CAS version", "expected-version")
+					bindInt(fs, &ifLedgerSeq, "Freshness gate max ledger sequence", "if-ledger-seq")
+					fs.Var(&keepLease, "keep-lease", "Keep active task lease instead of releasing it")
+				},
+				func(pos []string) (map[string]any, error) {
+					fillPos(pos, &id)
+					if id == "" || status == "" {
+						return nil, &UsageError{Msg: "task id and --status (waiting_external|waiting_human) are required"}
+					}
+					if err := validateEnum("status", status, "waiting_external", "waiting_human"); err != nil {
+						return nil, err
+					}
+					if err := validateNonNegative("if-ledger-seq", ifLedgerSeq); err != nil {
+						return nil, err
+					}
+					waitSpec, err := buildWaitSpec(resumeAtMS, condition, reason, gateID)
+					if err != nil {
+						return nil, err
+					}
+					p := map[string]any{"id": id, "status": status}
+					if len(waitSpec) > 0 {
+						p["wait_spec"] = waitSpec
+					}
+					if owner != "" {
+						p["owner"] = owner
+					}
+					if fencingToken.set {
+						p["fencing_token"] = fencingToken.val
+					}
+					if expectedVersion.set {
+						p["expected_version"] = expectedVersion.val
+					}
+					if ifLedgerSeq.set {
+						p["if_ledger_seq"] = ifLedgerSeq.val
+					}
+					if keepLease.set {
+						p["release_lease"] = !keepLease.val
+					}
+					return p, nil
+				}, stdout, stderr)
+		},
+		"requeue": func(a []string) int {
+			var id, reason, owner string
+			var notBeforeMS, delayMS, fencingToken, expectedVersion, ifLedgerSeq optInt64
+			var handover, resetAttempts, force optBool
+			return runSubRPC(cfg, "task requeue", "loopctl task requeue <id> [--not-before-ms <n>] [--delay-ms <n>] [--reason <str>] [--owner <str>] [--fencing-token <n>] [--expected-version <n>] [--if-ledger-seq <n>] [--handover] [--reset-attempts] [--force]", "task.requeue", a,
+				func(fs *flag.FlagSet) {
+					bindStr(fs, &id, "Task ID", "id")
+					bindInt(fs, &notBeforeMS, "Earliest claim epoch ms", "not-before-ms")
+					bindInt(fs, &delayMS, "Delay before claimable in ms", "delay-ms")
+					bindStr(fs, &reason, "Requeue reason", "reason")
+					bindStr(fs, &owner, "Owner ID", "owner")
+					bindInt(fs, &fencingToken, "Lease fencing token", "fencing-token", "token")
+					bindInt(fs, &expectedVersion, "Expected CAS version", "expected-version")
+					bindInt(fs, &ifLedgerSeq, "Freshness gate max ledger sequence", "if-ledger-seq")
+					fs.Var(&handover, "handover", "Clean handover requeue (preserves attempt budget)")
+					fs.Var(&resetAttempts, "reset-attempts", "Reset task attempt_count to 0")
+					fs.Var(&force, "force", "Force requeue even from fatal/exhausted failure or without lease")
+				},
+				func(pos []string) (map[string]any, error) {
+					fillPos(pos, &id)
+					if id == "" {
+						return nil, &UsageError{Msg: "task id is required"}
+					}
+					if err := validateNonNegative("not-before-ms", notBeforeMS); err != nil {
+						return nil, err
+					}
+					if err := validateNonNegative("delay-ms", delayMS); err != nil {
+						return nil, err
+					}
+					if err := validateNonNegative("if-ledger-seq", ifLedgerSeq); err != nil {
+						return nil, err
+					}
+					p := map[string]any{"id": id}
+					if notBeforeMS.set {
+						p["not_before_ms"] = notBeforeMS.val
+					}
+					if delayMS.set {
+						p["delay_ms"] = delayMS.val
+					}
+					if reason != "" {
+						p["reason"] = reason
+					}
+					if owner != "" {
+						p["owner"] = owner
+					}
+					if fencingToken.set {
+						p["fencing_token"] = fencingToken.val
+					}
+					if expectedVersion.set {
+						p["expected_version"] = expectedVersion.val
+					}
+					if ifLedgerSeq.set {
+						p["if_ledger_seq"] = ifLedgerSeq.val
+					}
+					if handover.set {
+						p["handover"] = handover.val
+					}
+					if resetAttempts.set {
+						p["reset_attempts"] = resetAttempts.val
+					}
+					if force.set {
+						p["force"] = force.val
+					}
 					return p, nil
 				}, stdout, stderr)
 		},
@@ -1063,16 +1381,23 @@ func resolveTTL(ttlMS optInt64, ttlDur time.Duration) int64 {
 
 func runLease(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 	sweepFn := func(a []string) int {
-		var nowMS, limit optInt64
-		return runSubRPC(cfg, "lease sweep", "loopctl lease sweep [--now-ms <ms>] [--limit <n>]", "lease.sweep_expired", a,
+		var nowMS, backoffMS, limit optInt64
+		return runSubRPC(cfg, "lease sweep", "loopctl lease sweep [--now-ms <ms>] [--backoff-ms <ms>] [--limit <n>]", "lease.sweep_expired", a,
 			func(fs *flag.FlagSet) {
 				bindInt(fs, &nowMS, "Override cutoff epoch ms", "now-ms")
+				bindInt(fs, &backoffMS, "Base backoff delay in ms for reclaimed tasks", "backoff-ms")
 				bindInt(fs, &limit, "Max leases to sweep", "limit")
 			},
 			func([]string) (map[string]any, error) {
+				if err := validateNonNegative("backoff-ms", backoffMS); err != nil {
+					return nil, err
+				}
 				p := map[string]any{}
 				if nowMS.set {
 					p["now_ms"] = nowMS.val
+				}
+				if backoffMS.set {
+					p["backoff_ms"] = backoffMS.val
 				}
 				if limit.set {
 					p["limit"] = limit.val
@@ -1156,7 +1481,7 @@ func runLease(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 	}, stdout, stderr)
 }
 
-// --- turn begin|event|settle|recover|ledger ---
+// --- turn begin|event|settle|recover|ledger|watch ---
 
 func runTurn(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 	eventFn := func(a []string) int {
@@ -1199,20 +1524,25 @@ func runTurn(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 			}, stdout, stderr)
 	}
 
-	return dispatchSub("turn", "begin|event|settle|recover|ledger", args, map[string]func([]string) int{
+	return dispatchSub("turn", "begin|event|settle|recover|ledger|watch", args, map[string]func([]string) int{
 		"begin": func(a []string) int {
 			var id, goalID, taskID, agentID, effectID string
-			return runSubRPC(cfg, "turn begin", "loopctl turn begin --goal <goal_id> --agent <agent_id> [--task <task_id>] [--id <id>] [--effect-id <id>]", "turn.begin", a,
+			var ifLedgerSeq optInt64
+			return runSubRPC(cfg, "turn begin", "loopctl turn begin --goal <goal_id> --agent <agent_id> [--task <task_id>] [--id <id>] [--effect-id <id>] [--if-ledger-seq <n>]", "turn.begin", a,
 				func(fs *flag.FlagSet) {
 					bindStr(fs, &id, "Turn ID", "id")
 					bindStr(fs, &goalID, "Goal ID", "goal", "goal-id")
 					bindStr(fs, &taskID, "Task ID", "task", "task-id")
 					bindStr(fs, &agentID, "Agent ID", "agent", "agent-id")
 					bindStr(fs, &effectID, "Effect ID", "effect-id")
+					bindInt(fs, &ifLedgerSeq, "Freshness gate max ledger sequence", "if-ledger-seq")
 				},
 				func([]string) (map[string]any, error) {
 					if goalID == "" || agentID == "" {
 						return nil, &UsageError{Msg: "--goal and --agent are required"}
+					}
+					if err := validateNonNegative("if-ledger-seq", ifLedgerSeq); err != nil {
+						return nil, err
 					}
 					p := map[string]any{"goal_id": goalID, "agent_id": agentID}
 					if id != "" {
@@ -1224,18 +1554,28 @@ func runTurn(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					if effectID != "" {
 						p["effect_id"] = effectID
 					}
+					if ifLedgerSeq.set {
+						p["if_ledger_seq"] = ifLedgerSeq.val
+					}
 					return p, nil
 				}, stdout, stderr)
 		},
 		"event":        eventFn,
 		"record_event": eventFn,
 		"settle": func(a []string) int {
-			var turnID, effectID, status, resultStr string
-			return runSubRPC(cfg, "turn settle", "loopctl turn settle --turn <turn_id> --effect-id <id> [--status completed|failed|canceled] [--result <json>]", "turn.settle", a,
+			var turnID, effectID, status, failureClass, resultStr string
+			var fencingToken, ifLedgerSeq optInt64
+			var lateOutcome, noProgress optBool
+			return runSubRPC(cfg, "turn settle", "loopctl turn settle --turn <turn_id> --effect-id <id> [--status completed|failed|canceled|handover|outcome_unknown] [--failure-class retryable|fatal|outcome_unknown] [--late-outcome] [--no-progress] [--fencing-token <n>] [--if-ledger-seq <n>] [--result <json>]", "turn.settle", a,
 				func(fs *flag.FlagSet) {
 					bindStr(fs, &turnID, "Turn ID", "turn", "turn-id", "id")
 					bindStr(fs, &effectID, "Idempotency effect ID", "effect-id")
 					fs.StringVar(&status, "status", "completed", "Settlement status")
+					bindStr(fs, &failureClass, "Failure class (retryable|fatal|outcome_unknown)", "failure-class")
+					fs.Var(&lateOutcome, "late-outcome", "Record non-clobbering late outcome if turn is already settled")
+					fs.Var(&noProgress, "no-progress", "Mark turn as making no forward progress (increments circuit breaker streak)")
+					bindInt(fs, &fencingToken, "Lease fencing token", "fencing-token", "token")
+					bindInt(fs, &ifLedgerSeq, "Freshness gate max ledger sequence", "if-ledger-seq")
 					bindStr(fs, &resultStr, "JSON result", "result")
 				},
 				func(pos []string) (map[string]any, error) {
@@ -1243,7 +1583,30 @@ func runTurn(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					if turnID == "" || effectID == "" {
 						return nil, &UsageError{Msg: "--turn and --effect-id are required"}
 					}
+					if failureClass != "" {
+						if err := validateEnum("failure-class", failureClass, "retryable", "fatal", "outcome_unknown"); err != nil {
+							return nil, err
+						}
+					}
+					if err := validateNonNegative("if-ledger-seq", ifLedgerSeq); err != nil {
+						return nil, err
+					}
 					p := map[string]any{"turn_id": turnID, "effect_id": effectID, "status": status}
+					if failureClass != "" {
+						p["failure_class"] = failureClass
+					}
+					if lateOutcome.set {
+						p["late_outcome"] = lateOutcome.val
+					}
+					if noProgress.set {
+						p["progress"] = !noProgress.val
+					}
+					if fencingToken.set {
+						p["fencing_token"] = fencingToken.val
+					}
+					if ifLedgerSeq.set {
+						p["if_ledger_seq"] = ifLedgerSeq.val
+					}
 					if resultStr != "" {
 						raw, err := parseJSONArg("result", resultStr)
 						if err != nil {
@@ -1304,13 +1667,70 @@ func runTurn(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					return p, nil
 				}, stdout, stderr)
 		},
+		"watch": func(a []string) int {
+			callCfg := *cfg
+			var goalID string
+			var afterSeq, timeoutMS, limit optInt64
+			var kinds stringList
+
+			fs := newSubFlagSet("loopctl turn watch", &callCfg)
+			bindStr(fs, &goalID, "Goal ID", "goal", "goal-id")
+			bindInt(fs, &afterSeq, "Wait for events strictly after sequence number (default 0)", "after-seq")
+			bindInt(fs, &timeoutMS, "Long-poll timeout in ms (default 25000, max 60000)", "timeout-ms")
+			fs.Var(&kinds, "kinds", "Comma-separated ledger event kinds filter")
+			bindInt(fs, &limit, "Max events to return", "limit")
+
+			pos, err := parseFlexible(fs, a)
+			if err != nil {
+				if errors.Is(err, flag.ErrHelp) {
+					fmt.Fprintln(stdout, "Usage: loopctl turn watch [--goal <id>] [--after-seq <n>] [--timeout-ms <n>] [--kinds <k1,k2>] [--limit <n>]")
+					return ExitOK
+				}
+				fmt.Fprintf(stderr, "loopctl turn watch: %v\n", err)
+				return ExitUsageConn
+			}
+			fillPos(pos, &goalID)
+			if err := validateNonNegative("after-seq", afterSeq); err != nil {
+				fmt.Fprintf(stderr, "loopctl turn watch: %v\n", err)
+				return ExitUsageConn
+			}
+			if err := validateNonNegative("timeout-ms", timeoutMS); err != nil {
+				fmt.Fprintf(stderr, "loopctl turn watch: %v\n", err)
+				return ExitUsageConn
+			}
+			if err := validatePositive("limit", limit); err != nil {
+				fmt.Fprintf(stderr, "loopctl turn watch: %v\n", err)
+				return ExitUsageConn
+			}
+
+			afterVal := int64(0)
+			if afterSeq.set {
+				afterVal = afterSeq.val
+			}
+			p := map[string]any{"after_seq": afterVal}
+			if goalID != "" {
+				p["goal_id"] = goalID
+			}
+			if timeoutMS.set {
+				p["timeout_ms"] = timeoutMS.val
+			}
+			if len(kinds) > 0 {
+				p["kinds"] = []string(kinds)
+			}
+			if limit.set {
+				p["limit"] = limit.val
+			}
+
+			callCfg.timeout = resolveWatchClientTimeout(callCfg.timeout, timeoutMS)
+			return executeRPC(&callCfg, "turn.watch", p, stdout, stderr)
+		},
 	}, stdout, stderr)
 }
 
-// --- budget configure|admit|spend|void|status ---
+// --- budget configure|admit|spend|void|release|status ---
 
 func runBudget(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
-	return dispatchSub("budget", "configure|admit|spend|void|status", args, map[string]func([]string) int{
+	return dispatchSub("budget", "configure|admit|spend|void|release|status", args, map[string]func([]string) int{
 		"configure": func(a []string) int {
 			var goalID string
 			var limitUnits optInt64
@@ -1328,25 +1748,42 @@ func runBudget(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 				}, stdout, stderr)
 		},
 		"admit": func(a []string) int {
-			var goalID string
+			var goalID, effectID, turnID string
 			var units optInt64
-			return runSubRPC(cfg, "budget admit", "loopctl budget admit --goal <goal_id> --units <n>", "budget.admit", a,
+			var reserve optBool
+			return runSubRPC(cfg, "budget admit", "loopctl budget admit --goal <goal_id> --units <n> [--reserve --effect-id <id> [--turn-id <id>]]", "budget.admit", a,
 				func(fs *flag.FlagSet) {
 					bindStr(fs, &goalID, "Goal ID", "goal", "goal-id")
 					bindInt(fs, &units, "Units to admit", "units")
+					fs.Var(&reserve, "reserve", "Atomically reserve units against budgets.reserved_units")
+					bindStr(fs, &effectID, "Idempotency effect ID (required with --reserve)", "effect-id")
+					bindStr(fs, &turnID, "Turn ID associated with reservation", "turn-id", "turn")
 				},
 				func(pos []string) (map[string]any, error) {
 					fillPos(pos, &goalID)
 					if goalID == "" || !units.set {
 						return nil, &UsageError{Msg: "--goal and --units are required"}
 					}
-					return map[string]any{"goal_id": goalID, "units": units.val}, nil
+					if reserve.set && reserve.val && effectID == "" {
+						return nil, &UsageError{Msg: "--effect-id is required when --reserve is set"}
+					}
+					p := map[string]any{"goal_id": goalID, "units": units.val}
+					if reserve.set {
+						p["reserve"] = reserve.val
+					}
+					if effectID != "" {
+						p["effect_id"] = effectID
+					}
+					if turnID != "" {
+						p["turn_id"] = turnID
+					}
+					return p, nil
 				}, stdout, stderr)
 		},
 		"spend": func(a []string) int {
-			var goalID, effectID, turnID, todoID, replanID, kind string
+			var goalID, effectID, turnID, todoID, replanID, kind, reservationEffectID string
 			var units optInt64
-			return runSubRPC(cfg, "budget spend", "loopctl budget spend --goal <goal_id> --effect-id <id> --units <n> [--turn <id>] [--todo <id>] [--replan <id>] [--kind <kind>]", "budget.spend", a,
+			return runSubRPC(cfg, "budget spend", "loopctl budget spend --goal <goal_id> --effect-id <id> --units <n> [--turn <id>] [--todo <id>] [--replan <id>] [--kind <kind>] [--reservation-effect-id <id>]", "budget.spend", a,
 				func(fs *flag.FlagSet) {
 					bindStr(fs, &goalID, "Goal ID", "goal", "goal-id")
 					bindStr(fs, &effectID, "Idempotency effect ID", "effect-id")
@@ -1355,6 +1792,7 @@ func runBudget(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					bindStr(fs, &todoID, "Todo ID", "todo", "todo-id")
 					bindStr(fs, &replanID, "Replan ID", "replan", "replan-id")
 					bindStr(fs, &kind, "Spend kind", "kind")
+					bindStr(fs, &reservationEffectID, "Active reservation effect ID to settle", "reservation-effect-id")
 				},
 				func([]string) (map[string]any, error) {
 					if goalID == "" || effectID == "" || !units.set {
@@ -1372,6 +1810,9 @@ func runBudget(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					}
 					if kind != "" {
 						p["kind"] = kind
+					}
+					if reservationEffectID != "" {
+						p["reservation_effect_id"] = reservationEffectID
 					}
 					return p, nil
 				}, stdout, stderr)
@@ -1399,6 +1840,34 @@ func runBudget(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					return p, nil
 				}, stdout, stderr)
 		},
+		"release": func(a []string) int {
+			var effectID, turnID, reason string
+			return runSubRPC(cfg, "budget release", "loopctl budget release [--effect-id <id>] [--turn-id <id>] [--reason <str>]", "budget.release", a,
+				func(fs *flag.FlagSet) {
+					bindStr(fs, &effectID, "Reservation effect ID", "effect-id")
+					bindStr(fs, &turnID, "Turn ID whose active reservations to release", "turn-id", "turn")
+					bindStr(fs, &reason, "Release reason", "reason")
+				},
+				func(pos []string) (map[string]any, error) {
+					if turnID == "" {
+						fillPos(pos, &effectID)
+					}
+					if effectID == "" && turnID == "" {
+						return nil, &UsageError{Msg: "--effect-id or --turn-id is required"}
+					}
+					p := map[string]any{}
+					if effectID != "" {
+						p["effect_id"] = effectID
+					}
+					if turnID != "" {
+						p["turn_id"] = turnID
+					}
+					if reason != "" {
+						p["reason"] = reason
+					}
+					return p, nil
+				}, stdout, stderr)
+		},
 		"status": func(a []string) int {
 			var goalID string
 			return runSubRPC(cfg, "budget status", "loopctl budget status <goal_id>", "budget.status", a,
@@ -1414,24 +1883,36 @@ func runBudget(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 	}, stdout, stderr)
 }
 
-// --- verify gate|record|eval ---
+// --- verify gate|register|record|decide|eval ---
 
 func runVerify(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 	gateFn := func(a []string) int {
-		var id, goalID, name, specStr string
+		var id, goalID, name, kind, taskID, specStr string
 		var required optBool
-		return runSubRPC(cfg, "verify gate", "loopctl verify gate --goal <goal_id> --name <name> [--required=true|false] [--id <id>] [--spec <json>]", "verify.register_gate", a,
+		var ifLedgerSeq optInt64
+		return runSubRPC(cfg, "verify register", "loopctl verify register --goal <goal_id> --name <name> [--kind automated|human] [--task-id <id>] [--required=true|false] [--id <id>] [--spec <json>] [--if-ledger-seq <n>]", "verify.register_gate", a,
 			func(fs *flag.FlagSet) {
 				bindStr(fs, &id, "Gate ID", "id")
 				bindStr(fs, &goalID, "Goal ID", "goal", "goal-id")
 				bindStr(fs, &name, "Gate name", "name")
+				bindStr(fs, &kind, "Gate kind (automated|human)", "kind")
+				bindStr(fs, &taskID, "Optional task ID", "task-id", "task")
 				fs.Var(&required, "required", "Whether gate is required (default true)")
 				bindStr(fs, &specStr, "JSON gate spec", "spec")
+				bindInt(fs, &ifLedgerSeq, "Freshness gate max ledger sequence", "if-ledger-seq")
 			},
 			func(pos []string) (map[string]any, error) {
 				fillPos(pos, &goalID, &name)
 				if goalID == "" || name == "" {
 					return nil, &UsageError{Msg: "--goal and --name are required"}
+				}
+				if kind != "" {
+					if err := validateEnum("kind", kind, "automated", "human"); err != nil {
+						return nil, err
+					}
+				}
+				if err := validateNonNegative("if-ledger-seq", ifLedgerSeq); err != nil {
+					return nil, err
 				}
 				reqVal := true
 				if required.set {
@@ -1441,12 +1922,21 @@ func runVerify(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 				if id != "" {
 					p["id"] = id
 				}
+				if kind != "" {
+					p["kind"] = kind
+				}
+				if taskID != "" {
+					p["task_id"] = taskID
+				}
 				if specStr != "" {
 					raw, err := parseJSONArg("spec", specStr)
 					if err != nil {
 						return nil, err
 					}
 					p["spec"] = raw
+				}
+				if ifLedgerSeq.set {
+					p["if_ledger_seq"] = ifLedgerSeq.val
 				}
 				return p, nil
 			}, stdout, stderr)
@@ -1455,7 +1945,8 @@ func runVerify(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 	recordFn := func(a []string) int {
 		var id, gateID, goalID, turnID, evidenceStr string
 		var passed optBool
-		return runSubRPC(cfg, "verify record", "loopctl verify record --gate <gate_id> --goal <goal_id> --passed=true|false [--turn <id>] [--evidence <json>]", "verify.record_result", a,
+		var ifLedgerSeq optInt64
+		return runSubRPC(cfg, "verify record", "loopctl verify record --gate <gate_id> --goal <goal_id> --passed=true|false [--turn <id>] [--evidence <json>] [--if-ledger-seq <n>]", "verify.record_result", a,
 			func(fs *flag.FlagSet) {
 				bindStr(fs, &id, "Result ID", "id")
 				bindStr(fs, &gateID, "Gate ID", "gate", "gate-id")
@@ -1463,10 +1954,14 @@ func runVerify(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 				bindStr(fs, &turnID, "Turn ID", "turn", "turn-id")
 				fs.Var(&passed, "passed", "Whether verification passed")
 				bindStr(fs, &evidenceStr, "JSON evidence", "evidence")
+				bindInt(fs, &ifLedgerSeq, "Freshness gate max ledger sequence", "if-ledger-seq")
 			},
 			func([]string) (map[string]any, error) {
 				if gateID == "" || goalID == "" || !passed.set {
 					return nil, &UsageError{Msg: "--gate, --goal, and --passed are required"}
+				}
+				if err := validateNonNegative("if-ledger-seq", ifLedgerSeq); err != nil {
+					return nil, err
 				}
 				p := map[string]any{"gate_id": gateID, "goal_id": goalID, "passed": passed.val}
 				if id != "" {
@@ -1482,16 +1977,75 @@ func runVerify(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					}
 					p["evidence"] = raw
 				}
+				if ifLedgerSeq.set {
+					p["if_ledger_seq"] = ifLedgerSeq.val
+				}
+				return p, nil
+			}, stdout, stderr)
+	}
+
+	decideFn := func(a []string) int {
+		var gateID, decision, actor, effectID, note, taskID, redirectTitle, redirectID string
+		var ifLedgerSeq optInt64
+		return runSubRPC(cfg, "verify decide", "loopctl verify decide <gate-id> --decision approve|reject|redirect --actor <name> --effect-id <id> [--note <str>] [--task-id <id>] [--redirect-title <str>] [--redirect-id <id>] [--if-ledger-seq <n>]", "verify.decide_human", a,
+			func(fs *flag.FlagSet) {
+				bindStr(fs, &gateID, "Human gate ID", "gate-id", "gate")
+				bindStr(fs, &decision, "Decision (approve|reject|redirect)", "decision")
+				bindStr(fs, &actor, "Human actor name or identifier", "actor")
+				bindStr(fs, &effectID, "Idempotency effect ID", "effect-id")
+				bindStr(fs, &note, "Decision note", "note")
+				bindStr(fs, &taskID, "Optional target task ID", "task-id", "task")
+				bindStr(fs, &redirectTitle, "Replacement/new task title for redirect", "redirect-title")
+				bindStr(fs, &redirectID, "Replacement/new task ID for redirect", "redirect-id")
+				bindInt(fs, &ifLedgerSeq, "Freshness gate max ledger sequence", "if-ledger-seq")
+			},
+			func(pos []string) (map[string]any, error) {
+				fillPos(pos, &gateID)
+				if gateID == "" || decision == "" || actor == "" || effectID == "" {
+					return nil, &UsageError{Msg: "gate id, --decision, --actor, and --effect-id are required"}
+				}
+				if err := validateEnum("decision", decision, "approve", "reject", "redirect"); err != nil {
+					return nil, err
+				}
+				if err := validateNonNegative("if-ledger-seq", ifLedgerSeq); err != nil {
+					return nil, err
+				}
+				p := map[string]any{
+					"gate_id":   gateID,
+					"decision":  decision,
+					"actor":     actor,
+					"effect_id": effectID,
+				}
+				if note != "" {
+					p["note"] = note
+				}
+				if taskID != "" {
+					p["task_id"] = taskID
+				}
+				if redirectTitle != "" || redirectID != "" {
+					rt := map[string]any{}
+					if redirectID != "" {
+						rt["id"] = redirectID
+					}
+					if redirectTitle != "" {
+						rt["title"] = redirectTitle
+					}
+					p["redirect_task"] = rt
+				}
+				if ifLedgerSeq.set {
+					p["if_ledger_seq"] = ifLedgerSeq.val
+				}
 				return p, nil
 			}, stdout, stderr)
 	}
 
 	evalFn := func(a []string) int {
-		var goalID string
+		var goalID, taskID string
 		var strict optBool
-		return runSubRPC(cfg, "verify eval", "loopctl verify eval <goal_id> [--strict]", "verify.evaluate", a,
+		return runSubRPC(cfg, "verify eval", "loopctl verify eval <goal_id> [--task-id <id>] [--strict]", "verify.evaluate", a,
 			func(fs *flag.FlagSet) {
 				bindStr(fs, &goalID, "Goal ID", "goal", "goal-id")
+				bindStr(fs, &taskID, "Optional task ID filter", "task-id", "task")
 				fs.Var(&strict, "strict", "Fail with GATE_FAILED when required gates fail")
 			},
 			func(pos []string) (map[string]any, error) {
@@ -1500,6 +2054,9 @@ func runVerify(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					return nil, &UsageError{Msg: "goal id is required"}
 				}
 				p := map[string]any{"goal_id": goalID}
+				if taskID != "" {
+					p["task_id"] = taskID
+				}
 				if strict.set {
 					p["strict"] = strict.val
 				}
@@ -1507,11 +2064,14 @@ func runVerify(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 			}, stdout, stderr)
 	}
 
-	return dispatchSub("verify", "gate|record|eval", args, map[string]func([]string) int{
+	return dispatchSub("verify", "gate|register|record|decide|eval", args, map[string]func([]string) int{
 		"gate":          gateFn,
+		"register":      gateFn,
 		"register_gate": gateFn,
 		"record":        recordFn,
 		"record_result": recordFn,
+		"decide":        decideFn,
+		"decide_human":  decideFn,
 		"eval":          evalFn,
 		"evaluate":      evalFn,
 	}, stdout, stderr)

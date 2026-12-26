@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -749,4 +750,600 @@ func TestCompiledBinaryColdLatency(t *testing.T) {
 		t.Fatalf("compiled loopctl P95 latency too high: %v (want < 50ms in test, < 10ms target)", p95)
 	}
 	_ = fmt.Sprintf("verified %d runs", runs)
+}
+
+func TestV02SubcommandsAndFlags(t *testing.T) {
+	srv := startTestUDSServer(t, func(req recordedReq) ([]byte, time.Duration, bool) {
+		return okFrame(req.ID, map[string]any{
+			"echo_method": req.Method,
+			"echo_params": req.Params,
+		}), 0, false
+	})
+
+	cases := []struct {
+		name         string
+		args         []string
+		wantMethod   string
+		expectParams map[string]any
+		absentParams []string
+	}{
+		{
+			name:       "turn watch defaults",
+			args:       []string{"--socket", srv.socketPath, "turn", "watch"},
+			wantMethod: "turn.watch",
+			expectParams: map[string]any{
+				"after_seq": float64(0),
+			},
+			absentParams: []string{"goal_id", "timeout_ms", "kinds", "limit"},
+		},
+		{
+			name: "turn watch all flags",
+			args: []string{
+				"--socket", srv.socketPath, "turn", "watch",
+				"--goal", "g1", "--after-seq", "42", "--timeout-ms", "15000",
+				"--kinds", "task.claimed,gate.decided", "--limit", "50",
+			},
+			wantMethod: "turn.watch",
+			expectParams: map[string]any{
+				"goal_id":    "g1",
+				"after_seq":  float64(42),
+				"timeout_ms": float64(15000),
+				"kinds":      []any{"task.claimed", "gate.decided"},
+				"limit":      float64(50),
+			},
+		},
+		{
+			name: "task wait external with wait_spec and keep-lease",
+			args: []string{
+				"--socket", srv.socketPath, "task", "wait", "t1",
+				"--status", "waiting_external",
+				"--resume-at-ms", "1700000100000",
+				"--condition", "ci.green",
+				"--reason", "await webhook",
+				"--gate-id", "gate-ext",
+				"--owner", "agent-1",
+				"--fencing-token", "9",
+				"--expected-version", "3",
+				"--if-ledger-seq", "12",
+				"--keep-lease",
+			},
+			wantMethod: "task.wait",
+			expectParams: map[string]any{
+				"id":               "t1",
+				"status":           "waiting_external",
+				"owner":            "agent-1",
+				"fencing_token":    float64(9),
+				"expected_version": float64(3),
+				"if_ledger_seq":    float64(12),
+				"release_lease":    false,
+				"wait_spec": map[string]any{
+					"resume_at_ms": float64(1700000100000),
+					"condition":    "ci.green",
+					"reason":       "await webhook",
+					"gate_id":      "gate-ext",
+				},
+			},
+		},
+		{
+			name:       "task wait human default lease release",
+			args:       []string{"--socket", srv.socketPath, "task", "wait", "t2", "--status", "waiting_human", "--gate-id", "gate-h1"},
+			wantMethod: "task.wait",
+			expectParams: map[string]any{
+				"id":     "t2",
+				"status": "waiting_human",
+				"wait_spec": map[string]any{
+					"gate_id": "gate-h1",
+				},
+			},
+			absentParams: []string{"release_lease"},
+		},
+		{
+			name: "task requeue all flags",
+			args: []string{
+				"--socket", srv.socketPath, "task", "requeue", "t1",
+				"--not-before-ms", "1700000200000",
+				"--delay-ms", "5000",
+				"--reason", "slot refill",
+				"--owner", "agent-1",
+				"--fencing-token", "4",
+				"--expected-version", "5",
+				"--if-ledger-seq", "20",
+				"--handover",
+				"--reset-attempts",
+				"--force",
+			},
+			wantMethod: "task.requeue",
+			expectParams: map[string]any{
+				"id":               "t1",
+				"not_before_ms":    float64(1700000200000),
+				"delay_ms":         float64(5000),
+				"reason":           "slot refill",
+				"owner":            "agent-1",
+				"fencing_token":    float64(4),
+				"expected_version": float64(5),
+				"if_ledger_seq":    float64(20),
+				"handover":         true,
+				"reset_attempts":   true,
+				"force":            true,
+			},
+		},
+		{
+			name: "verify decide redirect with redirect_task",
+			args: []string{
+				"--socket", srv.socketPath, "verify", "decide", "gate-h1",
+				"--decision", "redirect",
+				"--actor", "alice",
+				"--effect-id", "eff-dec-1",
+				"--note", "split into smaller patch",
+				"--task-id", "t2",
+				"--redirect-title", "Smaller patch",
+				"--redirect-id", "t2-v2",
+				"--if-ledger-seq", "31",
+			},
+			wantMethod: "verify.decide_human",
+			expectParams: map[string]any{
+				"gate_id":       "gate-h1",
+				"decision":      "redirect",
+				"actor":         "alice",
+				"effect_id":     "eff-dec-1",
+				"note":          "split into smaller patch",
+				"task_id":       "t2",
+				"if_ledger_seq": float64(31),
+				"redirect_task": map[string]any{
+					"id":    "t2-v2",
+					"title": "Smaller patch",
+				},
+			},
+		},
+		{
+			name: "verify decide_human approve alias",
+			args: []string{
+				"--socket", srv.socketPath, "verify", "decide_human", "gate-h2",
+				"--decision", "approve", "--actor", "bob", "--effect-id", "eff-dec-2",
+			},
+			wantMethod: "verify.decide_human",
+			expectParams: map[string]any{
+				"gate_id":   "gate-h2",
+				"decision":  "approve",
+				"actor":     "bob",
+				"effect_id": "eff-dec-2",
+			},
+			absentParams: []string{"redirect_task", "note", "task_id"},
+		},
+		{
+			name: "budget release by effect-id",
+			args: []string{
+				"--socket", srv.socketPath, "budget", "release",
+				"--effect-id", "eff-res-1", "--reason", "aborted before call",
+			},
+			wantMethod: "budget.release",
+			expectParams: map[string]any{
+				"effect_id": "eff-res-1",
+				"reason":    "aborted before call",
+			},
+			absentParams: []string{"turn_id"},
+		},
+		{
+			name: "budget release by turn-id",
+			args: []string{
+				"--socket", srv.socketPath, "budget", "release",
+				"--turn-id", "turn-9", "--reason", "turn failed",
+			},
+			wantMethod: "budget.release",
+			expectParams: map[string]any{
+				"turn_id": "turn-9",
+				"reason":  "turn failed",
+			},
+			absentParams: []string{"effect_id"},
+		},
+		{
+			name: "goal create with circuit breaker merged into spec",
+			args: []string{
+				"--socket", srv.socketPath, "goal", "create",
+				"--title", "Overnight run",
+				"--spec", `{"owner":"ops"}`,
+				"--max-no-progress-turns", "4",
+				"--circuit-breaker-action", "paused",
+			},
+			wantMethod: "goal.create",
+			expectParams: map[string]any{
+				"title":                 "Overnight run",
+				"max_no_progress_turns": float64(4),
+				"spec": map[string]any{
+					"owner":                  "ops",
+					"circuit_breaker_action": "paused",
+				},
+			},
+		},
+		{
+			name: "goal create circuit breaker without spec",
+			args: []string{
+				"--socket", srv.socketPath, "goal", "create",
+				"--title", "Guarded goal",
+				"--circuit-breaker-action", "failed",
+			},
+			wantMethod: "goal.create",
+			expectParams: map[string]any{
+				"title": "Guarded goal",
+				"spec": map[string]any{
+					"circuit_breaker_action": "failed",
+				},
+			},
+		},
+		{
+			name: "goal transition waiting_external with wait_spec and if_ledger_seq",
+			args: []string{
+				"--socket", srv.socketPath, "goal", "transition", "g1", "waiting_external",
+				"--resume-at-ms", "1700000300000",
+				"--condition", "quota.reset",
+				"--gate-id", "gate-1",
+				"--reason", "cooldown",
+				"--if-ledger-seq", "18",
+			},
+			wantMethod: "goal.transition",
+			expectParams: map[string]any{
+				"id":            "g1",
+				"to_status":     "waiting_external",
+				"reason":        "cooldown",
+				"if_ledger_seq": float64(18),
+				"wait_spec": map[string]any{
+					"resume_at_ms": float64(1700000300000),
+					"condition":    "quota.reset",
+					"gate_id":      "gate-1",
+					"reason":       "cooldown",
+				},
+			},
+		},
+		{
+			name: "goal transition waiting_external reason-only populates wait_spec",
+			args: []string{
+				"--socket", srv.socketPath, "goal", "transition", "g1", "waiting_external",
+				"--reason", "await deploy",
+			},
+			wantMethod: "goal.transition",
+			expectParams: map[string]any{
+				"id":        "g1",
+				"to_status": "waiting_external",
+				"reason":    "await deploy",
+				"wait_spec": map[string]any{
+					"reason": "await deploy",
+				},
+			},
+		},
+		{
+			name: "goal transition active with reason does not attach wait_spec",
+			args: []string{
+				"--socket", srv.socketPath, "goal", "transition", "g1", "active",
+				"--reason", "resumed",
+			},
+			wantMethod: "goal.transition",
+			expectParams: map[string]any{
+				"id":        "g1",
+				"to_status": "active",
+				"reason":    "resumed",
+			},
+			absentParams: []string{"wait_spec"},
+		},
+		{
+			name: "task add with v0.2 retry and freshness flags",
+			args: []string{
+				"--socket", srv.socketPath, "task", "add",
+				"--goal", "g1", "--title", "Retryable work",
+				"--max-attempts", "5", "--not-before-ms", "1700000400000", "--if-ledger-seq", "7",
+			},
+			wantMethod: "task.add",
+			expectParams: map[string]any{
+				"goal_id":       "g1",
+				"title":         "Retryable work",
+				"max_attempts":  float64(5),
+				"not_before_ms": float64(1700000400000),
+				"if_ledger_seq": float64(7),
+			},
+		},
+		{
+			name:       "task list ready-only",
+			args:       []string{"--socket", srv.socketPath, "task", "list", "--goal", "g1", "--ready-only"},
+			wantMethod: "task.list",
+			expectParams: map[string]any{
+				"goal_id":    "g1",
+				"ready_only": true,
+			},
+		},
+		{
+			name: "task fail with taxonomy, auto-requeue, delay-ms, if-ledger-seq",
+			args: []string{
+				"--socket", srv.socketPath, "task", "fail", "t1",
+				"--error", "rate limited",
+				"--failure-class", "retryable",
+				"--auto-requeue",
+				"--delay-ms", "10000",
+				"--if-ledger-seq", "9",
+			},
+			wantMethod: "task.fail",
+			expectParams: map[string]any{
+				"id":            "t1",
+				"error":         "rate limited",
+				"failure_class": "retryable",
+				"auto_requeue":  true,
+				"delay_ms":      float64(10000),
+				"if_ledger_seq": float64(9),
+			},
+		},
+		{
+			name: "turn settle with v0.2 flags including no-progress mapped to progress:false",
+			args: []string{
+				"--socket", srv.socketPath, "turn", "settle",
+				"--turn", "turn-1", "--effect-id", "eff-s1",
+				"--status", "outcome_unknown",
+				"--failure-class", "outcome_unknown",
+				"--late-outcome",
+				"--no-progress",
+				"--fencing-token", "11",
+				"--if-ledger-seq", "15",
+				"--result", `{"note":"late"}`,
+			},
+			wantMethod: "turn.settle",
+			expectParams: map[string]any{
+				"turn_id":       "turn-1",
+				"effect_id":     "eff-s1",
+				"status":        "outcome_unknown",
+				"failure_class": "outcome_unknown",
+				"late_outcome":  true,
+				"progress":      false,
+				"fencing_token": float64(11),
+				"if_ledger_seq": float64(15),
+				"result":        map[string]any{"note": "late"},
+			},
+		},
+		{
+			name: "budget admit with reserve, effect-id, turn-id",
+			args: []string{
+				"--socket", srv.socketPath, "budget", "admit",
+				"--goal", "g1", "--units", "40",
+				"--reserve", "--effect-id", "eff-res-2", "--turn-id", "turn-2",
+			},
+			wantMethod: "budget.admit",
+			expectParams: map[string]any{
+				"goal_id":   "g1",
+				"units":     float64(40),
+				"reserve":   true,
+				"effect_id": "eff-res-2",
+				"turn_id":   "turn-2",
+			},
+		},
+		{
+			name: "budget spend with reservation-effect-id",
+			args: []string{
+				"--socket", srv.socketPath, "budget", "spend",
+				"--goal", "g1", "--effect-id", "eff-sp-1", "--units", "35",
+				"--turn", "turn-2", "--reservation-effect-id", "eff-res-2",
+			},
+			wantMethod: "budget.spend",
+			expectParams: map[string]any{
+				"goal_id":               "g1",
+				"effect_id":             "eff-sp-1",
+				"units":                 float64(35),
+				"turn_id":               "turn-2",
+				"reservation_effect_id": "eff-res-2",
+			},
+		},
+		{
+			name: "verify register with kind, task-id, if-ledger-seq",
+			args: []string{
+				"--socket", srv.socketPath, "verify", "register",
+				"--goal", "g1", "--name", "human-review",
+				"--kind", "human", "--task-id", "t2", "--if-ledger-seq", "22",
+			},
+			wantMethod: "verify.register_gate",
+			expectParams: map[string]any{
+				"goal_id":       "g1",
+				"name":          "human-review",
+				"required":      true,
+				"kind":          "human",
+				"task_id":       "t2",
+				"if_ledger_seq": float64(22),
+			},
+		},
+		{
+			name: "lease sweep with backoff-ms",
+			args: []string{
+				"--socket", srv.socketPath, "lease", "sweep",
+				"--now-ms", "1700000500000", "--backoff-ms", "2000",
+			},
+			wantMethod: "lease.sweep_expired",
+			expectParams: map[string]any{
+				"now_ms":     float64(1700000500000),
+				"backoff_ms": float64(2000),
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, stdout, stderr := runCLI(tc.args, "")
+			if code != ExitOK {
+				t.Fatalf("exit code = %d, want %d (stdout=%q stderr=%q)", code, ExitOK, stdout, stderr)
+			}
+			if stderr != "" {
+				t.Fatalf("unexpected stderr: %q", stderr)
+			}
+			req := srv.lastReq(t)
+			if req.Method != tc.wantMethod {
+				t.Fatalf("method = %q, want %q", req.Method, tc.wantMethod)
+			}
+			for k, wantVal := range tc.expectParams {
+				gotVal, ok := req.Params[k]
+				if !ok {
+					t.Errorf("missing param %q in %v", k, req.Params)
+					continue
+				}
+				if !reflect.DeepEqual(gotVal, wantVal) {
+					t.Errorf("param %q = %#v, want %#v", k, gotVal, wantVal)
+				}
+			}
+			for _, k := range tc.absentParams {
+				if v, ok := req.Params[k]; ok {
+					t.Errorf("unexpected param %q = %#v", k, v)
+				}
+			}
+		})
+	}
+}
+
+func TestTurnWatchExtendedTimeout(t *testing.T) {
+	t.Run("timeout calculation enforces timeout_ms + 5000ms floor unless user sets larger --timeout", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			base      time.Duration
+			timeoutMS optInt64
+			want      time.Duration
+		}{
+			{
+				name:      "default 5s + omitted timeout_ms (25s default) -> 30s",
+				base:      DefaultTimeout,
+				timeoutMS: optInt64{},
+				want:      30 * time.Second,
+			},
+			{
+				name:      "default 5s + timeout_ms 10000 -> 15s",
+				base:      DefaultTimeout,
+				timeoutMS: optInt64{set: true, val: 10000},
+				want:      15 * time.Second,
+			},
+			{
+				name:      "default 5s + timeout_ms 60000 -> 65s",
+				base:      DefaultTimeout,
+				timeoutMS: optInt64{set: true, val: 60000},
+				want:      65 * time.Second,
+			},
+			{
+				name:      "default 5s + timeout_ms 0 -> 5s",
+				base:      DefaultTimeout,
+				timeoutMS: optInt64{set: true, val: 0},
+				want:      5 * time.Second,
+			},
+			{
+				name:      "explicit larger --timeout 45s preserved over 15s floor",
+				base:      45 * time.Second,
+				timeoutMS: optInt64{set: true, val: 10000},
+				want:      45 * time.Second,
+			},
+			{
+				name:      "explicit smaller --timeout 100ms raised to timeout_ms + 5000ms",
+				base:      100 * time.Millisecond,
+				timeoutMS: optInt64{set: true, val: 200},
+				want:      5200 * time.Millisecond,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := resolveWatchClientTimeout(tc.base, tc.timeoutMS)
+				if got != tc.want {
+					t.Fatalf("resolveWatchClientTimeout(%v, %+v) = %v, want %v", tc.base, tc.timeoutMS, got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("end-to-end turn watch survives beyond short --timeout when server delays", func(t *testing.T) {
+		srv := startTestUDSServer(t, func(req recordedReq) ([]byte, time.Duration, bool) {
+			return okFrame(req.ID, map[string]any{
+				"events":    []any{},
+				"next_seq":  nil,
+				"timed_out": true,
+			}), 120 * time.Millisecond, false
+		})
+
+		// Sanity check: regular RPC with --timeout 30ms fails against 120ms server delay.
+		code, _, _ := runCLI([]string{"--socket", srv.socketPath, "--timeout", "30ms", "health"}, "")
+		if code != ExitUsageConn {
+			t.Fatalf("expected regular RPC with 30ms timeout to fail, got exit %d", code)
+		}
+
+		// turn watch extends client read timeout to at least timeout_ms + 5000ms, so 120ms succeeds.
+		code, stdout, stderr := runCLI([]string{
+			"--socket", srv.socketPath, "--timeout", "30ms",
+			"turn", "watch", "--goal", "g1", "--after-seq", "0", "--timeout-ms", "200",
+		}, "")
+		if code != ExitOK {
+			t.Fatalf("turn watch with leading --timeout failed: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+
+		// Also works when --timeout appears after turn watch.
+		code, stdout, stderr = runCLI([]string{
+			"turn", "watch", "--goal", "g1", "--timeout-ms", "200",
+			"--socket", srv.socketPath, "--timeout", "30ms",
+		}, "")
+		if code != ExitOK {
+			t.Fatalf("turn watch with trailing --timeout failed: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+	})
+}
+
+func TestV02ValidationErrorsAndHelp(t *testing.T) {
+	badInvocations := []struct {
+		name string
+		args []string
+	}{
+		{"task wait missing id", []string{"task", "wait", "--status", "waiting_human"}},
+		{"task wait missing status", []string{"task", "wait", "t1"}},
+		{"task wait invalid status", []string{"task", "wait", "t1", "--status", "paused"}},
+		{"task wait non-positive resume-at-ms", []string{"task", "wait", "t1", "--status", "waiting_external", "--resume-at-ms", "0"}},
+		{"task wait negative if-ledger-seq", []string{"task", "wait", "t1", "--status", "waiting_human", "--if-ledger-seq", "-1"}},
+		{"task requeue missing id", []string{"task", "requeue"}},
+		{"task requeue negative delay-ms", []string{"task", "requeue", "t1", "--delay-ms", "-5"}},
+		{"task requeue negative not-before-ms", []string{"task", "requeue", "t1", "--not-before-ms", "-1"}},
+		{"task requeue negative if-ledger-seq", []string{"task", "requeue", "t1", "--if-ledger-seq", "-2"}},
+		{"turn watch negative after-seq", []string{"turn", "watch", "--after-seq", "-1"}},
+		{"turn watch negative timeout-ms", []string{"turn", "watch", "--timeout-ms", "-10"}},
+		{"turn watch zero limit", []string{"turn", "watch", "--limit", "0"}},
+		{"verify decide missing gate-id", []string{"verify", "decide", "--decision", "approve", "--actor", "a", "--effect-id", "e1"}},
+		{"verify decide missing decision", []string{"verify", "decide", "g1", "--actor", "a", "--effect-id", "e1"}},
+		{"verify decide invalid decision", []string{"verify", "decide", "g1", "--decision", "defer", "--actor", "a", "--effect-id", "e1"}},
+		{"verify decide missing actor", []string{"verify", "decide", "g1", "--decision", "approve", "--effect-id", "e1"}},
+		{"verify decide missing effect-id", []string{"verify", "decide", "g1", "--decision", "approve", "--actor", "a"}},
+		{"verify decide negative if-ledger-seq", []string{"verify", "decide", "g1", "--decision", "approve", "--actor", "a", "--effect-id", "e1", "--if-ledger-seq", "-1"}},
+		{"budget release missing selector", []string{"budget", "release", "--reason", "oops"}},
+		{"budget admit reserve missing effect-id", []string{"budget", "admit", "--goal", "g1", "--units", "10", "--reserve"}},
+		{"goal create negative max-no-progress-turns", []string{"goal", "create", "--title", "x", "--max-no-progress-turns", "-1"}},
+		{"goal create invalid circuit-breaker-action", []string{"goal", "create", "--title", "x", "--circuit-breaker-action", "abort"}},
+		{"goal create non-object spec with circuit-breaker-action", []string{"goal", "create", "--title", "x", "--spec", "[1,2]", "--circuit-breaker-action", "paused"}},
+		{"goal transition non-positive resume-at-ms", []string{"goal", "transition", "g1", "waiting_external", "--resume-at-ms", "0"}},
+		{"goal transition negative if-ledger-seq", []string{"goal", "transition", "g1", "active", "--if-ledger-seq", "-1"}},
+		{"task add zero max-attempts", []string{"task", "add", "--goal", "g1", "--title", "x", "--max-attempts", "0"}},
+		{"task add negative not-before-ms", []string{"task", "add", "--goal", "g1", "--title", "x", "--not-before-ms", "-1"}},
+		{"task fail invalid failure-class", []string{"task", "fail", "t1", "--failure-class", "transient"}},
+		{"task fail negative delay-ms", []string{"task", "fail", "t1", "--delay-ms", "-1"}},
+		{"turn settle invalid failure-class", []string{"turn", "settle", "--turn", "t1", "--effect-id", "e1", "--failure-class", "bad"}},
+		{"turn settle negative if-ledger-seq", []string{"turn", "settle", "--turn", "t1", "--effect-id", "e1", "--if-ledger-seq", "-1"}},
+		{"verify register invalid kind", []string{"verify", "register", "--goal", "g1", "--name", "n", "--kind", "manual"}},
+		{"verify register negative if-ledger-seq", []string{"verify", "register", "--goal", "g1", "--name", "n", "--if-ledger-seq", "-1"}},
+		{"lease sweep negative backoff-ms", []string{"lease", "sweep", "--backoff-ms", "-1"}},
+	}
+	for _, tc := range badInvocations {
+		t.Run(tc.name, func(t *testing.T) {
+			code, _, stderr := runCLI(tc.args, "")
+			if code != ExitUsageConn {
+				t.Fatalf("args=%v exit=%d, want %d (stderr=%q)", tc.args, code, ExitUsageConn, stderr)
+			}
+			if strings.TrimSpace(stderr) == "" {
+				t.Fatalf("expected error message on stderr for args=%v", tc.args)
+			}
+		})
+	}
+
+	helpInvocations := [][]string{
+		{"task", "wait", "--help"},
+		{"task", "requeue", "--help"},
+		{"turn", "watch", "--help"},
+		{"budget", "release", "--help"},
+		{"verify", "decide", "--help"},
+		{"verify", "register", "--help"},
+	}
+	for _, argv := range helpInvocations {
+		code, stdout, stderr := runCLI(argv, "")
+		if code != ExitOK || !strings.Contains(stdout, "Usage:") {
+			t.Fatalf("help argv=%v failed: code=%d stdout=%q stderr=%q", argv, code, stdout, stderr)
+		}
+	}
 }

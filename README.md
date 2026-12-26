@@ -1,6 +1,6 @@
 # loopd
 
-`loopd` is a pure Node.js 24 + Go control-plane daemon and static Unix Domain Socket CLI (`loopctl`) for long-horizon agent workloads. Modeled after focused Unix daemons (`containerd`, `etcd`, `tailscaled`), the repository fits in `73` files, `15.6k` LOC, and **`0.60 MiB`** (`< 1 MiB`) with zero Python runtime, zero external runtime dependencies, six kernel primitives, and a single-writer SQLite WAL group-commit engine.
+`loopd` is a pure Node.js 24 + Go control-plane daemon and static Unix Domain Socket CLI (`loopctl`) for long-horizon agent workloads. Modeled after focused Unix daemons (`containerd`, `etcd`, `tailscaled`), it runs with zero Python runtime, zero external runtime dependencies, six orthogonal kernel primitives (`36` RPCs, Schema v2), and a single-writer SQLite WAL group-commit engine.
 
 ## Scope and Explicit Non-Goals
 
@@ -19,7 +19,7 @@ Explicit non-goals:
 ```text
 +-----------------------+       NDJSON / UDS        +--------------------------------------------+
 | loopctl (static Go)   | <-----------------------> | loopd (pre-compiled Node 24 daemon)        |
-| zero external deps    |   $LOOPD_SOCKET (0600)    |  - 6 primitives + system RPCs (31 total)   |
+| zero external deps    |   $LOOPD_SOCKET (0600)    |  - 6 primitives + system RPCs (36 total)   |
 +-----------------------+                           |  - Single-Writer Actor + WAL Group Commit  |
                                                     |  - Dedicated Read-Only Pool (query_only)   |
                                                     +---------------------+----------------------+
@@ -35,6 +35,7 @@ Enforced invariants:
 - **Zero file locks**: No `O_EXCL`, `flock`, or `.ts-effect.lock` in `loopd/src/`; writes batch inside one actor with per-op `SAVEPOINT` isolation.
 - **Locale-invariant CAS**: `effect_id` digests sort keys by UTF-16 code-unit order + SHA-256; `.localeCompare()` is banned by CI ratchet.
 - **Monotonic fencing tokens**: Every granted `lease.acquire` strictly advances `fencing_token`; stale holders cannot renew, release, or mutate tasks.
+- **Bounded execution control**: Zero-polling `turn.watch` long-poll, `if_ledger_seq` freshness CAS, `waiting_external`/`waiting_human` gates (`verify.decide_human`), atomic `lease.sweep_expired` reclamation with no-progress circuit breakers, and concurrent `reserved_units` budget holds.
 
 ## Quickstart
 
@@ -53,15 +54,15 @@ make test dst bench ratchet
 
 | Namespace | Methods | Responsibility |
 | --- | --- | --- |
-| `system` | `health`, `stats`, `shutdown` | Liveness, WAL/RPC histograms, graceful flush and socket unlink |
-| `goal` | `create`, `get`, `list`, `transition` | Optimistic-CAS goal lifecycle state machine |
-| `task` | `add`, `get`, `list`, `claim`, `complete`, `fail`, `supersede` | Acyclic task DAG (`CYCLE_DETECTED`), dependency readiness, leased mutation |
-| `lease` | `acquire`, `renew`, `release`, `sweep_expired` | Mutual exclusion with strictly monotonic `fencing_token` and TTL reaping |
-| `turn` | `begin`, `record_event`, `settle`, `recover`, `ledger` | Idempotent `effect_id` settlement and append-only SHA-256 event ledger |
-| `budget` | `configure`, `admit`, `spend`, `void`, `status` | Atomic bounded spend, `effect_id` CAS, symmetric `effect_ref`, single refund |
-| `verify` | `register_gate`, `record_result`, `evaluate` | Fail-closed required verification gate evaluation |
+| `system` | `health`, `stats`, `shutdown` | Liveness (`schema_version: 2`), WAL/RPC histograms, watch-abort shutdown |
+| `goal` | `create`, `get`, `list`, `transition` | Optimistic-CAS goal FSM, wait states, no-progress circuit breakers |
+| `task` | `add`, `get`, `list`, `claim`, `complete`, `fail`, `supersede`, `wait`, `requeue` | Acyclic DAG (`CYCLE_DETECTED`), wait/backoff gates, failure taxonomy |
+| `lease` | `acquire`, `renew`, `release`, `sweep_expired` | Monotonic `fencing_token` leases, atomic expiry reclamation & timer wake |
+| `turn` | `begin`, `record_event`, `settle`, `recover`, `ledger`, `watch` | Idempotent `effect_id`, non-clobbering `late_outcome`, long-poll `watch` |
+| `budget` | `configure`, `admit`, `spend`, `void`, `release`, `status` | Concurrent `reserved_units` holds, atomic settle/release, single refund |
+| `verify` | `register_gate`, `record_result`, `decide_human`, `evaluate` | Fail-closed automated & human (`approve`/`reject`/`redirect`) gates |
 
-Layout (`73` files, `15.6k` LOC, `0.60 MiB`): `loopd/` (`4,561` LOC: `storage/`, `primitives/`, `server/`) · `cmd/loopctl/` (`2,565` LOC static Go CLI) · `tests/dst/` (`SIGKILL`, fencing, CAS, DAG/budget & CLI suites) · `scripts/` (`bench_loopd.mjs`, `ratchet_check.py`).
+Layout: `loopd/` (Schema v2 `storage/`, 6 `primitives/`, UDS `server/`) · `cmd/loopctl/` (static Go CLI) · `tests/dst/` (`SIGKILL`, fencing, CAS, DAG/budget, watch & CLI suites) · `scripts/` (`bench_loopd.mjs`, `ratchet_check.py`).
 
 ## Scoreboard
 
