@@ -22,6 +22,9 @@ LOCK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("O_EXCL", re.compile(r"\bO_EXCL\b")),
 )
 LOCALE_COMPARE_RE = re.compile(r"(?:\?\.|\.)\s*localeCompare\b")
+HARD_KERNEL_CAP_LOC = 8000
+DEFAULT_KERNEL_MILESTONE = "v0.1"
+MILESTONE_RE = re.compile(r"^v(\d+)\.(\d+)$")
 MONOTONIC_KEYS = (
     "max_readme_bytes",
     "max_readme_lines",
@@ -29,6 +32,16 @@ MONOTONIC_KEYS = (
     "max_total_bytes",
     "max_loopd_core_loc",
 )
+
+
+def parse_kernel_milestone(cfg: dict[str, Any]) -> tuple[str, tuple[int, int] | None]:
+    raw = cfg.get("kernel_milestone", DEFAULT_KERNEL_MILESTONE)
+    if not isinstance(raw, str):
+        return str(raw), None
+    m = MILESTONE_RE.fullmatch(raw)
+    if not m:
+        return raw, None
+    return raw, (int(m.group(1)), int(m.group(2)))
 
 
 def git_out(repo: Path, *args: str) -> bytes:
@@ -146,11 +159,18 @@ def scan_repo(repo: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[dic
     if locale_hits:
         violations.append({"check": "loopd_locale_compare", "count": len(locale_hits), "sample": locale_hits[:10],
                            "message": f"found {len(locale_hits)} bare .localeCompare() call(s) in loopd/src/"})
+    milestone_str, milestone_ver = parse_kernel_milestone(cfg)
+    if milestone_ver is None:
+        violations.append({"check": "kernel_milestone", "value": milestone_str,
+                           "message": f"invalid kernel_milestone '{milestone_str}': expected 'v<major>.<minor>'"})
     for key, actual in (("max_total_loc", total_loc), ("max_loopd_core_loc", loopd_loc)):
         if key not in cfg:
             violations.append({"check": "config_key", "key": key, "message": f"missing required ceiling key '{key}'"})
             continue
         ceiling = int(cfg[key])
+        if key == "max_loopd_core_loc" and ceiling > HARD_KERNEL_CAP_LOC:
+            violations.append({"check": "kernel_hard_cap", "key": key, "ceiling": ceiling, "hard_cap": HARD_KERNEL_CAP_LOC,
+                               "message": f"{key} ceiling {ceiling} exceeds HARD_KERNEL_CAP_LOC ({HARD_KERNEL_CAP_LOC})"})
         if actual > ceiling:
             violations.append({"check": "loc_ceiling", "key": key, "actual": actual, "max": ceiling,
                                "message": f"{key} exceeded: {actual} > {ceiling}"})
@@ -181,11 +201,34 @@ def check_base_ref(repo: Path, cfg_rel: str, cfg: dict[str, Any], base_ref: str,
     if proc.returncode != 0:
         return []
     base_cfg = json.loads(proc.stdout.decode("utf-8"))
-    return [
-        {"check": "ratchet_monotonicity", "key": k, "base": int(base_cfg[k]), "current": int(cfg[k]),
-         "message": f"refusing ceiling increase on {k}: {base_cfg[k]} -> {cfg[k]}"}
-        for k in keys if k in base_cfg and k in cfg and int(cfg[k]) > int(base_cfg[k])
-    ]
+    base_ms_str, base_ms_ver = parse_kernel_milestone(base_cfg)
+    head_ms_str, head_ms_ver = parse_kernel_milestone(cfg)
+    violations: list[dict[str, Any]] = []
+    if head_ms_ver is None:
+        violations.append({"check": "kernel_milestone", "value": head_ms_str,
+                           "message": f"invalid kernel_milestone '{head_ms_str}': expected 'v<major>.<minor>'"})
+    elif base_ms_ver is not None and head_ms_ver < base_ms_ver:
+        violations.append({"check": "ratchet_milestone_regression", "base": base_ms_str, "current": head_ms_str,
+                           "message": f"refusing kernel_milestone regression: {base_ms_str} -> {head_ms_str}"})
+    milestone_advanced = base_ms_ver is not None and head_ms_ver is not None and head_ms_ver > base_ms_ver
+    for k in keys:
+        if k not in base_cfg:
+            continue
+        if k not in cfg:
+            violations.append({"check": "ratchet_monotonicity", "key": k, "base": int(base_cfg[k]), "current": None,
+                               "message": f"refusing removal of ceiling key {k} (base={base_cfg[k]})"})
+            continue
+        base_val, head_val = int(base_cfg[k]), int(cfg[k])
+        if k == "max_loopd_core_loc" and milestone_advanced:
+            if head_val > HARD_KERNEL_CAP_LOC:
+                violations.append({"check": "ratchet_monotonicity", "key": k, "base": base_val, "current": head_val,
+                                   "hard_cap": HARD_KERNEL_CAP_LOC,
+                                   "message": f"refusing milestone ceiling increase on {k} ({base_ms_str} -> {head_ms_str}): {head_val} exceeds HARD_KERNEL_CAP_LOC ({HARD_KERNEL_CAP_LOC})"})
+            continue
+        if head_val > base_val:
+            violations.append({"check": "ratchet_monotonicity", "key": k, "base": base_val, "current": head_val,
+                               "message": f"refusing ceiling increase on {k}: {base_val} -> {head_val}"})
+    return violations
 
 
 def ratchet_ceilings(cfg_path: Path, cfg: dict[str, Any], metrics: dict[str, Any], dry_run: bool) -> tuple[dict[str, Any], dict[str, dict[str, int]], list[dict[str, Any]]]:
@@ -236,9 +279,11 @@ def main(argv: list[str] | None = None) -> int:
             cfg, ceiling_updates, upd_errors = ratchet_ceilings(cfg_path, cfg, metrics, args.dry_run)
             violations.extend(upd_errors)
 
+    milestone_str, _ = parse_kernel_milestone(cfg)
     report = {
         "passed": not violations, "dry_run": args.dry_run,
         "mode": "readme-only" if args.check_readme else "full",
+        "kernel_milestone": milestone_str, "hard_kernel_cap_loc": HARD_KERNEL_CAP_LOC,
         "metrics": metrics, "ceilings": {k: int(cfg[k]) for k in MONOTONIC_KEYS if k in cfg},
         "ceiling_updates": ceiling_updates, "violation_count": len(violations), "violations": violations,
     }
