@@ -1,0 +1,241 @@
+#!/usr/bin/env python3
+"""Hard blocking anti-entropy ratchet gate for loopd (stdlib-only)."""
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+JS_EXTS = {".ts", ".mts", ".cts", ".js", ".mjs", ".cjs"}
+JS_TOKEN_RE = re.compile(
+    r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`|//[^\n]*|/\*[\s\S]*?\*/'
+)
+LOCK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("withFileMutationLock", re.compile(r"\bwithFileMutationLock\b")),
+    ("flock", re.compile(r"\bflock\b")),
+    (".ts-effect.lock", re.compile(r"\.ts-effect\.lock")),
+    ("O_EXCL", re.compile(r"\bO_EXCL\b")),
+)
+LOCALE_COMPARE_RE = re.compile(r"(?:\?\.|\.)\s*localeCompare\b")
+MONOTONIC_KEYS = ("max_readme_bytes", "max_readme_lines", "max_total_loc", "max_legacy_loopx_loc", "max_loopd_core_loc")
+
+
+def git_out(repo: Path, *args: str) -> bytes:
+    proc = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(f"git {' '.join(args)} failed: {proc.stderr.decode('utf-8', 'replace').strip()}")
+    return proc.stdout
+
+
+def count_lines(raw: bytes) -> int:
+    return 0 if not raw else raw.count(b"\n") + (0 if raw.endswith(b"\n") else 1)
+
+
+def strip_js_comments(text: str) -> str:
+    return JS_TOKEN_RE.sub(lambda m: "\n" * m.group(0).count("\n") if m.group(0).startswith(("//", "/*")) else m.group(0), text)
+
+
+def check_readme(repo: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    readme = repo / "README.md"
+    if not readme.is_file():
+        return {"readme_bytes": None, "readme_lines": None}, [{"check": "readme", "message": "README.md missing"}]
+    raw = readme.read_bytes()
+    nbytes, nlines = len(raw), count_lines(raw)
+    violations: list[dict[str, Any]] = []
+    if nbytes > int(cfg["max_readme_bytes"]):
+        violations.append({"check": "readme_bytes", "actual": nbytes, "max": int(cfg["max_readme_bytes"]),
+                           "message": f"README.md size {nbytes} B exceeds {cfg['max_readme_bytes']} B"})
+    if nlines > int(cfg["max_readme_lines"]):
+        violations.append({"check": "readme_lines", "actual": nlines, "max": int(cfg["max_readme_lines"]),
+                           "message": f"README.md lines {nlines} exceeds {cfg['max_readme_lines']}"})
+    return {"readme_bytes": nbytes, "readme_lines": nlines}, violations
+
+
+def scan_loopd_src(repo: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    raw_list = git_out(repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "loopd/src")
+    lock_hits: list[dict[str, Any]] = []
+    locale_hits: list[dict[str, Any]] = []
+    for entry in raw_list.split(b"\0"):
+        if not entry:
+            continue
+        rel = entry.decode("utf-8")
+        full = repo / rel
+        if not full.is_file() or full.is_symlink():
+            continue
+        raw = full.read_bytes()
+        if b"\x00" in raw:
+            continue
+        text = raw.decode("utf-8", errors="replace")
+        scanned = strip_js_comments(text) if Path(rel).suffix.lower() in JS_EXTS else text
+        for lineno, line in enumerate(scanned.splitlines(), 1):
+            for name, pat in LOCK_PATTERNS:
+                if pat.search(line):
+                    lock_hits.append({"path": rel, "line": lineno, "pattern": name})
+            if LOCALE_COMPARE_RE.search(line):
+                locale_hits.append({"path": rel, "line": lineno})
+    return lock_hits, locale_hits
+
+
+def scan_repo(repo: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    tracked = [p.decode("utf-8") for p in git_out(repo, "ls-files", "-z").split(b"\0") if p]
+    bin_exts = {e.lower() for e in cfg["forbidden_binary_extensions"]}
+    forbid_dirs = [d.strip("/") for d in cfg["forbidden_dirs"]]
+    forbid_files = set(cfg["forbidden_files"])
+    svgs: list[str] = []
+    binaries: list[dict[str, str]] = []
+    dir_hits: dict[str, int] = {}
+    file_hits: list[str] = []
+    total_loc = legacy_loc = loopd_loc = 0
+
+    for rel in tracked:
+        if rel.lower().endswith(".svg"):
+            svgs.append(rel)
+        is_ext_bin = Path(rel).suffix.lower() in bin_exts
+        if is_ext_bin:
+            binaries.append({"path": rel, "reason": "extension"})
+        for d in forbid_dirs:
+            if rel == d or rel.startswith(d + "/"):
+                dir_hits[d] = dir_hits.get(d, 0) + 1
+        if rel in forbid_files:
+            file_hits.append(rel)
+        full = repo / rel
+        if not full.is_file() or full.is_symlink():
+            continue
+        raw = full.read_bytes()
+        if raw and b"\x00" in raw:
+            if not is_ext_bin:
+                binaries.append({"path": rel, "reason": "nul_byte"})
+            continue
+        if not is_ext_bin:
+            lines = count_lines(raw)
+            total_loc += lines
+            if rel.startswith("loopx/"):
+                legacy_loc += lines
+            elif rel.startswith("loopd/src/"):
+                loopd_loc += lines
+
+    lock_hits, locale_hits = scan_loopd_src(repo)
+    tags = [t for t in git_out(repo, "tag", "--list").decode("utf-8", "replace").splitlines() if t]
+    bad_tags = [t for t in tags if any(fnmatch.fnmatchcase(t, pat) for pat in cfg["forbidden_tag_patterns"])]
+
+    violations: list[dict[str, Any]] = []
+    if binaries:
+        violations.append({"check": "binary_files", "count": len(binaries), "sample": binaries[:10],
+                           "message": f"found {len(binaries)} tracked binary file(s)"})
+    if svgs:
+        violations.append({"check": "svg_files", "count": len(svgs), "sample": svgs[:10],
+                           "message": f"found {len(svgs)} tracked .svg file(s)"})
+    for d, cnt in sorted(dir_hits.items()):
+        violations.append({"check": "forbidden_dir", "path": d, "count": cnt,
+                           "message": f"forbidden Non-Goal dir '{d}' has {cnt} tracked file(s)"})
+    for f in sorted(file_hits):
+        violations.append({"check": "forbidden_file", "path": f, "message": f"forbidden installer/telemetry file '{f}'"})
+    if lock_hits:
+        violations.append({"check": "loopd_file_locks", "count": len(lock_hits), "sample": lock_hits[:10],
+                           "message": f"found {len(lock_hits)} forbidden file-lock primitive(s) in loopd/src/"})
+    if locale_hits:
+        violations.append({"check": "loopd_locale_compare", "count": len(locale_hits), "sample": locale_hits[:10],
+                           "message": f"found {len(locale_hits)} bare .localeCompare() call(s) in loopd/src/"})
+    for key, actual in (("max_total_loc", total_loc), ("max_legacy_loopx_loc", legacy_loc), ("max_loopd_core_loc", loopd_loc)):
+        ceiling = int(cfg[key])
+        if actual > ceiling:
+            violations.append({"check": "loc_ceiling", "key": key, "actual": actual, "max": ceiling,
+                               "message": f"{key} exceeded: {actual} > {ceiling}"})
+    if bad_tags:
+        violations.append({"check": "tag_hygiene", "count": len(bad_tags), "sample": bad_tags[:10],
+                           "message": f"found {len(bad_tags)} forbidden tag(s): {', '.join(bad_tags[:5])}"})
+
+    metrics = {
+        "tracked_files": len(tracked), "total_loc": total_loc, "legacy_loopx_loc": legacy_loc,
+        "loopd_core_loc": loopd_loc, "binary_files": len(binaries), "svg_files": len(svgs),
+        "forbidden_dir_files": sum(dir_hits.values()), "forbidden_files": len(file_hits),
+        "loopd_file_lock_hits": len(lock_hits), "loopd_locale_compare_hits": len(locale_hits),
+        "forbidden_tags": len(bad_tags),
+    }
+    return metrics, violations
+
+
+def check_base_ref(repo: Path, cfg_rel: str, cfg: dict[str, Any], base_ref: str, keys: tuple[str, ...]) -> list[dict[str, Any]]:
+    proc = subprocess.run(["git", "-C", str(repo), "show", f"{base_ref}:{cfg_rel}"], capture_output=True, check=False)
+    if proc.returncode != 0:
+        return []
+    base_cfg = json.loads(proc.stdout.decode("utf-8"))
+    return [
+        {"check": "ratchet_monotonicity", "key": k, "base": int(base_cfg[k]), "current": int(cfg[k]),
+         "message": f"refusing ceiling increase on {k}: {base_cfg[k]} -> {cfg[k]}"}
+        for k in keys if k in base_cfg and int(cfg[k]) > int(base_cfg[k])
+    ]
+
+
+def ratchet_ceilings(cfg_path: Path, cfg: dict[str, Any], metrics: dict[str, Any], dry_run: bool) -> tuple[dict[str, Any], dict[str, dict[str, int]], list[dict[str, Any]]]:
+    updated, changes, errors = dict(cfg), {}, []
+    for key, actual, allow_zero in (("max_total_loc", metrics["total_loc"], True),
+                                    ("max_legacy_loopx_loc", metrics["legacy_loopx_loc"], True),
+                                    ("max_loopd_core_loc", metrics["loopd_core_loc"], False)):
+        cur = int(cfg[key])
+        if actual > cur:
+            errors.append({"check": "update_ceilings", "key": key, "actual": actual, "max": cur,
+                           "message": f"cannot raise {key}: actual {actual} > ceiling {cur}"})
+        elif actual < cur and (allow_zero or actual > 0):
+            changes[key] = {"old": cur, "new": actual}
+            updated[key] = actual
+    if changes and not errors and not dry_run:
+        cfg_path.write_text(json.dumps(updated, indent=2) + "\n", encoding="utf-8")
+        return updated, changes, errors
+    return cfg, changes, errors
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(description="Hard blocking anti-entropy ratchet gate for loopd.")
+    ap.add_argument("--config", default=".github/ratchet.json")
+    ap.add_argument("--check-readme", action="store_true", help="Run only README bytes/lines gate")
+    ap.add_argument("--update-ceilings", action="store_true", help="Lower LOC ceilings only (never raises)")
+    ap.add_argument("--base-ref", default="", help="Git ref whose ratchet ceilings cannot be raised")
+    ap.add_argument("--dry-run", action="store_true", help="Report findings without modifying config or failing exit")
+    ap.add_argument("--json", action="store_true", help="Emit JSON only")
+    args = ap.parse_args(argv)
+
+    repo = Path(git_out(Path.cwd(), "rev-parse", "--show-toplevel").decode("utf-8").strip())
+    cfg_path = (repo / args.config).resolve()
+    cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg_rel = cfg_path.relative_to(repo).as_posix()
+    metrics, violations = check_readme(repo, cfg)
+    ceiling_updates: dict[str, dict[str, int]] = {}
+    if args.check_readme:
+        if args.base_ref:
+            violations.extend(check_base_ref(repo, cfg_rel, cfg, args.base_ref, ("max_readme_bytes", "max_readme_lines")))
+    else:
+        repo_metrics, repo_violations = scan_repo(repo, cfg)
+        metrics.update(repo_metrics)
+        violations.extend(repo_violations)
+        if args.base_ref:
+            violations.extend(check_base_ref(repo, cfg_rel, cfg, args.base_ref, MONOTONIC_KEYS))
+        if args.update_ceilings:
+            cfg, ceiling_updates, upd_errors = ratchet_ceilings(cfg_path, cfg, metrics, args.dry_run)
+            violations.extend(upd_errors)
+
+    report = {
+        "passed": not violations, "dry_run": args.dry_run,
+        "mode": "readme-only" if args.check_readme else "full",
+        "metrics": metrics, "ceilings": {k: int(cfg[k]) for k in MONOTONIC_KEYS},
+        "ceiling_updates": ceiling_updates, "violation_count": len(violations), "violations": violations,
+    }
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        print(f"{'[DRY-RUN] ' if args.dry_run else ''}loopd ratchet gate: {'PASS' if report['passed'] else 'FAIL'} ({len(violations)} violation(s))")
+        for v in violations:
+            print(f"  [FAIL] {v['check']}: {v['message']}")
+        for k, d in ceiling_updates.items():
+            print(f"  [RATCHET] {'would lower' if args.dry_run else 'lowered'} {k}: {d['old']} -> {d['new']}")
+        print(json.dumps(report, indent=2))
+    return 0 if (report["passed"] or args.dry_run) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
