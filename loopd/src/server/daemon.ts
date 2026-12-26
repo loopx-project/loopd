@@ -3,8 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { createPrimitivesRouter } from "../primitives/index.ts";
-import { WalEngine } from "../storage/index.ts";
+import { LedgerWatchHub, createPrimitivesRouter } from "../primitives/index.ts";
+import { SCHEMA_VERSION, WalEngine } from "../storage/index.ts";
 import { defaultSocketPath } from "./cli_fallback.ts";
 import { UdsServer, type RpcDispatcher } from "./uds_server.ts";
 
@@ -173,6 +173,7 @@ function adaptRouterDispatcher(router: unknown): RpcDispatcher {
 export interface RunningDaemon {
   config: DaemonConfig;
   wal: WalEngine;
+  watchHub: LedgerWatchHub;
   server: UdsServer;
   close: () => Promise<void>;
 }
@@ -188,22 +189,36 @@ export async function startDaemon(config: DaemonConfig): Promise<RunningDaemon> 
     readPoolSize: config.readPoolSize,
   });
 
-  const router = createPrimitivesRouter(wal);
+  const watchHub = new LedgerWatchHub();
+  const unsubscribeCommit = wal.subscribeCommit(
+    (maxSeq) => watchHub.notifyCommit(maxSeq),
+    () => watchHub.abortAll("Storage engine closed"),
+  );
+
+  const router = createPrimitivesRouter(wal, Date.now, { watchHub });
   const dispatch = adaptRouterDispatcher(router);
 
   const server = new UdsServer({
     socketPath: config.socketPath,
     dbPath: config.dbPath,
     pidPath: config.pidPath,
+    schemaVersion: SCHEMA_VERSION,
     dispatch,
     getStorageStats: () => ({ ...wal.stats() }),
+    onShuttingDown: () => watchHub.abortAll("Daemon is shutting down"),
     onFlush: () => wal.flush(),
-    onShutdown: () => wal.close(),
+    onShutdown: async () => {
+      unsubscribeCommit();
+      watchHub.abortAll("Daemon is shutting down");
+      await wal.close();
+    },
   });
 
   try {
     await server.start();
   } catch (err) {
+    unsubscribeCommit();
+    watchHub.abortAll("Daemon failed to start");
     await wal.close();
     throw err;
   }
@@ -211,6 +226,7 @@ export async function startDaemon(config: DaemonConfig): Promise<RunningDaemon> 
   return {
     config,
     wal,
+    watchHub,
     server,
     close: () => server.close(),
   };

@@ -1,7 +1,7 @@
 export type LoopdErrorCode =
   | "INVALID_ARGUMENT" | "NOT_FOUND" | "CONFLICT" | "LEASE_EXPIRED"
   | "CYCLE_DETECTED" | "BUDGET_EXCEEDED" | "GATE_FAILED"
-  | "METHOD_NOT_FOUND" | "INTERNAL_ERROR";
+  | "METHOD_NOT_FOUND" | "UNAVAILABLE" | "INTERNAL_ERROR";
 
 export interface SerializedLoopdError {
   code: LoopdErrorCode;
@@ -111,4 +111,27 @@ export function optionalStringArray(value: unknown, field: string): string[] {
     if (!seen.has(item)) { seen.add(item); out.push(item); }
   }
   return out;
+}
+
+export function requireEnum<T extends string>(
+  value: unknown,
+  field: string,
+  allowed: readonly T[],
+): T {
+  const str = requireNonEmptyString(value, field);
+  if (!allowed.includes(str as T)) {
+    throw new LoopdError("INVALID_ARGUMENT", `${field} must be one of: ${allowed.join(", ")}`, {
+      field,
+      value: str,
+    });
+  }
+  return str as T;
+}
+
+export function optionalEnum<T extends string>(
+  value: unknown,
+  field: string,
+  allowed: readonly T[],
+): T | undefined {
+  return value === undefined || value === null ? undefined : requireEnum(value, field, allowed);
 }

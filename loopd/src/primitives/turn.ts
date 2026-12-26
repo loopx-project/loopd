@@ -1,20 +1,37 @@
 import { randomUUID } from "node:crypto";
 
 import {
-  LoopdError, optionalNonNegativeInt, optionalObject,
-  optionalPositiveInt, optionalString, requireNonEmptyString,
+  LoopdError, optionalBoolean, optionalEnum, optionalNonNegativeInt,
+  optionalObject, optionalPositiveInt, optionalString, optionalStringArray,
+  requireBoolean, requireEnum, requireNonEmptyString,
 } from "./errors.ts";
 import {
-  appendLedgerEvent, canonicalJson, checkIdempotencyReceipt, parseJsonObject,
-  requireGoalExists, sha256Hex, storeIdempotencyReceipt,
-  type Clock, type LedgerEventRecord, type StorageBackend, type TurnRecord, type TurnStatus,
+  assertFreshLedger, recordTurnProgress, releaseTurnReservations,
+  type RecordTurnProgressResult,
+} from "./tx_helpers.ts";
+import {
+  FAILURE_CLASSES, appendLedgerEvent, canonicalJson, checkIdempotencyReceipt,
+  parseJsonObject, requireGoalExists, sha256Hex, storeIdempotencyReceipt,
+  type Clock, type FailureClass, type LedgerEventRecord, type StorageBackend,
+  type TurnRecord, type TurnStatus, type WatchHub, type WatchResult,
 } from "./types.ts";
+import { LedgerWatchHub } from "./watch.ts";
 
-const SETTLED_TURN_STATUSES: readonly TurnStatus[] = ["completed", "failed", "canceled", "settled", "aborted"];
+const SETTLED_TURN_STATUSES: readonly TurnStatus[] = [
+  "completed", "failed", "canceled", "handover", "outcome_unknown",
+] as const;
+const RELEASE_ON_SETTLE: ReadonlySet<TurnStatus> = new Set([
+  "failed", "canceled", "handover", "outcome_unknown",
+]);
+const DEFAULT_WATCH_TIMEOUT_MS = 25_000;
+const MAX_WATCH_TIMEOUT_MS = 60_000;
+const DEFAULT_WATCH_LIMIT = 200;
+const MAX_WATCH_LIMIT = 1_000;
 
 interface TurnRow {
   id: string; goal_id: string; task_id: string | null; agent_id: string; status: TurnStatus;
   effect_id: string | null; result_json: string | null; started_at_ms: number; settled_at_ms: number | null;
+  failure_class: FailureClass | null; progress_made: number;
 }
 interface LedgerRow {
   seq: number; goal_id: string; turn_id: string | null; kind: string;
@@ -23,6 +40,9 @@ interface LedgerRow {
 
 export interface TurnSettleResult {
   turn: TurnRecord; effect_id: string; request_digest: string; replayed: boolean;
+  late_outcome_recorded?: boolean; late_event_seq?: number;
+  released_reservations?: { released_count: number; released_units: number };
+  circuit_breaker?: RecordTurnProgressResult;
 }
 
 function rowToTurn(row: TurnRow): TurnRecord {
@@ -31,6 +51,7 @@ function rowToTurn(row: TurnRow): TurnRecord {
     status: row.status, effect_id: row.effect_id,
     result: row.result_json !== null ? parseJsonObject(row.result_json) : null,
     started_at_ms: row.started_at_ms, settled_at_ms: row.settled_at_ms,
+    failure_class: row.failure_class ?? null, progress_made: (row.progress_made ?? 1) === 1,
   };
 }
 
@@ -41,16 +62,30 @@ function rowToEvent(row: LedgerRow): LedgerEventRecord {
   };
 }
 
-export function createTurnHandlers(storage: StorageBackend, clock: Clock) {
+export function createTurnHandlers(storage: StorageBackend, clock: Clock, watchHub?: WatchHub) {
+  let activeWatchHub = watchHub;
+  if (!activeWatchHub) {
+    const localHub = new LedgerWatchHub();
+    if (typeof storage.subscribeCommit === "function") {
+      storage.subscribeCommit(
+        (maxSeq) => localHub.notifyCommit(maxSeq),
+        () => localHub.abortAll("Storage engine closed"),
+      );
+    }
+    activeWatchHub = localHub;
+  }
+
   return {
     "turn.begin": async (params: Record<string, unknown>): Promise<{ turn: TurnRecord }> => {
       const goalId = requireNonEmptyString(params.goal_id, "goal_id");
       const agentId = requireNonEmptyString(params.agent_id, "agent_id");
       const taskId = optionalString(params.task_id, "task_id");
       const id = optionalString(params.id, "id") ?? `turn_${randomUUID()}`;
+      const ifLedgerSeq = optionalNonNegativeInt(params.if_ledger_seq, "if_ledger_seq");
 
       const turn = await storage.enqueueWrite((db) => {
         requireGoalExists(db, goalId);
+        assertFreshLedger(db, goalId, ifLedgerSeq);
         if (taskId !== null) {
           const taskRow = db.prepare("SELECT id, goal_id FROM tasks WHERE id = ?").get(taskId) as
             | { id: string; goal_id: string } | undefined;
@@ -65,13 +100,17 @@ export function createTurnHandlers(storage: StorageBackend, clock: Clock) {
 
         const now = clock();
         db.prepare(
-          "INSERT INTO turns (id, goal_id, task_id, agent_id, status, effect_id, result_json, started_at_ms, settled_at_ms) VALUES (?, ?, ?, ?, 'running', NULL, NULL, ?, NULL)",
+          "INSERT INTO turns (id, goal_id, task_id, agent_id, status, effect_id, result_json, started_at_ms, settled_at_ms, failure_class, progress_made) VALUES (?, ?, ?, ?, 'running', NULL, NULL, ?, NULL, NULL, 1)",
         ).run(id, goalId, taskId, agentId, now);
         appendLedgerEvent(db, {
           goal_id: goalId, turn_id: id, kind: "turn.began",
           payload: { task_id: taskId, agent_id: agentId }, created_at_ms: now,
         });
-        return { id, goal_id: goalId, task_id: taskId, agent_id: agentId, status: "running" as TurnStatus, effect_id: null, result: null, started_at_ms: now, settled_at_ms: null };
+        return {
+          id, goal_id: goalId, task_id: taskId, agent_id: agentId,
+          status: "running" as TurnStatus, effect_id: null, result: null,
+          started_at_ms: now, settled_at_ms: null, failure_class: null, progress_made: true,
+        };
       });
       return { turn };
     },
@@ -109,36 +148,100 @@ export function createTurnHandlers(storage: StorageBackend, clock: Clock) {
     "turn.settle": async (params: Record<string, unknown>): Promise<TurnSettleResult> => {
       const turnId = requireNonEmptyString(params.turn_id ?? params.id, "turn_id");
       const effectId = requireNonEmptyString(params.effect_id, "effect_id");
-      const statusRaw = params.status === undefined || params.status === null ? "completed" : requireNonEmptyString(params.status, "status");
-      if (!SETTLED_TURN_STATUSES.includes(statusRaw as TurnStatus)) {
-        throw new LoopdError("INVALID_ARGUMENT", `status must be one of: ${SETTLED_TURN_STATUSES.join(", ")}`, { field: "status", value: statusRaw });
-      }
-      const status = statusRaw as TurnStatus;
+      const status = params.status === undefined || params.status === null
+        ? "completed"
+        : requireEnum(params.status, "status", SETTLED_TURN_STATUSES);
+      const failureClass = optionalEnum(params.failure_class, "failure_class", FAILURE_CLASSES);
+      const explicitProgress = params.progress === undefined || params.progress === null
+        ? undefined
+        : requireBoolean(params.progress, "progress");
+      const lateOutcome = optionalBoolean(params.late_outcome, "late_outcome", false);
+      const fencingToken = optionalPositiveInt(params.fencing_token ?? params.lease_fencing_token, "fencing_token");
       const result = optionalObject(params.result, "result");
-      const requestDigest = sha256Hex(canonicalJson({ op: "turn.settle", turn_id: turnId, status, result }));
+      const ifLedgerSeq = optionalNonNegativeInt(params.if_ledger_seq, "if_ledger_seq");
+
+      const digestInput: Record<string, unknown> = { op: "turn.settle", turn_id: turnId, status, result };
+      if (failureClass !== undefined) digestInput.failure_class = failureClass;
+      if (explicitProgress !== undefined) digestInput.progress = explicitProgress;
+      if (lateOutcome) digestInput.late_outcome = true;
+      if (fencingToken !== undefined) digestInput.fencing_token = fencingToken;
+      const requestDigest = sha256Hex(canonicalJson(digestInput));
       const resultJson = canonicalJson(result);
 
       return storage.enqueueWrite((db) => {
+        // CRITICAL ORDER: verify idempotency receipt BEFORE assertFreshLedger.
         const replayed = checkIdempotencyReceipt<TurnSettleResult>(db, effectId, requestDigest);
         if (replayed) return replayed;
 
         const turn = db.prepare("SELECT * FROM turns WHERE id = ?").get(turnId) as unknown as TurnRow | undefined;
         if (!turn) throw new LoopdError("NOT_FOUND", `Turn not found: ${turnId}`, { turn_id: turnId });
-        if (turn.settled_at_ms !== null || (turn.status !== "running" && turn.status !== "active")) {
-          throw new LoopdError("CONFLICT", `Turn ${turnId} is already settled (status=${turn.status})`, {
-            turn_id: turnId, status: turn.status, existing_effect_id: turn.effect_id,
-          });
-        }
 
         const now = clock();
+        const isAlreadySettled = turn.settled_at_ms !== null || (turn.status !== "running" && turn.status !== "active");
+        if (isAlreadySettled) {
+          if (!lateOutcome) {
+            throw new LoopdError("CONFLICT", `Turn ${turnId} is already settled (status=${turn.status})`, {
+              turn_id: turnId, status: turn.status, existing_effect_id: turn.effect_id,
+            });
+          }
+          // Terminal state is immutable: append turn.late_outcome without modifying turns row.
+          const lateEvent = appendLedgerEvent(db, {
+            goal_id: turn.goal_id, turn_id: turnId, kind: "turn.late_outcome",
+            payload: {
+              turn_id: turnId, effect_id: effectId, status, failure_class: failureClass ?? null,
+              result: JSON.parse(resultJson) as Record<string, unknown>, original_status: turn.status,
+            },
+            digest: requestDigest, created_at_ms: now,
+          });
+          const lateResponse: TurnSettleResult = {
+            turn: rowToTurn(turn), effect_id: effectId, request_digest: requestDigest,
+            replayed: false, late_outcome_recorded: true, late_event_seq: lateEvent.seq,
+          };
+          storeIdempotencyReceipt(db, effectId, requestDigest, lateResponse, now);
+          return lateResponse;
+        }
+
+        assertFreshLedger(db, turn.goal_id, ifLedgerSeq);
+
+        if (fencingToken !== undefined && turn.task_id !== null) {
+          const taskRow = db.prepare("SELECT lease_fencing_token FROM tasks WHERE id = ?").get(turn.task_id) as
+            | { lease_fencing_token: number | null } | undefined;
+          if (!taskRow || taskRow.lease_fencing_token !== fencingToken) {
+            throw new LoopdError("LEASE_EXPIRED", `Stale or mismatched fencing_token ${fencingToken} for task ${turn.task_id}`, {
+              turn_id: turnId, task_id: turn.task_id, fencing_token: fencingToken,
+              expected_fencing_token: taskRow?.lease_fencing_token ?? null,
+            });
+          }
+          const leaseRow = db
+            .prepare("SELECT owner, fencing_token, expires_at_ms FROM leases WHERE resource_key = ?")
+            .get(`task:${turn.task_id}`) as { owner: string | null; fencing_token: number; expires_at_ms: number } | undefined;
+          if (leaseRow && (leaseRow.owner === null || leaseRow.expires_at_ms <= now || leaseRow.fencing_token !== fencingToken)) {
+            throw new LoopdError("LEASE_EXPIRED", `Lease task:${turn.task_id} is expired or superseded`, {
+              turn_id: turnId, task_id: turn.task_id, fencing_token: fencingToken, current_fencing_token: leaseRow.fencing_token,
+            });
+          }
+        }
+
+        const madeProgress = explicitProgress ?? (status === "completed" || status === "handover");
+        const failureClassVal = failureClass ?? null;
         const res = db
-          .prepare("UPDATE turns SET status = ?, effect_id = ?, result_json = ?, settled_at_ms = ? WHERE id = ? AND settled_at_ms IS NULL")
-          .run(status, effectId, resultJson, now, turnId);
+          .prepare(
+            "UPDATE turns SET status = ?, effect_id = ?, failure_class = ?, progress_made = ?, result_json = ?, settled_at_ms = ? WHERE id = ? AND settled_at_ms IS NULL",
+          )
+          .run(status, effectId, failureClassVal, madeProgress ? 1 : 0, resultJson, now, turnId);
         if (Number(res.changes) !== 1) throw new LoopdError("CONFLICT", `Concurrent settlement conflict on turn ${turnId}`, { turn_id: turnId });
+
+        const released = RELEASE_ON_SETTLE.has(status)
+          ? releaseTurnReservations(db, turn.id, now, `turn_${status}`)
+          : { releasedCount: 0, releasedUnits: 0 };
+        const circuitBreaker = recordTurnProgress(db, turn.goal_id, turn.id, madeProgress, now);
 
         appendLedgerEvent(db, {
           goal_id: turn.goal_id, turn_id: turnId, kind: "turn.settled",
-          payload: { effect_id: effectId, status, result: JSON.parse(resultJson) as Record<string, unknown>, request_digest: requestDigest },
+          payload: {
+            effect_id: effectId, status, failure_class: failureClassVal, progress_made: madeProgress,
+            result: JSON.parse(resultJson) as Record<string, unknown>, request_digest: requestDigest,
+          },
           digest: requestDigest, created_at_ms: now,
         });
 
@@ -147,10 +250,11 @@ export function createTurnHandlers(storage: StorageBackend, clock: Clock) {
             id: turn.id, goal_id: turn.goal_id, task_id: turn.task_id, agent_id: turn.agent_id,
             status, effect_id: effectId, result: parseJsonObject(resultJson),
             started_at_ms: turn.started_at_ms, settled_at_ms: now,
+            failure_class: failureClassVal, progress_made: madeProgress,
           },
-          effect_id: effectId,
-          request_digest: requestDigest,
-          replayed: false,
+          effect_id: effectId, request_digest: requestDigest, replayed: false,
+          released_reservations: { released_count: released.releasedCount, released_units: released.releasedUnits },
+          circuit_breaker: circuitBreaker,
         };
         storeIdempotencyReceipt(db, effectId, requestDigest, response, now);
         return response;
@@ -193,6 +297,29 @@ export function createTurnHandlers(storage: StorageBackend, clock: Clock) {
         ).map(rowToEvent);
       });
       return { events, next_seq: events.length > 0 ? events[events.length - 1]!.seq : null };
+    },
+
+    "turn.watch": async (params: Record<string, unknown>): Promise<WatchResult> => {
+      const goalId = optionalString(params.goal_id, "goal_id");
+      const afterSeq = optionalNonNegativeInt(params.after_seq, "after_seq") ?? 0;
+      const rawTimeout = optionalNonNegativeInt(params.timeout_ms, "timeout_ms");
+      const timeoutMs = rawTimeout === undefined ? DEFAULT_WATCH_TIMEOUT_MS : Math.min(MAX_WATCH_TIMEOUT_MS, rawTimeout);
+      const kinds = optionalStringArray(params.kinds, "kinds");
+      const rawLimit = optionalPositiveInt(params.limit, "limit");
+      const limit = rawLimit === undefined ? DEFAULT_WATCH_LIMIT : Math.min(MAX_WATCH_LIMIT, rawLimit);
+
+      const where = ["seq > ?"];
+      const args: Array<string | number> = [afterSeq];
+      if (goalId !== null) { where.push("goal_id = ?"); args.push(goalId); }
+      if (kinds.length > 0) { where.push(`kind IN (${kinds.map(() => "?").join(", ")})`); args.push(...kinds); }
+      const sql = `SELECT seq, goal_id, turn_id, kind, payload_json, digest, created_at_ms FROM ledger_events WHERE ${where.join(" AND ")} ORDER BY seq ASC LIMIT ?`;
+      const readLedgerSlice = (): LedgerEventRecord[] =>
+        storage.read((db) => (db.prepare(sql).all(...args, limit) as unknown as LedgerRow[]).map(rowToEvent));
+
+      return activeWatchHub.watch(
+        { goal_id: goalId, after_seq: afterSeq, timeout_ms: timeoutMs, kinds: kinds.length > 0 ? kinds : undefined, limit },
+        readLedgerSlice,
+      );
     },
   };
 }

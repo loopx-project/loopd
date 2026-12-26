@@ -1,47 +1,50 @@
 import { randomUUID } from "node:crypto";
 
 import {
-  LoopdError, optionalNonNegativeInt, optionalObject,
-  optionalPositiveInt, optionalString, requireNonEmptyString,
+  LoopdError, optionalEnum, optionalNonNegativeInt, optionalObject,
+  optionalPositiveInt, optionalString, requireEnum, requireNonEmptyString,
 } from "./errors.ts";
+import { assertFreshLedger, parseStoredWaitSpec, parseWaitSpec } from "./tx_helpers.ts";
 import {
-  appendLedgerEvent, canonicalJson, parseJsonObject,
+  CIRCUIT_BREAKER_ACTIONS, appendLedgerEvent, canonicalJson, parseJsonObject,
   type Clock, type GoalRecord, type GoalStatus, type StorageBackend,
 } from "./types.ts";
 import { evaluateGoalGates } from "./verify.ts";
 
 export const GOAL_STATUSES: readonly GoalStatus[] = [
-  "draft", "active", "paused", "verifying", "completed", "failed", "canceled",
+  "draft", "active", "paused", "waiting_external", "waiting_human",
+  "verifying", "completed", "failed", "canceled",
 ];
 
 export const GOAL_TRANSITIONS: Readonly<Record<GoalStatus, readonly GoalStatus[]>> = {
   draft: ["active", "canceled"],
-  active: ["paused", "verifying", "failed", "canceled"],
-  paused: ["active", "canceled"],
-  verifying: ["completed", "active", "failed", "canceled"],
+  active: ["paused", "waiting_external", "waiting_human", "verifying", "failed", "canceled"],
+  paused: ["active", "waiting_external", "waiting_human", "canceled"],
+  waiting_external: ["active", "waiting_human", "paused", "failed", "canceled"],
+  waiting_human: ["active", "waiting_external", "paused", "failed", "canceled"],
+  verifying: ["completed", "active", "waiting_human", "failed", "canceled"],
   completed: [],
   failed: [],
   canceled: [],
 };
 
+const GOAL_COLS =
+  "id, title, spec_json, status, version, created_at_ms, updated_at_ms, wait_spec_json, max_no_progress_turns, no_progress_streak";
+
 interface GoalRow {
   id: string; title: string; spec_json: string; status: GoalStatus;
   version: number; created_at_ms: number; updated_at_ms: number;
+  wait_spec_json: string | null; max_no_progress_turns: number; no_progress_streak: number;
 }
 
 function rowToGoal(row: GoalRow): GoalRecord {
   return {
     id: row.id, title: row.title, spec: parseJsonObject(row.spec_json), status: row.status,
     version: row.version, created_at_ms: row.created_at_ms, updated_at_ms: row.updated_at_ms,
+    wait_spec: parseStoredWaitSpec(row.wait_spec_json),
+    max_no_progress_turns: row.max_no_progress_turns ?? 0,
+    no_progress_streak: row.no_progress_streak ?? 0,
   };
-}
-
-function parseGoalStatus(value: unknown, field: string): GoalStatus {
-  const str = requireNonEmptyString(value, field);
-  if (!GOAL_STATUSES.includes(str as GoalStatus)) {
-    throw new LoopdError("INVALID_ARGUMENT", `${field} must be one of: ${GOAL_STATUSES.join(", ")}`, { field, value: str });
-  }
-  return str as GoalStatus;
 }
 
 export function createGoalHandlers(storage: StorageBackend, clock: Clock) {
@@ -49,8 +52,19 @@ export function createGoalHandlers(storage: StorageBackend, clock: Clock) {
     "goal.create": async (params: Record<string, unknown>): Promise<{ goal: GoalRecord }> => {
       const title = requireNonEmptyString(params.title, "title");
       const id = optionalString(params.id, "id") ?? `goal_${randomUUID()}`;
-      const specJson = canonicalJson(optionalObject(params.spec, "spec"));
-      const status = params.status === undefined || params.status === null ? "draft" : parseGoalStatus(params.status, "status");
+      const rawSpec = optionalObject(params.spec, "spec");
+      const specMax = optionalNonNegativeInt(rawSpec.max_no_progress_turns, "spec.max_no_progress_turns");
+      const paramMax = optionalNonNegativeInt(params.max_no_progress_turns, "max_no_progress_turns");
+      const maxNoProgressTurns = paramMax ?? specMax ?? 0;
+
+      optionalEnum(rawSpec.circuit_breaker_action, "spec.circuit_breaker_action", CIRCUIT_BREAKER_ACTIONS);
+      const paramAction = optionalEnum(params.circuit_breaker_action, "circuit_breaker_action", CIRCUIT_BREAKER_ACTIONS);
+      const effectiveSpec = paramAction !== undefined ? { ...rawSpec, circuit_breaker_action: paramAction } : rawSpec;
+      const specJson = canonicalJson(effectiveSpec);
+
+      const status = params.status === undefined || params.status === null
+        ? "draft"
+        : requireEnum(params.status, "status", GOAL_STATUSES);
       if (status !== "draft" && status !== "active") {
         throw new LoopdError("INVALID_ARGUMENT", `Initial goal status must be draft or active, got ${status}`, { status });
       }
@@ -60,13 +74,19 @@ export function createGoalHandlers(storage: StorageBackend, clock: Clock) {
           throw new LoopdError("CONFLICT", `Goal already exists: ${id}`, { id });
         }
         const now = clock();
-        db.prepare("INSERT INTO goals (id, title, spec_json, status, version, created_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, 1, ?, ?)")
-          .run(id, title, specJson, status, now, now);
+        db.prepare(
+          "INSERT INTO goals (id, title, spec_json, status, version, created_at_ms, updated_at_ms, wait_spec_json, max_no_progress_turns, no_progress_streak) VALUES (?, ?, ?, ?, 1, ?, ?, NULL, ?, 0)",
+        ).run(id, title, specJson, status, now, now, maxNoProgressTurns);
         appendLedgerEvent(db, {
           goal_id: id, turn_id: null, kind: "goal.created",
-          payload: { title, status, version: 1 }, created_at_ms: now,
+          payload: { title, status, version: 1, max_no_progress_turns: maxNoProgressTurns },
+          created_at_ms: now,
         });
-        return { id, title, spec: parseJsonObject(specJson), status, version: 1, created_at_ms: now, updated_at_ms: now };
+        return {
+          id, title, spec: parseJsonObject(specJson), status, version: 1,
+          created_at_ms: now, updated_at_ms: now,
+          wait_spec: null, max_no_progress_turns: maxNoProgressTurns, no_progress_streak: 0,
+        };
       });
       return { goal };
     },
@@ -74,9 +94,7 @@ export function createGoalHandlers(storage: StorageBackend, clock: Clock) {
     "goal.get": (params: Record<string, unknown>): { goal: GoalRecord } => {
       const id = requireNonEmptyString(params.id ?? params.goal_id, "id");
       const goal = storage.read((db) => {
-        const row = db
-          .prepare("SELECT id, title, spec_json, status, version, created_at_ms, updated_at_ms FROM goals WHERE id = ?")
-          .get(id) as GoalRow | undefined;
+        const row = db.prepare(`SELECT ${GOAL_COLS} FROM goals WHERE id = ?`).get(id) as GoalRow | undefined;
         if (!row) throw new LoopdError("NOT_FOUND", `Goal not found: ${id}`, { id });
         return rowToGoal(row);
       });
@@ -84,14 +102,16 @@ export function createGoalHandlers(storage: StorageBackend, clock: Clock) {
     },
 
     "goal.list": (params: Record<string, unknown>): { goals: GoalRecord[] } => {
-      const status = params.status !== undefined && params.status !== null ? parseGoalStatus(params.status, "status") : null;
+      const status = params.status !== undefined && params.status !== null
+        ? requireEnum(params.status, "status", GOAL_STATUSES)
+        : null;
       const limit = optionalPositiveInt(params.limit, "limit") ?? 200;
       const offset = optionalNonNegativeInt(params.offset, "offset") ?? 0;
 
       const goals = storage.read((db) => {
         const rows = status !== null
-          ? (db.prepare("SELECT id, title, spec_json, status, version, created_at_ms, updated_at_ms FROM goals WHERE status = ? ORDER BY created_at_ms ASC, id ASC LIMIT ? OFFSET ?").all(status, limit, offset) as unknown as GoalRow[])
-          : (db.prepare("SELECT id, title, spec_json, status, version, created_at_ms, updated_at_ms FROM goals ORDER BY created_at_ms ASC, id ASC LIMIT ? OFFSET ?").all(limit, offset) as unknown as GoalRow[]);
+          ? (db.prepare(`SELECT ${GOAL_COLS} FROM goals WHERE status = ? ORDER BY created_at_ms ASC, id ASC LIMIT ? OFFSET ?`).all(status, limit, offset) as unknown as GoalRow[])
+          : (db.prepare(`SELECT ${GOAL_COLS} FROM goals ORDER BY created_at_ms ASC, id ASC LIMIT ? OFFSET ?`).all(limit, offset) as unknown as GoalRow[]);
         return rows.map(rowToGoal);
       });
       return { goals };
@@ -99,15 +119,21 @@ export function createGoalHandlers(storage: StorageBackend, clock: Clock) {
 
     "goal.transition": async (params: Record<string, unknown>): Promise<{ goal: GoalRecord }> => {
       const id = requireNonEmptyString(params.id ?? params.goal_id, "id");
-      const toStatus = parseGoalStatus(params.to_status ?? params.status, "to_status");
+      const toStatus = requireEnum(params.to_status ?? params.status, "to_status", GOAL_STATUSES);
       const expectedVersion = optionalPositiveInt(params.expected_version, "expected_version");
+      const ifLedgerSeq = optionalNonNegativeInt(params.if_ledger_seq, "if_ledger_seq");
       const reason = optionalString(params.reason, "reason");
+      const waitSpec = toStatus === "waiting_external"
+        ? parseWaitSpec(params.wait_spec, true)
+        : toStatus === "waiting_human"
+          ? parseWaitSpec(params.wait_spec, false)
+          : null;
+      const waitSpecJson = waitSpec !== null ? canonicalJson(waitSpec) : null;
 
       const goal = await storage.enqueueWrite((db) => {
-        const row = db
-          .prepare("SELECT id, title, spec_json, status, version, created_at_ms, updated_at_ms FROM goals WHERE id = ?")
-          .get(id) as GoalRow | undefined;
+        const row = db.prepare(`SELECT ${GOAL_COLS} FROM goals WHERE id = ?`).get(id) as GoalRow | undefined;
         if (!row) throw new LoopdError("NOT_FOUND", `Goal not found: ${id}`, { id });
+        assertFreshLedger(db, id, ifLedgerSeq);
         if (expectedVersion !== undefined && row.version !== expectedVersion) {
           throw new LoopdError("CONFLICT", `Goal version mismatch for ${id}: expected ${expectedVersion}, actual ${row.version}`, {
             id, expected_version: expectedVersion, actual_version: row.version,
@@ -128,16 +154,27 @@ export function createGoalHandlers(storage: StorageBackend, clock: Clock) {
         }
         const now = clock();
         const nextVersion = row.version + 1;
+        const nextStreak = (row.status === "waiting_human" || row.status === "paused") && toStatus === "active"
+          ? 0
+          : (row.no_progress_streak ?? 0);
         const res = db
-          .prepare("UPDATE goals SET status = ?, version = ?, updated_at_ms = ? WHERE id = ? AND version = ?")
-          .run(toStatus, nextVersion, now, id, row.version);
+          .prepare("UPDATE goals SET status = ?, wait_spec_json = ?, no_progress_streak = ?, version = ?, updated_at_ms = ? WHERE id = ? AND version = ?")
+          .run(toStatus, waitSpecJson, nextStreak, nextVersion, now, id, row.version);
         if (Number(res.changes) !== 1) throw new LoopdError("CONFLICT", `Concurrent modification on goal ${id}`, { id });
+
+        const eventPayload: Record<string, unknown> = {
+          from_status: row.status, to_status: toStatus, version: nextVersion, reason,
+        };
+        if (waitSpec !== null) eventPayload.wait_spec = waitSpec;
         appendLedgerEvent(db, {
           goal_id: id, turn_id: null, kind: "goal.transitioned",
-          payload: { from_status: row.status, to_status: toStatus, version: nextVersion, reason },
-          created_at_ms: now,
+          payload: eventPayload, created_at_ms: now,
         });
-        return { ...rowToGoal(row), status: toStatus, version: nextVersion, updated_at_ms: now };
+        return {
+          ...rowToGoal(row),
+          status: toStatus, version: nextVersion, updated_at_ms: now,
+          wait_spec: waitSpec, no_progress_streak: nextStreak,
+        };
       });
       return { goal };
     },

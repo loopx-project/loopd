@@ -7,16 +7,47 @@ export interface StorageBackend {
   enqueueWrite<T>(fn: (db: DatabaseSync) => T): Promise<T>;
   read<T>(fn: (db: DatabaseSync) => T): T;
   stats(): Record<string, unknown>;
+  subscribeCommit?(listener: (maxSeq: number) => void, onClose?: () => void): () => void;
 }
 
 export type Clock = () => number;
-export type GoalStatus = "draft" | "active" | "paused" | "verifying" | "completed" | "failed" | "canceled";
-export type TaskStatus = "pending" | "claimed" | "completed" | "failed" | "superseded";
-export type TurnStatus = "running" | "active" | "completed" | "settled" | "failed" | "canceled" | "aborted";
+export type GoalStatus =
+  | "draft" | "active" | "paused" | "waiting_external" | "waiting_human"
+  | "verifying" | "completed" | "failed" | "canceled";
+export type TaskStatus =
+  | "pending" | "claimed" | "waiting_external" | "waiting_human"
+  | "completed" | "failed" | "superseded";
+export type TurnStatus =
+  | "running" | "active" | "completed" | "settled" | "failed"
+  | "canceled" | "aborted" | "handover" | "outcome_unknown";
+
+export type FailureClass = "retryable" | "fatal" | "outcome_unknown";
+export const FAILURE_CLASSES: readonly FailureClass[] = ["retryable", "fatal", "outcome_unknown"] as const;
+
+export type CircuitBreakerAction = "waiting_human" | "paused" | "failed";
+export const CIRCUIT_BREAKER_ACTIONS: readonly CircuitBreakerAction[] = ["waiting_human", "paused", "failed"] as const;
+
+export type GateKind = "automated" | "human";
+export const GATE_KINDS: readonly GateKind[] = ["automated", "human"] as const;
+
+export type HumanDecision = "approve" | "reject" | "redirect";
+export const HUMAN_DECISIONS: readonly HumanDecision[] = ["approve", "reject", "redirect"] as const;
+
+export type BudgetReservationStatus = "active" | "settled" | "released";
+
+export interface WaitSpec {
+  resume_at_ms?: number;
+  condition?: string;
+  reason?: string;
+  gate_id?: string;
+}
 
 export interface GoalRecord {
   id: string; title: string; spec: Record<string, unknown>; status: GoalStatus;
   version: number; created_at_ms: number; updated_at_ms: number;
+  wait_spec?: WaitSpec | null;
+  max_no_progress_turns?: number;
+  no_progress_streak?: number;
 }
 
 export interface TaskRecord {
@@ -24,6 +55,11 @@ export interface TaskRecord {
   status: TaskStatus; owner: string | null; lease_fencing_token: number | null;
   superseded_by: string | null; depends_on: string[]; version: number;
   created_at_ms: number; updated_at_ms: number;
+  wait_spec?: WaitSpec | null;
+  attempt_count?: number;
+  max_attempts?: number;
+  not_before_ms?: number;
+  last_failure_class?: FailureClass | null;
 }
 
 export interface LeaseRecord {
@@ -35,6 +71,8 @@ export interface TurnRecord {
   id: string; goal_id: string; task_id: string | null; agent_id: string;
   status: TurnStatus; effect_id: string | null; result: Record<string, unknown> | null;
   started_at_ms: number; settled_at_ms: number | null;
+  failure_class?: FailureClass | null;
+  progress_made?: boolean;
 }
 
 export interface LedgerEventRecord {
@@ -53,24 +91,62 @@ export interface BudgetEntryRecord {
   request_digest: string; voided: boolean; created_at_ms: number;
 }
 
+export interface BudgetReservation {
+  effect_id: string; goal_id: string; turn_id: string | null;
+  units: number; status: BudgetReservationStatus; request_digest: string;
+  created_at_ms: number; resolved_at_ms: number | null;
+}
+
+export type BudgetReservationRecord = BudgetReservation;
+
 export interface VerifierGateRecord {
   id: string; goal_id: string; name: string; required: boolean;
   spec: Record<string, unknown>; created_at_ms: number;
+  kind?: GateKind;
+  task_id?: string | null;
 }
 
 export interface VerifierResultRecord {
   id: string; gate_id: string; goal_id: string; turn_id: string | null;
   passed: boolean; evidence: Record<string, unknown>; created_at_ms: number;
+  decision?: HumanDecision | null;
+  actor?: string | null;
+  note?: string | null;
+  effect_id?: string | null;
 }
 
 export interface VerifierGateEvaluation {
   gate_id: string; name: string; required: boolean; status: "passed" | "failed" | "missing";
   latest_result_id: string | null; latest_passed: boolean | null; latest_recorded_at_ms: number | null;
+  kind?: GateKind;
+  task_id?: string | null;
 }
 
 export interface VerifierEvaluationRecord {
   goal_id: string; passed: boolean; required_total: number; required_passed: number;
   missing_gates: string[]; failed_gates: string[]; gates: VerifierGateEvaluation[];
+}
+
+export interface WatchParams {
+  goal_id?: string | null;
+  after_seq: number;
+  timeout_ms: number;
+  kinds?: readonly string[];
+  limit: number;
+}
+
+export interface WatchResult {
+  events: LedgerEventRecord[];
+  next_seq: number | null;
+  timed_out: boolean;
+}
+
+export interface WatchHub {
+  readonly activeCount: number;
+  readonly maxWaiters: number;
+  watch(params: WatchParams, readFn: () => LedgerEventRecord[]): Promise<WatchResult>;
+  notifyCommit(maxSeq: number): void;
+  abortAll(reason?: string): void;
 }
 
 /** Strict UTF-16 code-unit order: 100% locale-invariant across all ICU/POSIX locales (INV-4). */

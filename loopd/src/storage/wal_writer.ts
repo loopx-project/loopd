@@ -1,6 +1,6 @@
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { ReadPool, isSqliteBusyError } from "./read_pool.ts";
 import { initSchema } from "./schema.ts";
 
@@ -40,6 +40,8 @@ export type WalCheckpointResult = {
   log: number;
   checkpointed: number;
 };
+
+export type WalCommitListener = (maxSeq: number) => void;
 
 interface QueuedWrite {
   fn: (db: DatabaseSync) => unknown;
@@ -91,6 +93,9 @@ export class WalEngine {
   readonly #synchronous: string;
 
   readonly #queue: QueuedWrite[] = [];
+  readonly #commitListeners = new Set<WalCommitListener>();
+  readonly #closeListeners = new Set<() => void>();
+  #commitSeqStmt: StatementSync | null = null;
   #timer: ReturnType<typeof setTimeout> | null = null;
   #immediate: ReturnType<typeof setImmediate> | null = null;
   #draining = false;
@@ -187,6 +192,34 @@ export class WalEngine {
 
   get isClosed(): boolean {
     return this.#closed;
+  }
+
+  /**
+   * Registers a post-COMMIT listener invoked synchronously right after each
+   * SQLite WAL commit completes with the current MAX(ledger_events.seq).
+   * Optional onClose callback fires when the engine closes. Returns unsubscribe fn.
+   */
+  subscribeCommit(listener: WalCommitListener, onClose?: () => void): () => void {
+    if (this.#closing || this.#closed) {
+      if (onClose) {
+        try {
+          onClose();
+        } catch {
+          // Isolate close callback errors.
+        }
+      }
+      return () => {};
+    }
+    this.#commitListeners.add(listener);
+    if (onClose) {
+      this.#closeListeners.add(onClose);
+    }
+    return () => {
+      this.#commitListeners.delete(listener);
+      if (onClose) {
+        this.#closeListeners.delete(onClose);
+      }
+    };
   }
 
   /**
@@ -290,6 +323,7 @@ export class WalEngine {
     this.#closePromise = Promise.resolve().then(() => {
       this.#clearScheduledTimers();
       this.#drainAll();
+      this.#cleanupListenersOnClose();
 
       let firstError: unknown = null;
       try {
@@ -521,12 +555,55 @@ export class WalEngine {
       this.#maxObservedBatchSize = succeededCount;
     }
 
+    this.#notifyCommitListeners();
+
     for (let i = 0; i < batch.length; i++) {
       const outcome = outcomes[i]!;
       if (outcome.ok) {
         batch[i]!.resolve(outcome.value);
       } else {
         batch[i]!.reject(outcome.error);
+      }
+    }
+  }
+
+  #readCommitMaxSeq(): number {
+    try {
+      if (this.#commitSeqStmt === null) {
+        this.#commitSeqStmt = this.#writer.prepare(
+          "SELECT COALESCE(MAX(seq), 0) AS max_seq FROM ledger_events",
+        );
+      }
+      const row = this.#commitSeqStmt.get() as { max_seq?: unknown } | undefined;
+      return Number(row?.max_seq ?? 0);
+    } catch {
+      this.#commitSeqStmt = null;
+      return this.#batchesCommitted;
+    }
+  }
+
+  #notifyCommitListeners(): void {
+    if (this.#commitListeners.size === 0) return;
+    const maxSeq = this.#readCommitMaxSeq();
+    for (const listener of [...this.#commitListeners]) {
+      try {
+        listener(maxSeq);
+      } catch {
+        // Isolate subscriber errors from WAL commit completion.
+      }
+    }
+  }
+
+  #cleanupListenersOnClose(): void {
+    const closeCallbacks = [...this.#closeListeners];
+    this.#commitListeners.clear();
+    this.#closeListeners.clear();
+    this.#commitSeqStmt = null;
+    for (const fn of closeCallbacks) {
+      try {
+        fn();
+      } catch {
+        // Isolate close callback errors.
       }
     }
   }
