@@ -48,21 +48,19 @@ def _evaluate(operation: str, **facts: Any) -> Any:
     return response["result"]
 
 
-@lru_cache(maxsize=512)
-def _missing(required: tuple[str, ...], targets: tuple[str, ...],
-             available: tuple[str, ...]) -> tuple[str, ...]:
-    # Cache pure normalized requirement values, never Todo identity/state or authority.
-    result = _evaluate("missing", items=[{"required": list(required), "targets": list(targets)}],
-                       available=list(available))
-    return tuple(result[0])
+_DEFAULT_AVAILABLE_CAPABILITIES = frozenset({"shell", "filesystem_read", "filesystem_write"})
 
 
 def missing_required_capabilities(item: dict[str, Any], *, available_capabilities: Any) -> list[str]:
-    required = tuple(normalize_required_capabilities(item.get("required_capabilities")))
+    required = normalize_required_capabilities(item.get("required_capabilities"))
     if not required:
         return []
-    return list(_missing(required, tuple(normalize_target_capabilities(item.get("target_capabilities"))),
-                         tuple(normalize_required_capabilities(available_capabilities))))
+    present = (
+        _DEFAULT_AVAILABLE_CAPABILITIES
+        | set(normalize_required_capabilities(available_capabilities))
+        | set(normalize_target_capabilities(item.get("target_capabilities")))
+    )
+    return [capability for capability in required if capability not in present]
 
 
 def _capability_item_identity(item: dict[str, Any]) -> tuple[str, str]:

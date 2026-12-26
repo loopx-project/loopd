@@ -9,7 +9,7 @@ import pytest
 
 from loopx import status
 from loopx.control_plane import effect_runtime
-from loopx.control_plane.work_items import task_graph
+from loopx.control_plane.work_items import status_contract as task_graph
 from loopx.control_plane.runtime.public_safety import public_safe_compact_text
 from loopx.control_plane.todos.contract import normalize_todo_status, todo_done_for_status
 

@@ -10,8 +10,9 @@ from typing import Any
 
 import pytest
 
-from loopx.control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from loopx.control_plane.effect_runtime import effect_runtime_result
 from loopx.control_plane.goals.activation import build_goal_activation
+from loopx.control_plane.goals.operator_actions import project_goal_operator_actions
 from loopx.global_registry import sync_project_registry_to_global
 from loopx.history import load_registry
 from loopx.registry import registry_goals
@@ -173,8 +174,7 @@ def _source_registry_binding():
 
 
 def test_typescript_projection_owns_legal_lifecycle_action() -> None:
-    active = effect_runtime_result(
-        "goal.operator_actions.project",
+    active = project_goal_operator_actions(
         {
             "schema_version": "loopx_goal_action_projection_request_v3",
             "goal_id": GOAL_ID,
@@ -185,8 +185,7 @@ def test_typescript_projection_owns_legal_lifecycle_action() -> None:
             "identity_observation": _source_registry_binding(),
         },
     )
-    stopped = effect_runtime_result(
-        "goal.operator_actions.project",
+    stopped = project_goal_operator_actions(
         {
             "schema_version": "loopx_goal_action_projection_request_v3",
             "goal_id": GOAL_ID,
@@ -197,8 +196,7 @@ def test_typescript_projection_owns_legal_lifecycle_action() -> None:
             "identity_observation": _source_registry_binding(),
         },
     )
-    mismatched = effect_runtime_result(
-        "goal.operator_actions.project",
+    mismatched = project_goal_operator_actions(
         {
             "schema_version": "loopx_goal_action_projection_request_v3",
             "goal_id": GOAL_ID,
@@ -286,9 +284,8 @@ def test_typescript_projection_owns_legal_lifecycle_action() -> None:
 
 
 def test_typescript_projection_rejects_invalid_state_and_fingerprint() -> None:
-    with pytest.raises(EffectRuntimeRejected):
-        effect_runtime_result(
-            "goal.operator_actions.project",
+    with pytest.raises(ValueError):
+        project_goal_operator_actions(
             {
                 "schema_version": "loopx_goal_action_projection_request_v3",
                 "goal_id": GOAL_ID,

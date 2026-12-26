@@ -814,7 +814,7 @@
       "tier": "cross_runtime",
       "status": "canonical",
       "owners": {
-        "python": "loopx/control_plane/agents/delivery_workspace.py::DELIVERY_WORKSPACE_KINDS",
+        "python": "loopx/control_plane/agents/workspace_guard.py::DELIVERY_WORKSPACE_KINDS",
         "typescript": "loopx/control_plane/agents/delivery_workspace.ts::DELIVERY_WORKSPACE_KINDS"
       },
       "values": [
@@ -833,7 +833,7 @@
       "tier": "cross_runtime",
       "status": "canonical",
       "owners": {
-        "python": "loopx/control_plane/agents/delivery_workspace.py::DELIVERY_WORKSPACE_IDENTITY_KINDS",
+        "python": "loopx/control_plane/agents/workspace_guard.py::DELIVERY_WORKSPACE_IDENTITY_KINDS",
         "typescript": "loopx/control_plane/agents/delivery_workspace.ts::DELIVERY_WORKSPACE_IDENTITY_KINDS"
       },
       "values": [
@@ -1291,8 +1291,8 @@
   "dual_runtime_twins": {
     "meaning": "Same-basename .py/.ts module pairs under the control plane plus a net non-generated Python line-growth ceiling across loopx/control_plane/**/*.py (including __init__.py, excluding verified generated outputs). This ceiling caps additive Python growth; reducing the same-basename twin count still requires independent retirement evidence because equal-size basename renames preserve the total line count.",
     "root": "loopx/control_plane",
-    "module_budget": 34,
-    "non_generated_python_line_budget": 187543
+    "module_budget": 20,
+    "non_generated_python_line_budget": 154832
   },
   "inventory_ratchets": {
     "meaning": "Counts read from the generated inventory. A same-runtime fork is one constant name with one value defined in two or more modules of the same runtime; a conflicting value is one name with different values. Both the number of affected names and the number of definitions are budgets, so a third spelling of an already-conflicting name is still a regression.",

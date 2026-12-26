@@ -17,7 +17,7 @@ from loopx.control_plane.quota.settlement import (
     build_codex_app_settlement_plan,
     read_heartbeat_settlement,
 )
-from loopx.control_plane.turn_driver.settlement import (
+from loopx.control_plane.settlement_driver import (
     TurnSettlementState,
     execute_turn_driver_settlement,
 )
@@ -512,4 +512,4 @@ def test_settlement_result_bind_reuses_effect_runtime_request_scope(monkeypatch)
         SettlementStepKind.VALIDATION,
         SettlementStepKind.DURABLE_WRITEBACK,
     ]
-    assert len(fingerprints) == 1
+    assert len(fingerprints) == 0

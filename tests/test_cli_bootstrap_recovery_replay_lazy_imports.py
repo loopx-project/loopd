@@ -23,7 +23,6 @@ CASES = [
         "loopx.cli_commands.refresh_recovery",
         [
             "loopx.agent_registry",
-            "loopx.control_plane.agents.delivery_workspace",
             "loopx.control_plane.agents.workspace_guard",
             "loopx.control_plane.coordination.local_authority",
             "loopx.control_plane.quota.settlement",

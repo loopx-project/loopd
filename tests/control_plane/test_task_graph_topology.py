@@ -143,7 +143,7 @@ def goal_map(rows, total=None):
     from loopx.control_plane.runtime.public_safety import public_safe_compact_text
     from loopx.control_plane.todos.contract import (
         TODO_STATUS_OPEN, TODO_TASK_CLASS_MONITOR, normalize_todo_status, todo_done_for_status)
-    from loopx.control_plane.work_items.task_graph import build_goal_task_map
+    from loopx.control_plane.work_items.status_contract import build_goal_task_map
     return build_goal_task_map(
         goal_id="graph-goal", todos=rows, source_truncated=total is not None and total > len(rows),
         public_safe_compact_text=public_safe_compact_text, normalize_todo_status=normalize_todo_status,

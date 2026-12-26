@@ -13,7 +13,7 @@ from typing import Any, Protocol
 
 from .effect_program import SettlementIdentity
 from .effect_runtime import EffectRuntimeRejected, effect_runtime_result
-from .goals.vision_checkpoint import prepare_vision_refresh
+from .goals.goal_vision import prepare_vision_refresh
 from .turn_driver.native_context_profile import NATIVE_CONTEXT_FIRST_READ_FALLBACK_BYTES
 
 

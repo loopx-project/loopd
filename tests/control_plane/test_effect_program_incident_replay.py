@@ -14,7 +14,7 @@ from loopx.control_plane.effect_program import (
 from loopx.control_plane.quota.settlement import (
     read_heartbeat_settlement,
 )
-from loopx.control_plane.turn_driver.settlement import (
+from loopx.control_plane.settlement_driver import (
     TurnSettlementState,
     execute_turn_driver_settlement,
 )

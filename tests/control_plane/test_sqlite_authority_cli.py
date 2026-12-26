@@ -16,7 +16,7 @@ from tests.control_plane.canonical_authority_fixture import (
     assert_todo_read_unchanged, initialize_canonical_authority, managed_module_sqlite_runtime,
 )
 from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
-from loopx.control_plane.coordination.coordination_state_contract import TODO_DOMAIN_READ_RECORD_SCHEMA_VERSION, TODO_DOMAIN_RECORD_FIELDS
+from loopx.control_plane.coordination.configuration import TODO_DOMAIN_READ_RECORD_SCHEMA_VERSION, TODO_DOMAIN_RECORD_FIELDS
 from loopx.control_plane.coordination.local_authority_shadow_projection import canonical_bytes
 
 

@@ -309,11 +309,50 @@ def task_failure(service, row, binding):
     journal = load_turn_journal(turn_journal_path(service.root, goal_id=service.goal_id, turn_key=turn_key))
     if not journal or journal.get("result_kind") != "validation_failed":
         return None
-    return effect_runtime_result("turn.task_validation_failure", {
-        "result_kind": journal.get("result_kind"), "status": journal.get("status"),
-        "receipt": journal.get("receipt"), "validation": journal.get("task_validation"),
-        **({"validation_stage": journal["validation_stage"]} if "validation_stage" in journal else {}),
-    })["failure"]
+    if "validation_stage" not in journal or journal.get("validation_stage") == "host_result_contract":
+        return None
+    receipt = journal.get("receipt")
+    validation = journal.get("task_validation")
+    if not isinstance(receipt, dict):
+        raise ValueError("Turn validation receipt must be an object")
+    if not isinstance(validation, dict):
+        raise ValueError("independent task validation must be an object")
+    if not (
+        journal.get("validation_stage") == "task_postcondition"
+        and journal.get("status") == "failed"
+        and receipt.get("ok") is True
+        and receipt.get("result_kind") == "validation_failed"
+        and receipt.get("status") == "failed"
+        and receipt.get("failed_phase") == "validation"
+        and receipt.get("completed_phases") == ["host_execute", "typed_result"]
+    ):
+        raise ValueError("task failure requires the original uncommitted validation boundary")
+    if not (
+        validation.get("schema_version") == "loopx_turn_task_validation_v0"
+        and validation.get("ok") is False
+        and str(validation.get("status")) in {"failed", "inconclusive", "unavailable"}
+        and str(validation.get("recovery_kind")) in {"repair_required", "replan_required"}
+        and isinstance(validation.get("errors"), list)
+    ):
+        raise ValueError("qualified independent validation failure required")
+    r_turn_key = receipt.get("turn_key")
+    validator_kind = validation.get("validator_kind")
+    summary = validation.get("summary")
+    if not (
+        isinstance(r_turn_key, str) and r_turn_key
+        and isinstance(validator_kind, str) and 0 < len(validator_kind) <= 80
+        and isinstance(summary, str) and 0 < len(summary) <= 240
+    ):
+        raise ValueError("bounded task failure identity and explanation required")
+    return {
+        "stage": "task_postcondition",
+        "status": validation["status"],
+        "recovery_kind": validation["recovery_kind"],
+        "summary": summary,
+        "validator_kind": validator_kind,
+        "turn_key": r_turn_key,
+        "resume_mode": "revalidate_cached_result",
+    }
 
 
 def committed_revalidation_key(service, row, binding):

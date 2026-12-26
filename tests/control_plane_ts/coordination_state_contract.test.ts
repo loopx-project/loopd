@@ -74,7 +74,7 @@ function pythonContract(): Promise<Record<string, unknown>> {
   return new Promise((resolve, reject) => {
     const child = spawn(PYTHON, ["-c", [
       "import json",
-      "from loopx.control_plane.coordination.coordination_state_contract import COORDINATION_STATE_CONTRACT",
+      "from loopx.control_plane.coordination.configuration import COORDINATION_STATE_CONTRACT",
       "print(json.dumps(COORDINATION_STATE_CONTRACT, default=dict, sort_keys=True, separators=(',', ':')))",
     ].join("; ")], { cwd: process.cwd() });
     let stdout = "";

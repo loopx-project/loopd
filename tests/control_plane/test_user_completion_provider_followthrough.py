@@ -12,7 +12,7 @@ from canonical_authority_fixture import initialize_canonical_authority, managed_
 from test_todo_decision_scope_lifecycle import (
     AGENT_ID, GOAL_ID, PUBLISH_SCOPE, _add_target_and_gate, _write_fixture,
 )
-from loopx.control_plane.coordination.coordination_state_contract import (
+from loopx.control_plane.coordination.configuration import (
     TODO_DOMAIN_READ_RECORD_SCHEMA_VERSION,
     TODO_DOMAIN_RECORD_FIELDS,
 )

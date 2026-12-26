@@ -5,7 +5,7 @@ import json
 import pytest
 
 from loopx.control_plane import effect_runtime
-from loopx.control_plane.goals import vision_checkpoint
+from loopx.control_plane.goals import goal_vision as vision_checkpoint
 
 
 def _runtime_result(**overrides: object) -> dict[str, object]:

@@ -12,7 +12,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ..effect_runtime import effect_runtime_result
 from ..runtime.time import now_utc_iso
 from ..runtime.document_io import atomic_write_state_text, verify_state_text_durable
 
@@ -101,15 +100,20 @@ class SupervisorEventStore:
         if events and requested["goal_id"] != events[0]["goal_id"]:
             raise SupervisorEventConflictError("supervisor log belongs to another Goal")
         prior = next((item for item in events if item["event_id"] == requested["event_id"]), None)
-        plan = effect_runtime_result("agent.supervisor.plan_append", {
-            "schema_version": "loopx_supervisor_event_append_plan_v0",
-            "last_sequence": len(events),
-            "existing": {**event_identity(prior), "append_sequence": prior["append_sequence"]} if prior else None,
-            "event": event_identity(requested),
-        })
-        if plan.get("status") != "planned":
-            raise SupervisorEventConflictError(str(plan.get("reason_code") or "invalid supervisor append plan"))
-        requested["append_sequence"] = plan["append_sequence"]
+        event_id_info = event_identity(requested)
+        if prior is not None:
+            prior_info = event_identity(prior)
+            prior_seq = prior["append_sequence"]
+            if type(prior_seq) is not int or prior_seq < 1 or prior_seq > len(events):
+                raise SupervisorEventError("inconsistent stored supervisor identity")
+            if prior_info["fingerprint"] != event_id_info["fingerprint"]:
+                raise SupervisorEventConflictError("event_id_conflict")
+            append_sequence = prior_seq
+        else:
+            if len(events) >= 2**53 - 1:
+                raise SupervisorEventConflictError("event_sequence_exhausted")
+            append_sequence = len(events) + 1
+        requested["append_sequence"] = append_sequence
         if not execute:
             return prior or requested, False
         try:

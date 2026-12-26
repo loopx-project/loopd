@@ -5,7 +5,7 @@ from datetime import datetime
 import re
 from typing import cast
 
-from ..coordination.coordination_state_contract import (
+from ..coordination.configuration import (
     TODO_CANONICAL_READ_RECORD_FIELDS,
     TODO_CANONICAL_READ_RECORD_SCHEMA_VERSION as TODO_CANONICAL_READ_RECORD_SCHEMA_VERSION,
     TODO_CANONICAL_REQUIRED_READ_FIELDS, TODO_ITEM_SCHEMA_VERSION, canonical_record_fields,

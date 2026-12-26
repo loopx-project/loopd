@@ -338,3 +338,307 @@ def bind_action_selection_recovery_command(
     interaction = payload["interaction_contract"]
     interaction["agent_channel"]["primary_action"] = command
     interaction["cli_channel"]["next_cli_actions"] = [command]
+
+
+TODO_PLANNING_INVENTORY_REQUEST_SCHEMA_VERSION = "todo_planning_inventory_request_v0"
+RETAINED_ACTION_SELECTION_REENTRY_REQUEST_SCHEMA_VERSION = "retained_action_selection_reentry_request_v0"
+RETAINED_ACTION_SELECTION_REENTRY_SCHEMA_VERSION = "retained_action_selection_reentry_v0"
+
+
+def _prepare_planning_candidates(values: Any) -> tuple[list[dict[str, Any]], list[str | None]]:
+    from .primary_action import protocol_action_text
+
+    sources: list[dict[str, Any]] = []
+    texts: list[str | None] = []
+    for value in values:
+        todo_id = normalize_todo_id(value.get("todo_id"))
+        text = protocol_action_text(value.get("text"), limit=500)
+        if todo_id and text:
+            sources.append(dict(value))
+            texts.append(text)
+    return sources, texts
+
+
+def _attach_candidate_metadata(
+    sources: list[dict[str, Any]], compacts: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    for value, compact in zip(sources, compacts, strict=True):
+        for field in ("source", "selected_by", "availability_reason"):
+            if value.get(field) is not None:
+                compact[field] = value[field]
+        result.append(compact)
+    return result
+
+
+def compact_planning_candidates(values: Any) -> list[dict[str, Any]]:
+    from ..todos.summary_item import compact_todo_summary_items
+
+    sources, texts = _prepare_planning_candidates(values)
+    return _attach_candidate_metadata(sources, compact_todo_summary_items(sources, texts=texts))
+
+
+def compact_planning_candidate(value: Mapping[str, Any]) -> dict[str, Any] | None:
+    compacts = compact_planning_candidates([value])
+    return compacts[0] if compacts else None
+
+
+def actionable_advancement(item: Mapping[str, Any], agent_id: str) -> bool:
+    """Read the same Quota source facts for a planning packet and a full-lane wake."""
+    from ..todos.contract import TODO_TASK_CLASS_ADVANCEMENT, normalize_todo_claimed_by
+    from ..todos.todo_semantics import todo_item_is_actionable_open, todo_item_task_class
+
+    owner = normalize_todo_claimed_by(item.get("claimed_by"))
+    return (
+        (owner is None or owner == agent_id)
+        and todo_item_task_class(item) == TODO_TASK_CLASS_ADVANCEMENT
+        and todo_item_is_actionable_open(item)
+    )
+
+
+def build_quota_planning_inventory_request(
+    *,
+    goal_id: str,
+    selected: Mapping[str, Any] | None,
+    agent_id: str | None,
+    agent_todo_summary: Mapping[str, Any] | None,
+    agent_todo_source_items: list[dict[str, Any]],
+    capability_gate: Mapping[str, Any] | None,
+    blocked_priority_fallback: Mapping[str, Any] | None,
+) -> dict[str, Any] | None:
+    """Adapt Python Todo sources into one TypeScript inventory request."""
+    from ..todos.contract import TODO_TASK_CLASS_MONITOR, normalize_todo_claimed_by
+    from ..todos.summary_item import compact_todo_summary_items
+    from ..todos.todo_semantics import todo_item_task_class
+    from .primary_action import protocol_action_text
+
+    safe_agent_id = normalize_todo_claimed_by(agent_id)
+    selected_sources, selected_texts = _prepare_planning_candidates(
+        [selected] if selected is not None else []
+    )
+    if not goal_id or not safe_agent_id or not selected_sources:
+        return None
+    source_sources, source_texts = _prepare_planning_candidates(agent_todo_source_items)
+
+    raw_runnable: list[dict[str, Any]] = []
+    if isinstance(agent_todo_summary, Mapping):
+        cap_cands = capability_gate.get("runnable_candidates") if isinstance(capability_gate, Mapping) else None
+        buckets = (
+            [cap_cands]
+            if isinstance(cap_cands, list)
+            else [
+                agent_todo_summary[f]
+                for f in ("active_next_action_executable_items", "first_executable_items", "executable_backlog_items")
+                if isinstance(agent_todo_summary.get(f), list)
+            ]
+        )
+        seen: set[str] = set()
+        for items in buckets:
+            for item in items:
+                if not isinstance(item, Mapping):
+                    continue
+                cand = dict(item)
+                if not actionable_advancement(cand, safe_agent_id):
+                    continue
+                tid = normalize_todo_id(cand.get("todo_id"))
+                if not tid or not protocol_action_text(cand.get("text"), limit=500) or tid in seen:
+                    continue
+                seen.add(tid)
+                raw_runnable.append(cand)
+    runnable_sources, runnable_texts = _prepare_planning_candidates(raw_runnable)
+
+    raw_unavail: list[dict[str, Any]] = []
+    if isinstance(blocked_priority_fallback, Mapping):
+        for item in blocked_priority_fallback.get("blocked_items") or []:
+            if not isinstance(item, Mapping):
+                continue
+            cand = dict(item)
+            cond = cand.get("resume_condition")
+            if cand.get("resume_when") and cand.get("resume_ready") is False:
+                reason = str((cond.get("availability_reason") if isinstance(cond, Mapping) else None) or "resume_condition_pending")
+            elif todo_item_task_class(cand) == TODO_TASK_CLASS_MONITOR and cand.get("next_due_at"):
+                reason = "scheduled_for_future"
+            elif cand.get("status"):
+                reason = f"status_{str(cand['status']).strip().lower()}"
+            else:
+                reason = "not_currently_executable"
+            cand["availability_reason"] = reason
+            raw_unavail.append(cand)
+    unavail_sources, unavail_texts = _prepare_planning_candidates(raw_unavail)
+
+    all_sources = [*selected_sources, *source_sources, *runnable_sources, *unavail_sources]
+    all_texts = [*selected_texts, *source_texts, *runnable_texts, *unavail_texts]
+    attached = _attach_candidate_metadata(all_sources, compact_todo_summary_items(all_sources, texts=all_texts))
+    n0 = len(selected_sources)
+    n1 = n0 + len(source_sources)
+    n2 = n1 + len(runnable_sources)
+    source_count = (
+        sum(v for v in (agent_todo_summary.get("open_count"), agent_todo_summary.get("deferred_count")) if type(v) is int and v >= 0)
+        if isinstance(agent_todo_summary, Mapping)
+        else 0
+    )
+    return {
+        "schema_version": TODO_PLANNING_INVENTORY_REQUEST_SCHEMA_VERSION,
+        "goal_id": goal_id,
+        "agent_id": safe_agent_id,
+        "selected_todo": attached[0],
+        "source_items": attached[n0:n1],
+        "runnable_candidates": attached[n1:n2],
+        "unavailable_higher_priority": attached[n2:],
+        "source_context_todo_count": source_count,
+    }
+
+
+def build_quota_planning_packet(
+    *,
+    projection_enabled: bool,
+    include_detail: bool,
+    goal_id: str,
+    selected: Mapping[str, Any] | None,
+    agent_id: str | None,
+    agent_todo_summary: Mapping[str, Any] | None,
+    agent_todo_source_items: list[dict[str, Any]],
+    capability_gate: Mapping[str, Any] | None,
+    blocked_priority_fallback: Mapping[str, Any] | None,
+    goal_frontier_projection: Mapping[str, Any] | None,
+    replan_selection_context: Mapping[str, Any] | None = None,
+    source_status: Mapping[str, Any] | None = None,
+    planning_horizon_goal: bool = True,
+    advancement_choice: Mapping[str, Any] | None = None,
+    automatic_todo_ids: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """Project every requested planning lens through one TypeScript request."""
+    from ..coordination.coordination_state_contract_generated import (
+        ACTION_PORTFOLIO_PLANNING_PACKET_REQUEST_SCHEMA,
+        ACTION_PORTFOLIO_PLANNING_PACKET_RESULT_SCHEMA,
+    )
+    from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+    from .replan_context_codec import goal_context_facts
+
+    if not isinstance(planning_horizon_goal, bool):
+        raise ValueError("planning_horizon_goal must be a boolean")
+    if not projection_enabled and not include_detail and replan_selection_context is None:
+        return {}
+    inventory_request = build_quota_planning_inventory_request(
+        goal_id=goal_id, selected=selected, agent_id=agent_id,
+        agent_todo_summary=agent_todo_summary, agent_todo_source_items=agent_todo_source_items,
+        capability_gate=capability_gate, blocked_priority_fallback=blocked_priority_fallback,
+    )
+    if inventory_request is None:
+        return {}
+    gaps = goal_frontier_projection.get("acceptance_gaps") if isinstance(goal_frontier_projection, Mapping) else None
+    goal_facts = (
+        goal_context_facts(source_status, goal_id, (agent_todo_summary or {}).get("goal_acceptance_contract"))
+        if planning_horizon_goal and source_status and source_status.get("registry") else None
+    )
+    try:
+        projected = effect_runtime_result(
+            "work_item.action_portfolio.project",
+            {
+                "schema_version": ACTION_PORTFOLIO_PLANNING_PACKET_REQUEST_SCHEMA,
+                "planning_inventory_request": inventory_request,
+                "projection_enabled": projection_enabled,
+                **({"automatic_todo_ids": list(automatic_todo_ids)} if automatic_todo_ids else {}),
+                **({"advancement_choice": advancement_choice} if advancement_choice else {}),
+                "include_detail": include_detail,
+                "acceptance_gaps": gaps if isinstance(gaps, list) else [],
+                **({"goal_facts": goal_facts} if goal_facts is not None else {}),
+                **({"replan_selection_context": dict(replan_selection_context)} if replan_selection_context is not None else {}),
+            },
+        )
+    except EffectRuntimeRejected as exc:
+        raise ValueError(str(exc)) from None
+    if not isinstance(projected, Mapping) or projected.get("schema_version") != ACTION_PORTFOLIO_PLANNING_PACKET_RESULT_SCHEMA:
+        raise RuntimeError("TypeScript quota planning packet shape mismatch")
+    result: dict[str, Any] = {}
+    for field in ("action_portfolio", "planning_horizon", "agent_todo_planning_inventory"):
+        value = projected.get(field)
+        if value is not None:
+            if not isinstance(value, Mapping):
+                raise TypeError(f"TypeScript quota planning packet {field} mismatch")
+            result[field] = dict(value)
+    return result
+
+
+def qualify_action_selection_from_inventory(
+    *,
+    requested_todo_id: str,
+    candidate: Mapping[str, Any] | None,
+    source_items: list[dict[str, Any]],
+    should_run: bool,
+    normal_delivery_allowed: bool,
+    delivery_preemptions: list[str],
+    scoped_fallback_todo_id: str | None = None,
+    quota_state: str | None = None,
+    goal_health_ok: bool = False,
+) -> dict[str, Any]:
+    """Resolve the requested task class before invoking the typed selection reducer."""
+    from ..coordination.coordination_state_contract_generated import (
+        ACTION_PORTFOLIO_SELECTION_REQUEST_SCHEMA,
+        ACTION_PORTFOLIO_SELECTION_RESULT_SCHEMA,
+    )
+    from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+    from ..todos.contract import normalize_todo_task_class
+
+    requested_item = next(
+        (item for item in source_items if normalize_todo_id(item.get("todo_id")) == requested_todo_id),
+        None,
+    )
+    requested_task_class = (
+        normalize_todo_task_class(
+            requested_item.get("task_class"),
+            text=str(requested_item.get("text") or ""),
+            action_kind=requested_item.get("action_kind"),
+        )
+        if requested_item is not None
+        else None
+    )
+    try:
+        result = effect_runtime_result(
+            "work_item.action_selection.qualify",
+            {
+                "schema_version": ACTION_PORTFOLIO_SELECTION_REQUEST_SCHEMA,
+                "requested_todo_id": requested_todo_id,
+                "candidate": compact_planning_candidate(candidate) if candidate is not None else None,
+                "requested_task_class": requested_task_class,
+                "should_run": should_run,
+                "normal_delivery_allowed": normal_delivery_allowed,
+                "delivery_preemptions": delivery_preemptions,
+                "scoped_fallback_todo_id": scoped_fallback_todo_id,
+                "quota_state": quota_state,
+                "goal_health_ok": goal_health_ok,
+            },
+        )
+    except EffectRuntimeRejected as exc:
+        raise ValueError(str(exc)) from None
+    if not isinstance(result, Mapping) or result.get("schema_version") != ACTION_PORTFOLIO_SELECTION_RESULT_SCHEMA:
+        raise RuntimeError("TypeScript action-selection qualification shape mismatch")
+    return dict(result)
+
+
+def reconcile_retained_action_selection(
+    *,
+    retained_todo_id: str,
+    projected_todo_id: str | None,
+    effective_action: str,
+    replan_obligation_id: str | None,
+) -> dict[str, Any]:
+    """Ask the typed owner whether a reentry may bind its new projection."""
+    from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+
+    try:
+        result = effect_runtime_result(
+            "work_item.action_selection.reconcile_retained",
+            {
+                "schema_version": RETAINED_ACTION_SELECTION_REENTRY_REQUEST_SCHEMA_VERSION,
+                "retained_todo_id": retained_todo_id,
+                "projected_todo_id": projected_todo_id,
+                "effective_action": effective_action,
+                "replan_obligation_id": replan_obligation_id,
+            },
+        )
+    except EffectRuntimeRejected as exc:
+        raise ValueError(str(exc)) from None
+    if not isinstance(result, Mapping) or result.get("schema_version") != RETAINED_ACTION_SELECTION_REENTRY_SCHEMA_VERSION:
+        raise RuntimeError("TypeScript retained action-selection reentry shape mismatch")
+    return dict(result)

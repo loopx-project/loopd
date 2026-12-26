@@ -9,7 +9,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "load_goal_from_registry": ("..agent_registry", "load_goal_from_registry"),
     "registered_agent_ids_for_goal": ("..agent_registry", "registered_agent_ids_for_goal"),
     "project_goal_agent_context": (
-        "..control_plane.agent_context",
+        "..control_plane.hook_runtime.turn_context",
         "project_goal_agent_context",
     ),
     "EffectRuntimeRejected": ("..control_plane.effect_runtime", "EffectRuntimeRejected"),
