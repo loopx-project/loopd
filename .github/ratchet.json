@@ -1,7 +1,7 @@
 {
   "max_readme_bytes": 10240,
   "max_readme_lines": 200,
-  "max_total_loc": 842386,
+  "max_total_loc": 842379,
   "max_legacy_loopx_loc": 470951,
   "max_loopd_core_loc": 4561,
   "forbidden_dirs": [
