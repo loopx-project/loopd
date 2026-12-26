@@ -1,0 +1,158 @@
+name: CI
+
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.number) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ratchet-gate:
+    name: Ratchet Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Enforce hard anti-entropy ratchet invariants
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          BASE_REF="${BASE_REF#refs/heads/}"
+          if [[ "${EVENT_NAME}" == "pull_request" || "${EVENT_NAME}" == "merge_group" ]] && [[ -n "${BASE_REF}" ]]; then
+            git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+            python3 scripts/ratchet_check.py --base-ref "refs/remotes/origin/${BASE_REF}"
+          else
+            python3 scripts/ratchet_check.py
+          fi
+
+  loopd-build-and-test:
+    name: loopd Build & DST
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+      - name: Install Node toolchain dependencies
+        run: npm ci
+      - name: Compile pre-compiled loopd daemon
+        run: npx tsc -p loopd/tsconfig.json
+      - name: Run loopd unit tests & DST fault-injection suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          unit_tests=(loopd/test/*.test.ts)
+          test "${#unit_tests[@]}" -gt 0 || { echo "::error::No loopd unit tests found" >&2; exit 1; }
+          node --no-warnings --experimental-sqlite --experimental-strip-types --test "${unit_tests[@]}"
+
+          dst_tests=(tests/dst/*.test.ts)
+          test "${#dst_tests[@]}" -gt 0 || { echo "::error::No DST tests found" >&2; exit 1; }
+          node --no-warnings --experimental-sqlite --experimental-strip-types --test "${dst_tests[@]}"
+
+  loopctl-go:
+    name: loopctl Go CLI
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: cmd/loopctl/go.mod
+          cache: false
+      - name: Vet, test (-race), and build static loopctl
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p bin
+          if [[ -f cmd/loopctl/go.mod ]]; then
+            (
+              cd cmd/loopctl
+              go vet ./...
+              go test -race -count=1 ./...
+              go build -o ../../bin/loopctl .
+            )
+          else
+            go vet ./...
+            go test -race -count=1 ./...
+            go build -o bin/loopctl ./cmd/loopctl
+          fi
+          test -x bin/loopctl
+
+  core-property-tests:
+    name: Core Property Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          npm ci
+          python3 -m pip install --disable-pip-version-check pytest
+      - name: Type-check legacy control-plane boundary
+        run: npx tsc -p tsconfig.control-plane.json --noEmit
+      - name: Run TS & Python property-based tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          ts_pbt=(tests/property_core/*.test.ts)
+          test "${#ts_pbt[@]}" -gt 0 || { echo "::error::No TS property tests found" >&2; exit 1; }
+          node --no-warnings --experimental-sqlite --experimental-strip-types --test "${ts_pbt[@]}"
+          PYTHONPATH=. python3 -m pytest -q tests/property_core
+
+  latency-gate:
+    name: UDS Latency & WAL Gate
+    needs: [ratchet-gate, loopd-build-and-test, loopctl-go]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: cmd/loopctl/go.mod
+          cache: false
+      - name: Build loopd & loopctl
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci
+          npx tsc -p loopd/tsconfig.json
+          mkdir -p bin
+          if [[ -f cmd/loopctl/go.mod ]]; then
+            (cd cmd/loopctl && go build -o ../../bin/loopctl .)
+          else
+            go build -o bin/loopctl ./cmd/loopctl
+          fi
+      - name: Assert Go loopctl UDS P95 < 15 ms & 0 SQLITE_BUSY
+        run: node --no-warnings scripts/bench_loopd.mjs --ci-gate
