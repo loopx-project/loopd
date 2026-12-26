@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Mapping, MutableMapping, Sequence
 from typing import Protocol
 
-from ..agent_context import envelope_agent_context
+from ..hook_runtime.turn_context import envelope_agent_context
 from .subagent_execution_contracts import (
     CHILD_CONTEXT_INHERITANCE as CHILD_CONTEXT_INHERITANCE,
     CHILD_CONTEXT_MODES as CHILD_CONTEXT_MODES,

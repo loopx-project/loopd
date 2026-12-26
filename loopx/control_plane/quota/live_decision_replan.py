@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import cast
 
-from ..agent_context import project_agent_context, project_goal_agent_context
+from ..hook_runtime.turn_context import project_agent_context, project_goal_agent_context
 from ..goals.activation import goal_owner_resume_id
 from ..goals.goal_frontier.fallback_source import (
     FallbackTodoSource,

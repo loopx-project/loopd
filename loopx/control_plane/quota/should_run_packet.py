@@ -92,12 +92,10 @@ from ..todos.user_gate import (
 )
 from ..todos.write_hint import build_todo_write_hint
 from ..turn_driver.delivery_continuity import evaluate_delivery_route
-from ..work_items.action_portfolio import (
-    qualify_action_selection_from_inventory,
-)
 from ..work_items.action_selection_contract import (
     action_selection_context,
     apply_action_selection_recovery_projection,
+    qualify_action_selection_from_inventory,
 )
 from ..work_items.goal_route_hint import build_goal_route_hint
 from ..work_items.interaction_contract import (

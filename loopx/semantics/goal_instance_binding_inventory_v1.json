@@ -50,8 +50,8 @@
         "loopx/control_plane/goals/source_session_turn_effects.py::write_source_turn_effect_gate_locked",
         "loopx/control_plane/turn_driver/codex_sessions.py::codex_cli_session_binding",
         "loopx/control_plane/turn_driver/driver.py::build_loopx_turn_plan",
-        "loopx/control_plane/turn_driver/settlement.py::TurnSettlementJournalAdapter.hold_tail",
-        "loopx/control_plane/turn_driver/settlement.py::TurnSettlementJournalAdapter.release_tail"
+        "loopx/control_plane/settlement_driver.py::TurnSettlementJournalAdapter.hold_tail",
+        "loopx/control_plane/settlement_driver.py::TurnSettlementJournalAdapter.release_tail"
       ],
       "consumer_sites": [
         "loopx/control_plane/goals/first_party_host_runtime.ts::decideFirstPartyHostRuntime",
@@ -64,8 +64,8 @@
         "loopx/control_plane/goals/source_session_turn_effects.py::release_source_turn_effect",
         "loopx/control_plane/goals/source_session_turn_effects.py::source_turn_effect_allows_absent_reexecute",
         "loopx/control_plane/turn_driver/executor.py::run_loopx_turn_once",
-        "loopx/control_plane/turn_driver/settlement.py::TurnSettlementJournalAdapter.hold_tail",
-        "loopx/control_plane/turn_driver/settlement.py::TurnSettlementJournalAdapter.release_tail",
+        "loopx/control_plane/settlement_driver.py::TurnSettlementJournalAdapter.hold_tail",
+        "loopx/control_plane/settlement_driver.py::TurnSettlementJournalAdapter.release_tail",
         "loopx/hosts/dsh/turn_host_adapter.py::run_dsh_host",
         "loopx/hosts/kunluncode_goal_mode/runtime.py::run_native_goal"
       ],

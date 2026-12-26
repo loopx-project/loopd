@@ -303,3 +303,106 @@ def capability_result_fields(
             key=lambda pair: (str(pair[0]), type(pair[0]).__name__),
         )
     }
+
+
+def project_agent_context(
+    *,
+    phase: str,
+    scope: Mapping[str, object],
+    orchestration: Mapping[str, object],
+    observations: Mapping[str, object] | None = None,
+    capability_improvement: object = None,
+    delegation_facts: Mapping[str, object] | None = None,
+):
+    return effect_runtime_result(
+        "capability_hook.agent_context.project",
+        {
+            "phase": phase,
+            "scope": dict(scope),
+            "orchestration": dict(orchestration),
+            "observations": dict(observations or {}),
+            **({"capability_improvement": capability_improvement} if capability_improvement is not None else {}),
+            **({"delegation_facts": dict(delegation_facts)} if delegation_facts is not None else {}),
+        },
+    )
+
+
+def project_goal_agent_context(
+    *,
+    phase: str,
+    scope: Mapping[str, object],
+    goal: Mapping[str, object],
+    registry_path: object,
+    runtime_root: object,
+    observations: Mapping[str, object] | None = None,
+):
+    from pathlib import Path
+    from ...orchestration import compact_orchestration_policy
+
+    orchestration = compact_orchestration_policy(goal.get("spawn_policy"))
+    execution_config = str(orchestration.get("execution_config") or "") or None
+    facts = None
+    if (
+        execution_config
+        and "delegation_context" not in (observations or {})
+        and orchestration.get("mode") == "multi_subagent"
+        and orchestration.get("spawn_allowed") is True
+        and int(orchestration.get("max_children") or 0) > 0
+    ):
+        from ..collaboration.delegation_context import read_delegation_facts
+
+        facts = read_delegation_facts(
+            runtime_root=Path(str(runtime_root)),
+            registry_path=Path(str(registry_path)),
+            goal_id=str(scope.get("goal_id") or ""),
+            agent_id=str(scope.get("agent_id") or ""),
+            project=Path(str(goal.get("repo") or ".")).expanduser(),
+            execution_config=execution_config,
+            include_operation_inventory=phase == "after_delegate_result",
+        )
+    control_plane = goal.get("control_plane")
+    return project_agent_context(
+        phase=phase,
+        scope=scope,
+        orchestration=orchestration,
+        observations=observations,
+        capability_improvement=(control_plane.get("capability_improvement") if isinstance(control_plane, Mapping) else None),
+        delegation_facts=facts,
+    )
+
+
+def envelope_agent_context(
+    envelope: Mapping[str, object],
+    *,
+    phase: str,
+    observations: Mapping[str, object] | None = None,
+):
+    context = envelope.get("agent_context")
+    if not isinstance(context, Mapping):
+        return None
+    boundary = envelope.get("boundary")
+    orchestration = boundary.get("orchestration") if isinstance(boundary, Mapping) else None
+    projected_observations = dict(observations or {})
+    contributions = context.get("contributions")
+    signed_delegation = None
+    if isinstance(contributions, list):
+        for item in contributions:
+            if isinstance(item, Mapping) and item.get("capability_id") == "multi_subagent":
+                facts = item.get("facts")
+                if isinstance(facts, Mapping) and isinstance(facts.get("delegation_context"), Mapping):
+                    signed_delegation = facts["delegation_context"]
+                    break
+    if signed_delegation is not None and phase != "after_delegate_result":
+        projected_observations.setdefault("delegation_context", signed_delegation)
+    scope = context["scope"]
+    assert isinstance(scope, Mapping)
+    return project_agent_context(
+        phase=phase,
+        scope=scope,
+        orchestration=orchestration if isinstance(orchestration, Mapping) else {},
+        observations=projected_observations,
+    )
+
+
+def agent_context_descriptor():
+    return effect_runtime_result("capability_hook.agent_context.describe", {})

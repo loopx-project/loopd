@@ -5,7 +5,7 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 from .capabilities.configuration_ui import build_capability_configuration_catalog
-from .control_plane.agent_context import agent_context_descriptor
+from .control_plane.hook_runtime.turn_context import agent_context_descriptor
 from .explore_graph import explore_configuration
 from .capabilities.todo_replan_cadence.machine_defaults import default_replan_cadence_configuration
 

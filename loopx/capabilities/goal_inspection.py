@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Any
 
 from ..agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
-from ..control_plane.agent_context import project_goal_agent_context
+from ..control_plane.hook_runtime.turn_context import project_goal_agent_context
 from ..control_plane.goals.configure_goal_service import (
     read_goal_configuration_with_source_route,
 )

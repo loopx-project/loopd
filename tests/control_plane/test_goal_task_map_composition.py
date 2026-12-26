@@ -10,7 +10,7 @@ from loopx.control_plane.runtime.public_safety import public_safe_compact_text
 from loopx.control_plane.todos.contract import (
     TODO_STATUS_OPEN, TODO_TASK_CLASS_MONITOR, normalize_todo_status, todo_done_for_status,
 )
-from loopx.control_plane.work_items import task_graph
+from loopx.control_plane.work_items import status_contract as task_graph
 
 
 def project(rows, *, goal_id="graph-fixture", source_truncated=False, normalizer=normalize_todo_status,

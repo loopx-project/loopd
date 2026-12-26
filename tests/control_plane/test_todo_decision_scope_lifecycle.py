@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from canonical_authority_fixture import initialize_canonical_authority
-from loopx.control_plane.coordination.coordination_state_contract import (
+from loopx.control_plane.coordination.configuration import (
     TODO_DOMAIN_READ_RECORD_SCHEMA_VERSION,
     TODO_DOMAIN_RECORD_FIELDS,
 )

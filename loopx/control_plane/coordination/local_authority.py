@@ -24,7 +24,7 @@ from ..effect_runtime import (
     EffectRuntimeResponseAmbiguous,
     effect_runtime_result,
 )
-from .coordination_state_contract import (
+from .configuration import (
     TODO_CANONICAL_READ_RECORD_SCHEMA_VERSION,
     TODO_DOMAIN_READ_RECORD_SCHEMA_VERSION,
     TODO_DOMAIN_ITEM_SCHEMA_VERSION,

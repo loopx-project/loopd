@@ -4,7 +4,7 @@ from copy import deepcopy
 
 import pytest
 
-from loopx.control_plane.coordination.coordination_state_contract import (
+from loopx.control_plane.coordination.configuration import (
     CoordinationStateContractError,
     TODO_CANONICAL_READ_RECORD_FIELDS,
     TODO_CANONICAL_REQUIRED_READ_FIELDS,

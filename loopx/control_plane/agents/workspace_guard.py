@@ -15,12 +15,88 @@ from ...repository_identity import (
     resolve_project_identity,
     workspace_git_environment,
 )
-from ..todos.contract import normalize_todo_claimed_by, normalize_todo_task_repository
-from .delivery_workspace import (
-    build_delivery_workspace_snapshot,
-    normalize_delivery_workspace_snapshot,
-    qualify_delivery_workspace_isolation,
+from ..coordination.coordination_state_contract_generated import (
+    DELIVERY_WORKSPACE_SNAPSHOT_LEGACY_SNAPSHOT_SCHEMA as LEGACY_DELIVERY_WORKSPACE_SCHEMA_VERSION,
+    DELIVERY_WORKSPACE_SNAPSHOT_REQUEST_SCHEMA as DELIVERY_WORKSPACE_REQUEST_SCHEMA,
+    DELIVERY_WORKSPACE_SNAPSHOT_RESULT_SCHEMA as DELIVERY_WORKSPACE_RESULT_SCHEMA,
+    DELIVERY_WORKSPACE_SNAPSHOT_SNAPSHOT_SCHEMA as DELIVERY_WORKSPACE_SCHEMA_VERSION,
 )
+from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..todos.contract import normalize_todo_claimed_by, normalize_todo_task_repository
+
+DELIVERY_WORKSPACE_IDENTITY_KINDS = frozenset({"git_repository", "local_goal"})
+DELIVERY_WORKSPACE_KINDS = frozenset(
+    {"canonical_checkout", "independent_git_worktree", "local_goal_workspace"}
+)
+
+
+def _delivery_workspace_rpc(operation: str, **params: Any) -> Mapping[str, Any]:
+    try:
+        result = effect_runtime_result(
+            "agent.delivery_workspace.evaluate",
+            {"schema_version": DELIVERY_WORKSPACE_REQUEST_SCHEMA, "operation": operation, **params},
+        )
+    except EffectRuntimeRejected as exc:
+        raise RuntimeError(str(exc)) from None
+    if not isinstance(result, Mapping) or result.get("schema_version") != DELIVERY_WORKSPACE_RESULT_SCHEMA:
+        raise RuntimeError("TypeScript delivery workspace result shape mismatch")
+    return result
+
+
+def _decode_workspace_result(result: Mapping[str, Any]) -> dict[str, Any] | None:
+    value = result.get("workspace")
+    if value is None:
+        return None
+    if (
+        not isinstance(value, Mapping)
+        or value.get("schema_version") != DELIVERY_WORKSPACE_SCHEMA_VERSION
+        or not isinstance(value.get("workspace_identity"), str)
+        or value.get("identity_kind") not in DELIVERY_WORKSPACE_IDENTITY_KINDS
+        or not isinstance(value.get("repository_source"), str)
+        or value.get("workspace_kind") not in DELIVERY_WORKSPACE_KINDS
+        or not isinstance(value.get("peer_independent_worktree_required"), bool)
+    ):
+        raise RuntimeError("TypeScript delivery workspace result shape mismatch")
+    return dict(value)
+
+
+def build_delivery_workspace_snapshot(
+    *, workspace_identity: str, identity_kind: str, repository_source: str,
+    workspace_kind: str, peer_independent_worktree_required: bool,
+    workspace_revision_digest: str | None = None,
+) -> dict[str, Any] | None:
+    return _decode_workspace_result(_delivery_workspace_rpc("build", observation={
+        "workspace_identity": workspace_identity, "identity_kind": identity_kind,
+        "workspace_revision_digest": workspace_revision_digest,
+        "repository_source": repository_source, "workspace_kind": workspace_kind,
+        "peer_independent_worktree_required": bool(peer_independent_worktree_required),
+    }))
+
+
+def normalize_delivery_workspace_snapshot(value: Any) -> dict[str, Any] | None:
+    if not isinstance(value, Mapping):
+        return None
+    keys = (
+        "schema_version", "workspace_identity", "identity_kind", "task_repository",
+        "workspace_revision_digest", "repository_source", "workspace_kind",
+        "peer_independent_worktree_required",
+    )
+    return _decode_workspace_result(_delivery_workspace_rpc("normalize", workspace={k: value.get(k) for k in keys}))
+
+
+def qualify_delivery_workspace_isolation(
+    workspace: dict[str, Any] | None, *, multi_agent_goal: bool,
+    explicit_peer_worktree_requirement: bool | None, task_repository: str | None = None,
+) -> tuple[dict[str, Any] | None, bool]:
+    result = _delivery_workspace_rpc(
+        "isolation", workspace=workspace, multi_agent_goal=multi_agent_goal,
+        explicit_peer_worktree_requirement=explicit_peer_worktree_requirement,
+        task_repository=task_repository,
+    )
+    required = result.get("peer_independent_worktree_required")
+    if not isinstance(required, bool):
+        raise RuntimeError("TypeScript delivery workspace isolation result shape mismatch")
+    return _decode_workspace_result(result), required
 
 AGENT_WORKSPACE_GUARD_SCHEMA_VERSION = "agent_workspace_guard_v1"
 PEER_WRITE_ACTION_KINDS = {

@@ -222,7 +222,7 @@ def continuation_candidates(
     reserved_prefixes: tuple[str, ...] = (),
 ) -> dict[str, dict[str, Any]]:
     """Adapt the full snapshot without transporting Todo text or capability payloads."""
-    from ..work_items.planning_inventory import actionable_advancement
+    from ..work_items.action_selection_contract import actionable_advancement
 
     by_id = {r["todo_id"]: r for r in rows if isinstance(r.get("todo_id"), str)}
     summary = guard.get("agent_todo_summary")

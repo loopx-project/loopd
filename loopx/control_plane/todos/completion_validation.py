@@ -14,7 +14,7 @@ from ...file_lock import (
 )
 from ...history import load_registry
 from ...materials import find_registry_goal, goal_repo
-from ..agents.delivery_workspace import normalize_delivery_workspace_snapshot
+from ..agents.workspace_guard import normalize_delivery_workspace_snapshot
 from ..agents.workspace_guard import (
     capture_delivery_workspace,
     delivery_workspace_repository,

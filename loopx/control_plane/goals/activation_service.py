@@ -798,6 +798,105 @@ def authority_upgrade_registries(registry_path: Path, runtime_root_arg: str | No
 
 # Upgrade-only IO reuses the lifecycle service and codec transactions.
 
+def _migrate_goal_activation_metadata(snapshots: list[dict[str, Any]]) -> dict[str, Any]:
+    schema = "loopx_goal_activation_v1"
+
+    def _state(value: Any) -> str:
+        if value in {"active", "stopped"}:
+            return str(value)
+        raise ValueError("Goal activation state must be active or stopped")
+
+    seen_paths: set[str] = set()
+    registries: list[dict[str, Any]] = []
+    for raw in snapshots:
+        path = raw["path"]
+        if path in seen_paths:
+            raise ValueError("duplicate registry path")
+        seen_paths.add(path)
+        payload = raw["payload"]
+        goals = payload.get("goals") or []
+        if not isinstance(goals, list):
+            raise ValueError("registry goals must be an array")
+        registries.append({"path": path, "payload": payload, "goals": goals})
+
+    nodes: list[dict[str, Any]] = []
+    for registry in registries:
+        for index, goal in enumerate(registry["goals"]):
+            if not isinstance(goal, dict):
+                raise ValueError("registry Goal must be an object")
+            activation = goal.get("activation")
+            if activation is not None and not isinstance(activation, dict):
+                raise ValueError("Goal activation must be an object")
+            if activation and activation.get("schema_version") and activation["schema_version"] != schema:
+                raise ValueError("unsupported Goal activation schema")
+            current = "active" if activation is None else _state(activation.get("state"))
+            has_alias = "activation_state" in goal
+            alias = None if goal.get("activation_state") is None else _state(goal["activation_state"])
+            legacy_pause = goal.get("status") in {"paused", "stopped"}
+            nodes.append({
+                "registry": registry, "index": index, "goal": goal, "activation": activation,
+                "current": current, "legacy_pause": legacy_pause,
+                "legacy": legacy_pause or has_alias,
+                "stopped": legacy_pause or alias == "stopped" or current == "stopped",
+            })
+
+    components: dict[int, set[int]] = {i: {i} for i in range(len(nodes))}
+    for i, node in enumerate(nodes):
+        src_reg = node["goal"].get("source_registry")
+        if not src_reg:
+            continue
+        matches = [
+            j for j, cand in enumerate(nodes)
+            if cand["registry"]["path"] == src_reg
+            and cand["goal"].get("id") == node["goal"].get("id")
+            and cand["goal"].get("goal_instance_id") == node["goal"].get("goal_instance_id")
+        ]
+        if len(matches) > 1:
+            raise ValueError("ambiguous source Goal during activation upgrade")
+        if matches:
+            merged = components[i] | components[matches[0]]
+            for member in merged:
+                components[member] = merged
+
+    replacements: dict[int, dict[str, Any]] = {}
+    for i, node in enumerate(nodes):
+        comp = [nodes[m] for m in components[i]]
+        if not any(m["legacy"] for m in comp):
+            continue
+        next_state = "stopped" if any(m["stopped"] for m in comp) else "active"
+        if (
+            next_state == "stopped"
+            and node["registry"]["payload"].get("profile_id") == "source_session_v1"
+            and (node["legacy_pause"] or node["current"] != "stopped")
+        ):
+            raise ValueError(
+                "Lifecycle-only source_session_v1 cannot migrate an execution pause "
+                "before its lifecycle owner supports Resume"
+            )
+        if not node["legacy"] and node["current"] == next_state:
+            continue
+        replacements[i] = {**(node["activation"] or {}), "schema_version": schema, "state": next_state}
+
+    return {
+        "registries": [
+            {
+                "path": registry["path"],
+                "changes": [
+                    {
+                        "index": nodes[i]["index"],
+                        "goal_id": str(nodes[i]["goal"].get("id") or "").strip(),
+                        "activation": replacements[i],
+                        **({"status": "active"} if nodes[i]["legacy_pause"] else {}),
+                    }
+                    for i in range(len(nodes))
+                    if nodes[i]["registry"] is registry and i in replacements
+                ],
+            }
+            for registry in registries
+        ]
+    }
+
+
 def upgrade_goal_activation_registries(
     paths: list[Path], *, execute: bool,
 ) -> dict[str, Any]:
@@ -841,7 +940,7 @@ def upgrade_goal_activation_registries(
                 goals.append(facts)
             snapshots.append({"path": str(path), "payload": {"goals": goals,
                               "profile_id": initial.get("profile_id")}})
-        plan = effect_runtime_result("goal.activation.migrate", {"registries": snapshots})
+        plan = _migrate_goal_activation_metadata(snapshots)
         rows = plan["registries"]
         if {row["path"] for row in rows} != set(payloads) or len(rows) != len(payloads):
             raise ValueError("Goal activation migration returned different registry routes")

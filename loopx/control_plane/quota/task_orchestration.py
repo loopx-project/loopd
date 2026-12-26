@@ -5,7 +5,6 @@ from itertools import chain
 
 from ..agents.agent_scope_frontier import AgentScopeFrontierAction
 from ..agents.runtime_model import peer_work_key
-from ..effect_runtime import effect_runtime_result
 from ..todos.contract import (
     normalize_required_capabilities,
     normalize_todo_claimed_by,
@@ -419,19 +418,79 @@ def _registered_peer_task_orchestration_contract(
                     "stale_claim_hint": row.get("stale_claim_hint"),
                 }
             )
-    raw_contract: object = effect_runtime_result(
-        "quota.peer_orchestration.project",
-        {
-            "agent_id": agent_id,
-            "registered_agents": agent_identity.get("registered_agents") or [],
-            "items": items,
-            "available_capabilities": available_capabilities,
-            "agents": agents,
-        },
-    )
-    contract = _as_dict_or_none(raw_contract)
-    if contract is None:
+    registered = set(agent_identity.get("registered_agents") or [])
+    activation = PEER_AGENT_ACTIVATION_CAPABILITY in available_capabilities
+    runtime = {row["agent_id"]: row for row in agents}
+    active_states = {"running", "monitoring", "executing", "bound", "launchable"}
+    unique_candidates: dict[tuple[str, str], dict[str, object]] = {}
+    for row in items:
+        claimed_by = row.get("claimed_by")
+        todo_id = row.get("todo_id")
+        if (
+            row.get("done") is not True
+            and str(row.get("status") or "").strip().lower() in {"", "open"}
+            and row.get("task_class") == "advancement_task"
+            and isinstance(claimed_by, str)
+            and claimed_by
+            and claimed_by != agent_id
+            and claimed_by in registered
+            and isinstance(todo_id, str)
+            and bool(todo_id)
+        ):
+            unique_candidates[(claimed_by, todo_id)] = row
+    eligible: list[dict[str, object]] = []
+    blocked: list[dict[str, object]] = []
+    for (claimed_by, todo_id), row in sorted(unique_candidates.items()):
+        lane: dict[str, object] = {
+            "agent_id": claimed_by,
+            "todo_id": todo_id,
+            "priority": row.get("priority"),
+            "task_class": row["task_class"],
+            "action_kind": row.get("action_kind"),
+            "title": str(row.get("title") if row.get("title") is not None else row.get("text") or "").strip(),
+            "resume_when": row.get("resume_when"),
+            "resume_ready": row.get("resume_ready"),
+        }
+        reasons: list[str] = []
+        if not activation:
+            reasons.append("peer_agent_activation_unavailable")
+        peer = runtime.get(claimed_by)
+        if peer is None:
+            reasons.append("peer_liveness_unavailable")
+        elif peer.get("stale_claim_hint"):
+            reasons.append("peer_runtime_stale")
+        elif str(peer.get("state")) not in active_states:
+            reasons.append("peer_runtime_not_active")
+        if lane["resume_when"] and lane["resume_ready"] is not True:
+            reasons.append("peer_lane_not_resume_ready")
+        if reasons:
+            blocked.append({**lane, "reason_codes": reasons})
+        else:
+            eligible.append(lane)
+    if not eligible and not blocked:
         return None
+    state = "ready" if eligible else "blocked"
+    contract: dict[str, object] = {
+        "schema_version": "task_orchestration_contract_v1",
+        "mode": "task_scoped_peer",
+        "coordinator_agent_id": agent_id,
+        "execution_scope": "peer_agent_activation",
+        "task_selection": "canonical_claimed_candidates",
+        "execution_state": state,
+        "activation_required": bool(eligible),
+        "activation_allowed": activation,
+        "required_capability": PEER_AGENT_ACTIVATION_CAPABILITY,
+        "eligible_peer_lanes": eligible,
+        "blocked_peer_lanes": blocked,
+        "retry_policy": "material_peer_state_change_only",
+        "terminal_outcome": "blocked" if state == "blocked" else None,
+        "writeback_owner": "task_coordinator",
+        "coordinator_obligation": (
+            "Activate or resume eligible peer tasks; multiple tasks may share a peer. Review returned evidence before writeback."
+            if eligible
+            else "Peer activation is blocked for these tasks; retry this entrypoint only after its gates change. This does not assess native children or bound delegation; inspect their own admission before use."
+        ),
+    }
     contract["assignment_key"] = peer_work_key(
         {
             "mode": "task_scoped_peer",

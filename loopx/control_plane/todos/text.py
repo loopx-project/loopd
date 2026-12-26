@@ -10,7 +10,7 @@ import re
 from typing import Any, TypedDict
 
 from ...repository_identity import normalize_repository_identity
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
+from ..coordination.coordination_state_contract_generated import COORDINATION_STATE_CONTRACT
 from .cli_constants import (
     TODO_CONTINUATION_POLICY_VALUES as TODO_CONTINUATION_POLICY_VALUES,
     TodoContinuationPolicy as TodoContinuationPolicy,
@@ -181,19 +181,85 @@ def normalize_new_todo(text: str) -> str:
     return compact
 
 
+_TODO_PRIORITY_CONTRACT = COORDINATION_STATE_CONTRACT["todo_priority"]
+_TODO_PRIORITIES = tuple(_TODO_PRIORITY_CONTRACT["values"])
+_TODO_LEGACY_PREFIX_RE = re.compile(_TODO_PRIORITY_CONTRACT["legacy_prefix_pattern"], re.IGNORECASE)
+_TODO_LEGACY_LABEL_RE = re.compile(_TODO_PRIORITY_CONTRACT["legacy_label_pattern"], re.IGNORECASE)
+
+
+def _normalize_todo_priority_value(value: Any) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or value.strip().upper() not in _TODO_PRIORITIES:
+        raise ValueError("priority must be P0, P1, P2, P3, P4 or null")
+    return value.strip().upper()
+
+
+def _legacy_todo_priority(text: str) -> tuple[str | None, str]:
+    matched = _TODO_LEGACY_PREFIX_RE.search(text)
+    if not matched:
+        return None, text
+    label_match = _TODO_LEGACY_LABEL_RE.search(matched.group(1))
+    return (label_match.group(1).upper() if label_match else None), matched.group(2).strip()
+
+
+def _read_todo_priority_value(todo: dict[str, Any]) -> str | None:
+    if "priority" in todo:
+        raw = todo["priority"]
+        if not isinstance(raw, str):
+            return None
+        matched = _TODO_LEGACY_LABEL_RE.search(raw.strip())
+        return matched.group(1).upper() if matched else None
+    raw_text = todo.get("text") if todo.get("text") is not None else todo.get("title")
+    return _legacy_todo_priority("" if raw_text is None else str(raw_text))[0]
+
+
 def plan_todo_priority(
     todo: dict[str, Any], intent: dict[str, Any], *, create: bool = False,
 ) -> dict[str, Any]:
-    try:
-        result = effect_runtime_result("todo.priority.plan", {
-            "schema_version": "todo_priority_request_v0", "todo": todo, "intent": intent,
-            **({"create": True} if create else {}),
-        })
-    except EffectRuntimeRejected as exc:
-        raise ValueError(str(exc)) from None
-    if not isinstance(result, dict):
-        raise RuntimeError("Todo priority plan must be an object")
-    return result
+    if not isinstance(todo, dict) or not isinstance(intent, dict):
+        raise ValueError("Todo priority plan requires todo and intent objects")
+    if create:
+        default_priority = (
+            "P0"
+            if intent.get("task_class") in {"user_gate", "blocker"} or intent.get("status") == "blocked"
+            else "P1"
+        )
+        todo = {"priority": default_priority}
+    has_priority = "priority" in intent
+    if intent.get("clear_priority") is not None and not isinstance(intent.get("clear_priority"), bool):
+        raise ValueError("clear_priority must be a boolean")
+    if has_priority and intent.get("clear_priority") is True:
+        raise ValueError("provide either priority or clear_priority, not both")
+    has_text = "text" in intent
+    if not has_text and not has_priority and intent.get("clear_priority") is not True:
+        return {}
+    raw_text = intent.get("text") if has_text else todo.get("text")
+    if not isinstance(raw_text, str) or not compact_todo_text(raw_text):
+        raise ValueError("todo text must not be empty")
+    parsed_priority, parsed_title = _legacy_todo_priority(compact_todo_text(raw_text))
+    if has_priority:
+        declared: Any = _normalize_todo_priority_value(intent["priority"])
+        has_declared = True
+    elif intent.get("clear_priority") is True:
+        declared = None
+        has_declared = True
+    else:
+        declared = None
+        has_declared = False
+    if has_text and has_declared and parsed_priority is not None and parsed_priority != declared:
+        raise ValueError("priority conflicts with the legacy text prefix; remove the prefix")
+    if has_declared:
+        priority = declared
+    elif has_text and parsed_priority is not None:
+        priority = parsed_priority
+    else:
+        priority = _read_todo_priority_value(todo)
+    return {
+        "text": parsed_title if priority is None else f"[{priority}] {parsed_title}",
+        "title": parsed_title,
+        "priority": priority,
+    }
 
 
 def _match_token(

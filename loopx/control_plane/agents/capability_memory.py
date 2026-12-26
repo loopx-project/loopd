@@ -1,13 +1,56 @@
-"""Adapt registered host-local Agent observations to the typed state owner."""
+"""Host-local Agent capability observations, persisted per (registry, goal, agent)."""
 
 from collections.abc import Mapping
+import hashlib
+import json
+from pathlib import Path
 from typing import Any, TYPE_CHECKING, cast
 
-from pathlib import Path
-
 from ...agent_registry import load_goal_from_registry, registered_agent_ids_for_goal
-from ..effect_runtime import effect_runtime_result
+from ...file_lock import exclusive_file_lock
+from ..runtime.document_io import atomic_write_state_text
 from ..todos.contract import normalize_required_capabilities, normalize_todo_claimed_by
+
+_CAPABILITY_MEMORY_SCHEMA = "agent_runtime_capabilities_v0"
+_OBSERVABLE_RUNTIME_CAPABILITIES = frozenset({
+    "benchmark_runner", "network", "external_evidence_poll", "worker_bridge", "cli_bridge",
+})
+
+
+def _scope_path(runtime_root: Path, scope: dict[str, str]) -> Path:
+    # Preserve exact JSON key order & separators used by previous TS owner for file path compatibility.
+    key = hashlib.sha256(
+        json.dumps(scope, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    return runtime_root / "agent-runtime-capabilities" / f"{key}.json"
+
+
+def _read_capability_scope(runtime_root: Path, scope: dict[str, str]) -> tuple[dict[str, str], list[str]]:
+    path = _scope_path(runtime_root, scope)
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}, []
+    state = json.loads(raw)
+    if (
+        not isinstance(state, dict)
+        or state.get("schema_version") != _CAPABILITY_MEMORY_SCHEMA
+        or any(state.get(k) != v for k, v in scope.items())
+    ):
+        raise TypeError("agent runtime capability state scope/schema mismatch")
+    observations = state.get("observations")
+    if not isinstance(observations, dict):
+        raise TypeError("invalid agent runtime capability observation")
+    for cap, val in observations.items():
+        if cap not in _OBSERVABLE_RUNTIME_CAPABILITIES or val not in {"available", "unavailable"}:
+            raise TypeError("invalid agent runtime capability observation")
+    raw_forgotten = state.get("forgotten", [])
+    if not isinstance(raw_forgotten, list) or not all(isinstance(c, str) for c in raw_forgotten):
+        raise TypeError("invalid forgotten runtime capability")
+    forgotten = sorted(set(raw_forgotten))
+    if any(c not in _OBSERVABLE_RUNTIME_CAPABILITIES or c in observations for c in forgotten):
+        raise TypeError("invalid forgotten runtime capability")
+    return dict(observations), forgotten
 
 
 def canonical_capability_registry_scope(
@@ -37,25 +80,80 @@ def agent_capability_memory(
     canonical_registry, legacy_registries = canonical_capability_registry_scope(
         registry_path, goal
     )
-    request: dict[str, Any] = {
-        "schema_version": "agent_runtime_capability_request_v0",
-        "runtime_root": str(runtime_root.expanduser().resolve()),
-        "registry": canonical_registry,
-        "goal_id": goal_id, "agent_id": normalized_agent,
-        "registered_agents": registered_agent_ids_for_goal(goal),
-        "available": normalize_required_capabilities(available),
-        "unavailable": normalize_required_capabilities(unavailable),
-        "forget": normalize_required_capabilities(forget),
-        "execute": execute,
-    }
-    if legacy_registries:
-        request["legacy_registries"] = legacy_registries
-    if preserve_unavailable:
-        request["preserve_unavailable"] = True
-    result = effect_runtime_result("agent.capability_memory", request)
-    if not isinstance(result, dict) or result.get("schema_version") != "agent_runtime_capabilities_v0":
-        raise TypeError("invalid agent runtime capability memory result")
-    return result
+    registered = registered_agent_ids_for_goal(goal)
+    if normalized_agent not in registered:
+        raise ValueError("agent must be registered for this Goal")
+    supplied = sorted(set(normalize_required_capabilities(available)))
+    avail_obs = [c for c in supplied if c in _OBSERVABLE_RUNTIME_CAPABILITIES]
+    unavail_obs = sorted(set(normalize_required_capabilities(unavailable)))
+    forget_obs = sorted(set(normalize_required_capabilities(forget)))
+    if any(c not in _OBSERVABLE_RUNTIME_CAPABILITIES for c in (*unavail_obs, *forget_obs)):
+        raise ValueError("only observable runtime capabilities can be marked unavailable or forgotten")
+    if (set(avail_obs) & (set(unavail_obs) | set(forget_obs))) or (set(unavail_obs) & set(forget_obs)):
+        raise ValueError("capability updates must not contradict each other")
+
+    resolved_root = runtime_root.expanduser().resolve()
+    scope = {"registry": canonical_registry, "goal_id": goal_id, "agent_id": normalized_agent}
+    path = _scope_path(resolved_root, scope)
+    leg_regs = sorted({r for r in legacy_registries if r and r != canonical_registry})
+
+    def _run_update() -> dict[str, Any]:
+        canonical_obs, canonical_forgotten = _read_capability_scope(resolved_root, scope)
+        previous: dict[str, str] = {}
+        for reg in leg_regs:
+            leg_obs, _ = _read_capability_scope(resolved_root, {**scope, "registry": reg})
+            previous.update(leg_obs)
+        for c in canonical_forgotten:
+            previous.pop(c, None)
+        previous.update(canonical_obs)
+        nxt = dict(previous)
+        forgotten = set(canonical_forgotten)
+        for c in avail_obs:
+            if not preserve_unavailable or previous.get(c) != "unavailable":
+                nxt[c] = "available"
+        for c in unavail_obs:
+            nxt[c] = "unavailable"
+        for c in (*avail_obs, *unavail_obs):
+            forgotten.discard(c)
+        for c in forget_obs:
+            nxt.pop(c, None)
+            forgotten.add(c)
+        markers = sorted(forgotten)
+        changed = sorted(previous.items()) != sorted(nxt.items())
+        updated = sorted(canonical_obs.items()) != sorted(nxt.items()) or markers != canonical_forgotten
+        should_write = bool(execute and (avail_obs or unavail_obs or forget_obs) and updated)
+        if should_write:
+            payload: dict[str, Any] = {
+                "schema_version": _CAPABILITY_MEMORY_SCHEMA,
+                **scope,
+                "observations": nxt,
+                **({"forgotten": markers} if markers else {}),
+            }
+            atomic_write_state_text(path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+
+        def _project(obs: dict[str, str]) -> dict[str, list[str]]:
+            return {
+                "available": sorted(c for c, v in obs.items() if v == "available"),
+                "unavailable": sorted(c for c, v in obs.items() if v == "unavailable"),
+            }
+
+        return {
+            "schema_version": _CAPABILITY_MEMORY_SCHEMA,
+            "goal_id": goal_id,
+            "agent_id": normalized_agent,
+            "scope": "host_registry_goal_agent",
+            "source": "agent_runtime_observation",
+            **_project(nxt if execute else previous),
+            **({"proposed": _project(nxt)} if changed and not execute else {}),
+            "invocation_only": [c for c in supplied if c not in _OBSERVABLE_RUNTIME_CAPABILITIES],
+            "written": should_write,
+            "durable_grant_written": False,
+        }
+
+    if execute and (avail_obs or unavail_obs or forget_obs):
+        with exclusive_file_lock(path, operation="agent_capability_memory"):
+            return _run_update()
+    return _run_update()
 
 
 def resolve_executing_registered_agent(

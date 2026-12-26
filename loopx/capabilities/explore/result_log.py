@@ -17,8 +17,9 @@ import hashlib
 import json
 import re
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
-from typing import Callable, Iterable, Iterator, Mapping, Sequence, TypedDict
+from typing import Callable, Iterable, Iterator, Mapping, Sequence, TypedDict, cast
 
 from .recent_findings import read_recent_explore_findings as read_recent_explore_findings
 from ...file_lock import exclusive_file_lock
@@ -357,9 +358,7 @@ def build_explore_finding_event(
         event["measurements"] = measured
     yardstick: dict[str, object] | None = None
     if work_yardstick is not None:
-        from ...control_plane.work_items.yardstick_decision import normalize_work_yardstick_capture
-
-        yardstick = normalize_work_yardstick_capture(
+        yardstick = _normalize_work_yardstick_capture(
             work_yardstick, goal_id=safe_goal_id, agent_id=str(agent_id or ""),
             evidence_refs=event_refs,
         )
@@ -743,13 +742,66 @@ def explore_history_rows(events: Sequence[PayloadView], *, goal_id: str | None =
         "edge_type", "agent_id", "run_id", "evidence_refs", "supersedes", "confidence",
         "execution_observation", "measurements", "work_yardstick", "work_binding",
     )
-    from ...control_plane.work_items.yardstick_decision import project_work_yardstick_presentations
-
     rows: list[Payload] = [{key: event[key] for key in fields if key in event} for event in events]
-    projected = project_work_yardstick_presentations(
+    projected = _project_work_yardstick_presentations(
         rows, goal_id=goal_id, history_sources=_history_verification_sources(events),
     )
     return [{str(k): v for k, v in row.items()} for row in projected]
+
+
+@lru_cache(maxsize=256)
+def _cached_work_yardstick_capture(encoded: str) -> str:
+    from ...control_plane.effect_runtime import EffectRuntimeRejected, effect_runtime_result
+
+    try:
+        return json.dumps(effect_runtime_result("work_item.yardstick.capture", json.loads(encoded)), sort_keys=True)
+    except EffectRuntimeRejected as error:
+        raise ValueError(str(error)) from error
+
+
+def _normalize_work_yardstick_capture(capture: object, *, goal_id: str, agent_id: str, evidence_refs: object) -> dict[str, object]:
+    from ...control_plane.runtime.public_safety import validate_public_safe_value
+
+    params = {"capture": capture, "goal_id": goal_id, "agent_id": agent_id, "evidence_refs": evidence_refs}
+    validate_public_safe_value(params, path="work_yardstick")
+    return cast(dict[str, object], json.loads(_cached_work_yardstick_capture(json.dumps(params, sort_keys=True, allow_nan=False))))
+
+
+def _project_work_yardstick_presentations(
+    rows: list[Payload], *, goal_id: str | None = None, history_sources: Payload | None = None,
+) -> list[dict[str, object]]:
+    from ...control_plane.effect_runtime import effect_runtime_projection_result
+    from ...control_plane.runtime.public_safety import validate_public_safe_value
+
+    requests = [
+        {
+            "capture": row["work_yardstick"], "goal_id": goal_id or row["goal_id"],
+            "agent_id": row.get("agent_id", ""), "evidence_refs": row.get("evidence_refs", []),
+            **({"event_id": row["event_id"]} if history_sources else {}),
+            **({"node_id": row["node_id"]} if "node_id" in row else {}),
+        }
+        for row in rows if "work_yardstick" in row
+    ]
+    if not requests:
+        return [dict(row) for row in rows]
+    params: dict[str, object] = {"captures": requests, **({"history_sources": history_sources} if history_sources else {})}
+    validate_public_safe_value(params, path="work_yardsticks")
+    result = effect_runtime_projection_result("work_item.yardstick.presentation", params)
+    projected = iter(result["captures"])
+    comparisons = result.get("comparisons", {})
+    fidelities = iter(result.get("yardstick_fidelities") or [None] * len(requests))
+    enriched: list[dict[str, object]] = []
+    for row in rows:
+        if "work_yardstick" not in row:
+            enriched.append(dict(row))
+            continue
+        fidelity = next(fidelities)
+        enriched.append({
+            **row, "work_yardstick": next(projected),
+            **({"yardstick_measurements": comparisons[row["event_id"]]} if row.get("event_id") in comparisons else {}),
+            **({"yardstick_fidelity": fidelity} if fidelity is not None else {}),
+        })
+    return enriched
 
 
 def _history_verification_sources(events: Sequence[PayloadView]) -> Payload | None:

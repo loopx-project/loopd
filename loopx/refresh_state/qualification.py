@@ -10,11 +10,11 @@ from ..capabilities.progress_review.context import external_progress_review_cont
 from ..capabilities.todo_replan_cadence.machine_defaults import (
     resolve_todo_replan_cadence_goal,
 )
-from ..control_plane.agents.delivery_workspace import (
+from ..control_plane.agents.workspace_guard import (
     qualify_delivery_workspace_isolation,
 )
 from ..control_plane.coordination.local_authority import local_authority_is_promoted
-from ..control_plane.goals.vision_checkpoint import (
+from ..control_plane.goals.goal_vision import (
     build_vision_checkpoint,
     prepare_vision_refresh,
     vision_writeback_history,

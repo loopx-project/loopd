@@ -16,7 +16,8 @@ from loopx.control_plane.coordination.local_authority import claim_canonical_tod
 from loopx.control_plane.effect_runtime import effect_runtime_request_scope, restart_effect_runtime
 from loopx.control_plane.quota import live_decision
 from loopx.control_plane.todos.list_readback import list_goal_todos
-from loopx.control_plane.work_items import planning_inventory
+from loopx.control_plane.todos import summary_item as todo_summary_item
+from loopx.control_plane.work_items import action_selection_contract as planning_inventory
 
 
 GOAL_ID = "waterfall-goal"
@@ -321,7 +322,7 @@ def test_planning_inventory_coalesces_compaction_into_single_rpc(
         calls.append(len(items))
         return orig(items, texts=texts, strip_text=strip_text)
 
-    monkeypatch.setattr(planning_inventory, "compact_todo_summary_items", counted)
+    monkeypatch.setattr(todo_summary_item, "compact_todo_summary_items", counted)
     batched = planning_inventory.build_quota_planning_inventory_request(
         goal_id=GOAL_ID,
         selected=item_sel,

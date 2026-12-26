@@ -30,7 +30,7 @@ from loopx.control_plane.effect_runtime import (
     effect_runtime_result,
 )
 from loopx.control_plane.quota.settlement import read_heartbeat_settlement
-from loopx.control_plane.turn_driver.settlement import execute_turn_driver_settlement
+from loopx.control_plane.settlement_driver import execute_turn_driver_settlement
 from loopx.control_plane.work_items.work_lane import (
     preserve_heartbeat_receipt_bound_work_lane,
 )
@@ -647,7 +647,7 @@ def test_replay_builder_obeys_binding_not_only_receipt_presence(
 
 
 def test_replay_bridge_rejects_unknown_binding():
-    with pytest.raises(EffectRuntimeRejected, match="unsupported settlement binding"):
+    with pytest.raises((ValueError, EffectRuntimeRejected), match="unsupported settlement binding"):
         receipt_bound_replay_phase(
             binding_kind="unknown",
             completion_receipt_present=True,

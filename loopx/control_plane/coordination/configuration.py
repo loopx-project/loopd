@@ -8,7 +8,69 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from ..effect_runtime import effect_runtime_result
-from .coordination_state_contract_generated import LOCAL_AUTHORITY_SHADOW_CONFIG_SCHEMA
+from .coordination_state_contract_generated import (
+    COORDINATION_STATE_CONTRACT as COORDINATION_STATE_CONTRACT,
+    LOCAL_AUTHORITY_SHADOW_CONFIG_SCHEMA,
+)
+
+COORDINATION_STATE_CONTRACT_SCHEMA_VERSION = "loopx_coordination_state_contract_v0"
+
+
+class CoordinationStateContractError(ValueError):
+    """A record or bundled contract violates the coordination-state schema."""
+
+
+_TODO_READ_RECORD = COORDINATION_STATE_CONTRACT["todo_read_record"]
+TODO_CANONICAL_READ_RECORD_SCHEMA_VERSION: str = _TODO_READ_RECORD["schema_version"]
+TODO_ITEM_SCHEMA_VERSION: str = _TODO_READ_RECORD["item_schema_version"]
+TODO_CANONICAL_READ_RECORD_FIELDS: tuple[str, ...] = tuple(_TODO_READ_RECORD["fields"])
+TODO_CANONICAL_REQUIRED_READ_FIELDS: tuple[str, ...] = tuple(_TODO_READ_RECORD["required_fields"])
+
+_TODO_DOMAIN = COORDINATION_STATE_CONTRACT["todo_domain_record"]
+TODO_PROJECTION_METADATA_FIELDS: tuple[str, ...] = tuple(
+    COORDINATION_STATE_CONTRACT["todo_projection_metadata"]["fields"]
+)
+TODO_DOMAIN_READ_RECORD_SCHEMA_VERSION: str = _TODO_DOMAIN["schema_version"]
+TODO_DOMAIN_ITEM_SCHEMA_VERSION: str = _TODO_DOMAIN["item_schema_version"]
+TODO_DOMAIN_RECORD_FIELDS: tuple[str, ...] = tuple(
+    f for f in TODO_CANONICAL_READ_RECORD_FIELDS if f not in TODO_PROJECTION_METADATA_FIELDS
+)
+TODO_DOMAIN_REQUIRED_FIELDS: tuple[str, ...] = tuple(_TODO_DOMAIN["required_fields"])
+
+_CANONICAL_FIELD_SET_CACHE: dict[tuple[tuple[str, ...], tuple[str, ...]], frozenset[str]] = {
+    (TODO_CANONICAL_READ_RECORD_FIELDS, TODO_CANONICAL_REQUIRED_READ_FIELDS): frozenset(TODO_CANONICAL_READ_RECORD_FIELDS),
+    (TODO_DOMAIN_RECORD_FIELDS, TODO_DOMAIN_REQUIRED_FIELDS): frozenset(TODO_DOMAIN_RECORD_FIELDS),
+}
+
+
+def canonical_record_fields(
+    value: Mapping[str, object],
+    *,
+    fields: tuple[str, ...],
+    required_fields: tuple[str, ...],
+    label: str,
+    reject_unknown: bool,
+) -> dict[str, object]:
+    """Copy one record through the shared field contract."""
+    cache_key = (fields, required_fields)
+    allowed = _CANONICAL_FIELD_SET_CACHE.get(cache_key)
+    if allowed is None:
+        allowed = frozenset(fields)
+        unknown_req = sorted(set(required_fields).difference(allowed))
+        if unknown_req:
+            raise CoordinationStateContractError(
+                f"{label} required fields are absent from fields: {', '.join(unknown_req)}"
+            )
+        if len(_CANONICAL_FIELD_SET_CACHE) < 32:
+            _CANONICAL_FIELD_SET_CACHE[cache_key] = allowed
+    if reject_unknown and not allowed.issuperset(value):
+        unexpected = sorted(set(value).difference(allowed))
+        raise CoordinationStateContractError(f"{label} has unversioned fields: {', '.join(unexpected)}")
+    record = {f: v for f in fields if (v := value.get(f)) is not None}
+    missing = [req for req in required_fields if req not in record]
+    if missing:
+        raise CoordinationStateContractError(f"{label} omits required fields: {', '.join(missing)}")
+    return record
 
 
 RUNTIME_SHADOW_CONFIG_SCHEMA_VERSION = "loopx_coordination_runtime_shadow_config_v0"
