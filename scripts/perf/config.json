@@ -1,0 +1,22 @@
+{
+  "warmups": 1,
+  "repetitions": 3,
+  "confirmPairs": 2,
+  "trim": 1,
+  "maxSpread": 0.30,
+  "baseline": {
+    "version": "v0.1",
+    "commit": "102ad467e6582dfa9fb30956e9f038fb6acec8b6",
+    "file": "scripts/perf/baseline_v01.json"
+  },
+  "thresholds": {
+    "duration_ms": { "relative": 0.20, "absolute": 100 },
+    "cpu_core_s": { "relative": 0.20, "absolute": 0.15 },
+    "peak_rss_mib": { "relative": 0.20, "absolute": 24 }
+  },
+  "scenarios": [
+    { "id": "cli-startup", "cycles": 30, "timeoutMs": 60000 },
+    { "id": "wal-64-mixed", "clients": 64, "rounds": 6, "timeoutMs": 90000 },
+    { "id": "ledger-10k-dag-500", "ledgerEvents": 10000, "dagNodes": 500, "dagWidth": 20, "rounds": 60, "timeoutMs": 120000 }
+  ]
+}
