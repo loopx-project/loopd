@@ -1,0 +1,230 @@
+package main
+
+import (
+	"cmp"
+	"context"
+	"crypto/rand"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+)
+
+type Config struct {
+	Socket, GoalID, Owner, Adapter, CmdTemplate, Repo, Workdir string
+	NoWorktree, Once, DryRun                                   bool
+	LeaseTTLMs, WatchTimeoutMs                                 int64
+	ReserveUnits, MaxTasks                                     int
+	KillGrace                                                  time.Duration
+}
+type Runner struct {
+	Cfg    Config
+	Client *Client
+	Log    *log.Logger
+}
+type idSt struct {
+	ID, Status   string
+	FencingToken int64 `json:"fencing_token"`
+}
+type rpcResp struct {
+	Goal, Lease, Turn idSt
+	Tasks             []Task
+	Admitted          *bool
+	NextSeq           *int64 `json:"next_seq"`
+}
+
+func main() {
+	host, _ := os.Hostname()
+	var cfg Config
+	flag.StringVar(&cfg.Socket, "socket", "", "loopd UDS socket path")
+	flag.StringVar(&cfg.GoalID, "goal", "", "goal ID (required)")
+	flag.StringVar(&cfg.Owner, "owner", fmt.Sprintf("%s-%d", host, os.Getpid()), "lease owner / agent ID")
+	flag.StringVar(&cfg.Adapter, "adapter", "codex", "adapter: codex|claude|cmd")
+	flag.StringVar(&cfg.CmdTemplate, "cmd-template", "", "shell command for --adapter cmd")
+	flag.StringVar(&cfg.Repo, "repo", "", "git repo for detached worktree isolation")
+	flag.StringVar(&cfg.Workdir, "workdir", "", "working directory")
+	flag.BoolVar(&cfg.NoWorktree, "no-worktree", false, "disable worktree isolation")
+	flag.Int64Var(&cfg.LeaseTTLMs, "lease-ttl-ms", 60000, "lease TTL ms")
+	flag.IntVar(&cfg.ReserveUnits, "reserve-units", 0, "budget units per turn (0 = skip)")
+	flag.Int64Var(&cfg.WatchTimeoutMs, "watch-timeout-ms", 25000, "turn.watch timeout ms")
+	flag.BoolVar(&cfg.Once, "once", false, "run at most 1 ready task then exit")
+	flag.IntVar(&cfg.MaxTasks, "max-tasks", 0, "max tasks to run (0 = unlimited)")
+	flag.BoolVar(&cfg.DryRun, "dry-run", false, "print ready task without mutating loopd")
+	flag.Parse()
+	sock, err := ResolveSocket(cfg.Socket)
+	if cfg.GoalID == "" || err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", map[bool]any{true: "--goal is required", false: err}[cfg.GoalID == ""])
+		os.Exit(2)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	r := &Runner{Cfg: cfg, Client: &Client{Socket: sock}, Log: log.New(os.Stderr, "[loop-runner] ", log.LstdFlags)}
+	if err := r.Run(ctx); err != nil && ctx.Err() == nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+}
+func (r *Runner) rpc(ctx context.Context, timeout time.Duration, method string, params M) (rpcResp, error) {
+	var out rpcResp
+	return out, r.Client.Call(ctx, timeout, method, params, &out)
+}
+func skipCode(err error, codes string) error {
+	if err != nil && (errors.Is(err, context.Canceled) || strings.Contains(codes, "|"+rpcCode(err)+"|")) {
+		return nil
+	}
+	return err
+}
+func (r *Runner) Run(ctx context.Context) error {
+	var afterSeq int64
+	for ran := 0; ctx.Err() == nil; {
+		g, err := r.rpc(ctx, 0, "goal.get", M{"id": r.Cfg.GoalID})
+		if err != nil || strings.Contains("|completed|failed|canceled|", "|"+g.Goal.Status+"|") {
+			return err
+		}
+		tl, err := r.rpc(ctx, 0, "task.list", M{"goal_id": r.Cfg.GoalID, "ready_only": true})
+		if err != nil || r.Cfg.DryRun {
+			if err == nil && len(tl.Tasks) > 0 && r.Log != nil {
+				r.Log.Printf("dry-run task=%s title=%q adapter=%s", tl.Tasks[0].ID, tl.Tasks[0].Title, r.Cfg.Adapter)
+			}
+			return err
+		}
+		acted := false
+		for _, task := range tl.Tasks {
+			if ok, err := r.runTask(ctx, task); err != nil {
+				return err
+			} else if ok {
+				acted, ran = true, ran+1
+				break
+			}
+		}
+		if r.Cfg.Once || (r.Cfg.MaxTasks > 0 && ran >= r.Cfg.MaxTasks) {
+			return nil
+		} else if !acted {
+			if w, err := r.rpc(ctx, time.Duration(r.Cfg.WatchTimeoutMs)*time.Millisecond+10*time.Second, "turn.watch", M{"goal_id": r.Cfg.GoalID, "after_seq": afterSeq, "timeout_ms": r.Cfg.WatchTimeoutMs}); err != nil {
+				return skipCode(err, "|UNAVAILABLE|")
+			} else if w.NextSeq != nil && *w.NextSeq > afterSeq {
+				afterSeq = *w.NextSeq
+			}
+		}
+	}
+	return nil
+}
+func (r *Runner) runTask(ctx context.Context, task Task) (bool, error) {
+	resKey, ttl, leaseStart := "task:"+task.ID, cmp.Or(time.Duration(r.Cfg.LeaseTTLMs)*time.Millisecond, 60*time.Second), time.Now()
+	lr, err := r.rpc(ctx, 0, "lease.acquire", M{"resource_key": resKey, "owner": r.Cfg.Owner, "ttl_ms": ttl.Milliseconds()})
+	if err != nil {
+		return false, skipCode(err, "|CONFLICT|")
+	}
+	tok, turnID := lr.Lease.FencingToken, "turn_"+strings.ToLower(rand.Text()[:16])
+	resEff, leaseRef := "res-"+turnID, M{"resource_key": resKey, "owner": r.Cfg.Owner, "fencing_token": tok}
+	call := func(m string, p M) error { return r.Client.Call(context.Background(), 10*time.Second, m, p, nil) }
+	abort := func(reason string, relBudget bool) {
+		if relBudget {
+			_ = call("budget.release", M{"effect_id": resEff, "reason": reason})
+		}
+		_ = call("task.requeue", M{"id": task.ID, "owner": r.Cfg.Owner, "fencing_token": tok, "reason": reason})
+		_ = call("lease.release", leaseRef)
+	}
+	if _, err := r.rpc(ctx, 0, "task.claim", M{"id": task.ID, "owner": r.Cfg.Owner, "fencing_token": tok}); err != nil {
+		_ = call("lease.release", leaseRef)
+		return false, skipCode(err, "|CONFLICT|LEASE_EXPIRED|")
+	}
+	if r.Cfg.ReserveUnits > 0 {
+		if ar, err := r.rpc(ctx, 0, "budget.admit", M{"goal_id": r.Cfg.GoalID, "units": r.Cfg.ReserveUnits, "reserve": true, "effect_id": resEff, "turn_id": turnID}); err != nil || (ar.Admitted != nil && !*ar.Admitted) {
+			abort("budget_exceeded", false)
+			return false, skipCode(err, "|BUDGET_EXCEEDED|")
+		}
+	}
+	br, err := r.rpc(ctx, 0, "turn.begin", M{"id": turnID, "goal_id": r.Cfg.GoalID, "task_id": task.ID, "agent_id": r.Cfg.Owner})
+	if err != nil {
+		abort("turn_begin_failed", r.Cfg.ReserveUnits > 0)
+		return false, err
+	}
+	turnID = cmp.Or(br.Turn.ID, turnID)
+	execCtx, cancelExec := context.WithCancel(ctx)
+	defer cancelExec()
+	hbCtx, stopHB := context.WithCancel(ctx)
+	var leaseLost atomic.Bool
+	lastRenew, hbDone := leaseStart, make(chan struct{})
+	go func() {
+		defer close(hbDone)
+		for wait := max(ttl/2, 10*time.Millisecond); ; {
+			select {
+			case <-hbCtx.Done():
+				return
+			case <-time.After(max(min(ttl-time.Since(lastRenew), wait), 0)):
+			}
+			if rem, at := ttl-time.Since(lastRenew), time.Now(); rem > 0 {
+				if err := r.Client.Call(hbCtx, rem, "lease.renew", M{"resource_key": resKey, "owner": r.Cfg.Owner, "fencing_token": tok, "ttl_ms": ttl.Milliseconds()}, nil); err == nil {
+					lastRenew, wait = at, max(ttl/2, 10*time.Millisecond)
+					continue
+				} else if hbCtx.Err() != nil {
+					return
+				} else if !strings.Contains("|LEASE_EXPIRED|CONFLICT|NOT_FOUND|", "|"+rpcCode(err)+"|") && time.Since(lastRenew) < ttl {
+					wait = max(ttl/4, 10*time.Millisecond)
+					continue
+				}
+			}
+			leaseLost.Store(true)
+			cancelExec()
+			return
+		}
+	}()
+	out := Outcome{Status: "failed", FailureClass: "fatal", ExitCode: -1}
+	if dir, cleanup, err := PrepareWorkdir(execCtx, r.Cfg.Repo, r.Cfg.Workdir, r.Cfg.NoWorktree, task.ID); err != nil {
+		out.Reason = err.Error()
+	} else if argv, prompt, err := BuildAdapterCmd(r.Cfg.Adapter, dir, r.Cfg.CmdTemplate, task); err != nil {
+		cleanup()
+		out.Reason = err.Error()
+	} else {
+		defer cleanup()
+		env := append(os.Environ(), "LOOP_GOAL_ID="+r.Cfg.GoalID, "LOOP_TASK_ID="+task.ID, "LOOP_TASK_TITLE="+task.Title)
+		out = ClassifyOutcome(RunProcess(execCtx, argv, ProcOpts{Dir: dir, Stdin: prompt, Env: env, KillGrace: r.Cfg.KillGrace}))
+	}
+	stopHB()
+	<-hbDone
+	resObj := M{"adapter": r.Cfg.Adapter, "exit_code": out.ExitCode, "stdout": out.Output, "stderr": out.Stderr, "reason": out.Reason, "truncated": out.Truncated}
+	late := func(e string) error {
+		return call("turn.settle", M{"turn_id": turnID, "effect_id": e, "status": "outcome_unknown", "failure_class": "outcome_unknown", "progress": false, "late_outcome": true, "result": resObj})
+	}
+	if leaseLost.Load() || time.Since(lastRenew) >= ttl {
+		return true, late("settle-" + turnID)
+	}
+	if ctx.Err() != nil && out.Status != "completed" {
+		out.Status, out.FailureClass, out.Reason = "outcome_unknown", "outcome_unknown", "runner_interrupted"
+	}
+	if out.Status == "completed" && r.Cfg.ReserveUnits > 0 {
+		if err := call("budget.spend", M{"effect_id": "spend-" + turnID, "goal_id": r.Cfg.GoalID, "units": r.Cfg.ReserveUnits, "turn_id": turnID, "reservation_effect_id": resEff}); err != nil {
+			return true, err
+		}
+	}
+	sp := M{"turn_id": turnID, "effect_id": "settle-" + turnID, "status": out.Status, "progress": out.Status == "completed" || out.Status == "handover", "fencing_token": tok, "result": resObj}
+	if out.FailureClass != "" {
+		sp["failure_class"] = out.FailureClass
+	}
+	if err := call("turn.settle", sp); strings.Contains("|CONFLICT|LEASE_EXPIRED|", "|"+rpcCode(err)+"|") {
+		return true, late("late-" + turnID)
+	} else if err != nil {
+		return true, err
+	}
+	method, tp := "task.fail", M{"id": task.ID, "owner": r.Cfg.Owner, "fencing_token": tok}
+	if out.Status == "completed" {
+		method, tp["result"] = "task.complete", resObj
+	} else if out.Status == "handover" {
+		method, tp["handover"], tp["reason"] = "task.requeue", true, "context_handover"
+	} else {
+		tp["failure_class"], tp["auto_requeue"], tp["error"] = out.FailureClass, out.FailureClass == "retryable", out.Reason
+		if out.RetryAfterS > 0 {
+			tp["delay_ms"], tp["not_before_ms"] = int64(out.RetryAfterS)*1000, time.Now().UnixMilli()+int64(out.RetryAfterS)*1000
+		}
+	}
+	err = call(method, tp)
+	_ = call("lease.release", leaseRef)
+	return true, err
+}
