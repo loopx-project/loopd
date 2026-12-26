@@ -9,8 +9,8 @@ Keep contributions small, deterministic, and aligned with the Unix daemon scope 
 - **Python `>= 3.11`** (stdlib for `scripts/ratchet_check.py`; `pytest` for `tests/property_core/`)
 
 ```bash
-npx tsc -p loopd/tsconfig.json          # compiles loopd/src -> loopd/dist/ (gitignored)
-go build -o bin/loopctl ./cmd/loopctl   # builds static CLI into bin/ (gitignored)
+npx tsc -p loopd/tsconfig.json                                           # compiles loopd/src -> loopd/dist/ (gitignored)
+mkdir -p bin && (cd cmd/loopctl && go build -o ../../bin/loopctl .)      # builds static CLI into bin/ (gitignored)
 ```
 
 Never commit compiled binaries, `loopd/dist/`, `bin/`, or `.svg` assets.

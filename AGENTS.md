@@ -38,7 +38,7 @@
 
 ```bash
 npx tsc -p loopd/tsconfig.json
-node --test loopd/dist/test/*.test.js
+node --experimental-strip-types --test loopd/test/*.test.ts
 node --experimental-strip-types --test tests/dst/*.test.ts
 (cd cmd/loopctl && go vet ./... && go test -race ./...)
 npx tsc -p tsconfig.control-plane.json --noEmit

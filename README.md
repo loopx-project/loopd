@@ -46,7 +46,7 @@ Prerequisites: Node.js `>= 24.21.0` and Go `>= 1.22`.
 
 ```bash
 # 1. Build pre-compiled loopd (ESM JS, no runtime TS stripping) and static Go loopctl
-npx tsc -p loopd/tsconfig.json && go build -o bin/loopctl ./cmd/loopctl
+npx tsc -p loopd/tsconfig.json && mkdir -p bin && (cd cmd/loopctl && go build -o ../../bin/loopctl .)
 
 # 2. Start loopd on a Unix Domain Socket (defaults: ~/.loopd/loopd.sock, ~/.loopd/loopd.sqlite)
 node loopd/dist/server/daemon.js --socket /tmp/loopd.sock --db /tmp/loopd.sqlite &
