@@ -5,6 +5,8 @@
   "max_total_loc": 25000,
   "max_total_bytes": 1048576,
   "max_loopd_core_loc": 5955,
+  "max_eval_suite_loc": 1649,
+  "max_eval_suite_bytes": 114478,
   "forbidden_dirs": [
     "apps",
     "deprecated",

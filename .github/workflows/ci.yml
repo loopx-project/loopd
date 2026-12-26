@@ -75,6 +75,17 @@ jobs:
           dst_tests=(tests/dst/*.test.ts)
           test "${#dst_tests[@]}" -gt 0 || { echo "::error::No DST tests found" >&2; exit 1; }
           node --no-warnings --experimental-sqlite --experimental-strip-types --test "${dst_tests[@]}"
+      - name: Run 0-token long-horizon chaos and live Pareto self-tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          lh_tests=(tests/long_horizon/*.test.ts)
+          test "${#lh_tests[@]}" -gt 0 || { echo "::error::No long-horizon tests found" >&2; exit 1; }
+          node --no-warnings --experimental-sqlite --experimental-strip-types --test "${lh_tests[@]}"
+          node benchmarks/live_pareto/observer_proxy.mjs --self-test
+          node benchmarks/live_pareto/report.mjs --self-test
+          node benchmarks/live_pareto/run_pareto.mjs --mock-upstream --cases 2 --arms plain,loopd-runner --out /tmp/pareto-ci
       - name: Run ABBA perf report self-test
         run: node scripts/perf/report.mjs --self-test
 
