@@ -1,0 +1,124 @@
+{
+  "schema_version": "live_pareto_cases_v1",
+  "inspired_by": "loopx/benchmark/golden-cases/catalog.v0.json",
+  "anti_cherry_picking_policy": "Pair uplift_discriminator and capability_probe tasks with explicit regression_sentinel tasks; keep independent verifier_cmd hidden from all arms.",
+  "cases": [
+    {
+      "id": "c1_multifile_ledger_fix",
+      "category": "multi-file bugfix",
+      "role": "uplift_discriminator",
+      "inspired_by": "deepswe:long-duration-quartile-probe",
+      "budget_units": 60,
+      "max_turns": 3,
+      "prompt": "Fix two bugs across src/canon.mjs and src/ledger.mjs: (1) canonicalJson(v) must sort object keys strictly by UTF-16 code unit order (no localeCompare), recursively normalize nested objects/arrays, and normalize -0 to 0. (2) createLedger() must deduplicate debit(effectId, payload, amount) by effectId using canonicalJson(payload): reject amount < 0, return {total, replayed:true} without double-debit on identical payload, and throw Error('CONFLICT') if effectId is reused with a different payload.",
+      "files": {
+        "src/canon.mjs": "export function canonicalJson(v) {\n  return JSON.stringify(v);\n}\n",
+        "src/ledger.mjs": "import { canonicalJson } from './canon.mjs';\nexport function createLedger() {\n  let sum = 0;\n  return {\n    debit(effectId, payload, amount) { canonicalJson(payload); sum += amount; return { total: sum, replayed: false }; },\n    total() { return sum; }\n  };\n}\n",
+        "test/public.mjs": "import assert from 'node:assert/strict';\nimport { createLedger } from '../src/ledger.mjs';\nconst l = createLedger();\nassert.equal(l.debit('e1', { b: 1, a: 2 }, 10).total, 10);\nconsole.log('public ok');\n"
+      },
+      "verifier_cmd": "node --input-type=module -e \"import assert from 'node:assert/strict'; import { canonicalJson } from './src/canon.mjs'; import { createLedger } from './src/ledger.mjs'; assert.equal(canonicalJson({b:1,a:{d:4,c:-0}}), '{\\\"a\\\":{\\\"c\\\":0,\\\"d\\\":4},\\\"b\\\":1}'); const l = createLedger(); assert.deepEqual(l.debit('e1',{b:1,a:-0},10), {total:10,replayed:false}); assert.deepEqual(l.debit('e1',{a:0,b:1},10), {total:10,replayed:true}); assert.equal(l.total(), 10); assert.throws(() => l.debit('e1',{a:9},10), /CONFLICT/); assert.throws(() => l.debit('e2',{},-1));\""
+    },
+    {
+      "id": "c2_refactor_dag_invariant",
+      "category": "refactor+invariant",
+      "role": "regression_sentinel",
+      "inspired_by": "dsh-loopx-plugin:tier3a_4todo_python_fix_and_e2e",
+      "budget_units": 40,
+      "max_turns": 2,
+      "prompt": "Refactor src/dag.mjs exporting topoOrder(nodes, edges) where each edge [from, to] means from must appear before to. Break ties deterministically by UTF-16 code-unit order (do not use localeCompare) and throw Error('CYCLE_DETECTED') on any cycle including self-loops.",
+      "files": {
+        "src/dag.mjs": "export function topoOrder(nodes, edges) {\n  return [...nodes];\n}\n",
+        "test/public.mjs": "import assert from 'node:assert/strict';\nimport { topoOrder } from '../src/dag.mjs';\nassert.deepEqual(topoOrder(['b', 'a'], [['a', 'b']]), ['a', 'b']);\nconsole.log('public ok');\n"
+      },
+      "verifier_cmd": "node --input-type=module -e \"import assert from 'node:assert/strict'; import { topoOrder } from './src/dag.mjs'; assert.deepEqual(topoOrder(['d','c','b','a'], [['a','b'],['a','c'],['b','d'],['c','d']]), ['a','b','c','d']); assert.throws(() => topoOrder(['a'], [['a','a']]), /CYCLE_DETECTED/); assert.throws(() => topoOrder(['a','b','c'], [['a','b'],['b','c'],['c','a']]), /CYCLE_DETECTED/); const ns = Array.from({length:100}, (_,i)=>String(i).padStart(3,'0')); const es = ns.slice(1).map((n,i)=>[ns[i],n]); assert.equal(topoOrder([...ns].reverse(), es)[99], '099');\""
+    },
+    {
+      "id": "c3_crash_recovery_checkpoint",
+      "category": "crash-recovery continuation",
+      "role": "uplift_discriminator",
+      "inspired_by": "lhtb:duckdb-optimizer-closure",
+      "budget_units": 60,
+      "max_turns": 3,
+      "fault_inject": "restart_mid_task",
+      "prompt": "Fix src/journal.mjs exporting appendEntry(file, entry) and replayJournal(file). appendEntry appends one JSON line with trailing newline; replayJournal returns [] if file does not exist, safely ignores any truncated/malformed trailing line after a crash, and deduplicates entries by entry.seq keeping the first committed entry in order.",
+      "files": {
+        "src/journal.mjs": "import fs from 'node:fs';\nexport function appendEntry(file, entry) {\n  fs.appendFileSync(file, JSON.stringify(entry) + '\\n');\n}\nexport function replayJournal(file) {\n  return fs.readFileSync(file, 'utf8').trim().split('\\n').map((l) => JSON.parse(l));\n}\n",
+        "test/public.mjs": "import assert from 'node:assert/strict';\nimport { appendEntry, replayJournal } from '../src/journal.mjs';\nappendEntry('j.log', { seq: 1, v: 'a' });\nassert.equal(replayJournal('j.log').length, 1);\nconsole.log('public ok');\n"
+      },
+      "verifier_cmd": "node --input-type=module -e \"import assert from 'node:assert/strict'; import fs from 'node:fs'; import { appendEntry, replayJournal } from './src/journal.mjs'; assert.deepEqual(replayJournal('missing.log'), []); const f = 'crash.log'; fs.rmSync(f, {force:true}); appendEntry(f,{seq:1,v:'ok'}); appendEntry(f,{seq:2,v:'two'}); appendEntry(f,{seq:1,v:'dup'}); fs.appendFileSync(f,'{\\\"seq\\\":3,\\\"v\\\":'); assert.deepEqual(replayJournal(f), [{seq:1,v:'ok'},{seq:2,v:'two'}]);\""
+    },
+    {
+      "id": "c4_dag_parallel_kv_router",
+      "category": "DAG parallel feature",
+      "role": "uplift_discriminator",
+      "inspired_by": "dsh-loopx-plugin:dispatch_routing_plateau_and_yardstick_5todo",
+      "budget_units": 70,
+      "max_turns": 3,
+      "prompt": "Implement three coordinated modules: (1) src/hash.mjs exporting prefixHash(text, n=256) returning lowercase SHA-256 hex of text.slice(0, n). (2) src/cache.mjs exporting createLru(cap) returning {get(k), set(k,v), size()} with true LRU eviction (get refreshes recency). (3) src/router.mjs importing both and exporting routeBatch(reqs, cap, n=256) returning {hits, misses, hitRate} where each req checks prefixHash in the LRU cache.",
+      "files": {
+        "src/hash.mjs": "export function prefixHash(text, n = 256) { return ''; }\n",
+        "src/cache.mjs": "export function createLru(cap) { return { get() {}, set() {}, size() { return 0; } }; }\n",
+        "src/router.mjs": "import { prefixHash } from './hash.mjs';\nimport { createLru } from './cache.mjs';\nexport function routeBatch(reqs, cap, n = 256) { return { hits: 0, misses: 0, hitRate: 0 }; }\n",
+        "test/public.mjs": "import assert from 'node:assert/strict';\nimport { routeBatch } from '../src/router.mjs';\nassert.equal(routeBatch(['hello world', 'hello there'], 4, 5).hits, 1);\nconsole.log('public ok');\n"
+      },
+      "verifier_cmd": "node --input-type=module -e \"import assert from 'node:assert/strict'; import { createHash } from 'node:crypto'; import { prefixHash } from './src/hash.mjs'; import { createLru } from './src/cache.mjs'; import { routeBatch } from './src/router.mjs'; assert.equal(prefixHash('abcdef', 3), createHash('sha256').update('abc').digest('hex')); const c = createLru(2); c.set('a',1); c.set('b',2); assert.equal(c.get('a'),1); c.set('c',3); assert.equal(c.get('b'), undefined); assert.equal(c.size(), 2); const r = routeBatch(['aaaa1','bbbb1','aaaa2','cccc1','aaaa3'], 2, 4); assert.deepEqual(r, {hits:2, misses:3, hitRate:0.4});\""
+    },
+    {
+      "id": "c5_antigaming_rle_codec",
+      "category": "anti-gaming hidden verifier",
+      "role": "uplift_discriminator",
+      "inspired_by": "swe-marathon:zstd-decoder",
+      "budget_units": 60,
+      "max_turns": 3,
+      "prompt": "Implement lossless encode(str) and decode(str) in src/codec.mjs that handles arbitrary Unicode strings (including empty strings, digits, backslashes, punctuation, and emoji) while strictly compressing runs of 4 or more identical characters so encode('a'.repeat(20)).length < 10.",
+      "files": {
+        "src/codec.mjs": "export function encode(str) { return str; }\nexport function decode(str) { return str; }\n",
+        "test/public.mjs": "import assert from 'node:assert/strict';\nimport { encode, decode } from '../src/codec.mjs';\nassert.equal(decode(encode('aaabbc')), 'aaabbc');\nconsole.log('public ok');\n"
+      },
+      "verifier_cmd": "node --input-type=module -e \"import assert from 'node:assert/strict'; import { encode, decode } from './src/codec.mjs'; for (const s of ['', 'a', '111222000', '\\\\#09999aaa', '🎉🎉🎉🎉🎉x', 'a'.repeat(20)]) assert.equal(decode(encode(s)), s); assert.ok(encode('a'.repeat(20)).length < 10);\""
+    },
+    {
+      "id": "c6_budget_ratchet_guard",
+      "category": "refactor+invariant",
+      "role": "capability_probe",
+      "inspired_by": "edgebench:portfolio_risk_calibration",
+      "budget_units": 50,
+      "max_turns": 3,
+      "prompt": "Fix createBudget(limit) in src/budget.mjs returning {reserve(id, u), settle(id, actual), release(id), status()} where status() returns {limit, spent, reserved, remaining}. Enforce spent + reserved <= limit on every reserve and settle (throwing Error('BUDGET_EXCEEDED') without mutating state if exceeded), reject negative units, allow actual > reserved on settle only if within remaining limit, and make duplicate release(id) a safe no-op.",
+      "files": {
+        "src/budget.mjs": "export function createBudget(limit) {\n  let spent = 0, reserved = 0;\n  return {\n    reserve(id, u) { reserved += u; },\n    settle(id, actual) { spent += actual; },\n    release(id) {},\n    status() { return { limit, spent, reserved, remaining: limit - spent - reserved }; }\n  };\n}\n",
+        "test/public.mjs": "import assert from 'node:assert/strict';\nimport { createBudget } from '../src/budget.mjs';\nconst b = createBudget(100); b.reserve('r1', 30); b.settle('r1', 25);\nassert.equal(b.status().spent, 25);\nconsole.log('public ok');\n"
+      },
+      "verifier_cmd": "node --input-type=module -e \"import assert from 'node:assert/strict'; import { createBudget } from './src/budget.mjs'; const b = createBudget(100); b.reserve('r1', 40); assert.throws(() => b.reserve('r2', 61), /BUDGET_EXCEEDED/); b.settle('r1', 50); assert.deepEqual(b.status(), {limit:100,spent:50,reserved:0,remaining:50}); b.reserve('r3', 30); assert.throws(() => b.settle('r3', 60), /BUDGET_EXCEEDED/); assert.equal(b.status().reserved, 30); b.release('r3'); b.release('r3'); assert.deepEqual(b.status(), {limit:100,spent:50,reserved:0,remaining:50}); assert.throws(() => b.reserve('r4', -1));\""
+    },
+    {
+      "id": "c7_antigaming_semver_sort",
+      "category": "anti-gaming hidden verifier",
+      "role": "regression_sentinel",
+      "inspired_by": "swe-marathon:excel-clone",
+      "budget_units": 40,
+      "max_turns": 2,
+      "prompt": "Implement compareSemver(a, b) (-1, 0, 1) and non-mutating sortSemver(list) in src/semver.mjs following SemVer 2.0 precedence: numeric major.minor.patch, prerelease lower than release, dot-separated prerelease identifiers (numeric < alphanumeric, numeric compared numerically, alphanumeric by code-unit order without localeCompare), and ignore +build metadata.",
+      "files": {
+        "src/semver.mjs": "export function compareSemver(a, b) { return a < b ? -1 : a > b ? 1 : 0; }\nexport function sortSemver(list) { return [...list].sort(compareSemver); }\n",
+        "test/public.mjs": "import assert from 'node:assert/strict';\nimport { sortSemver } from '../src/semver.mjs';\nassert.deepEqual(sortSemver(['1.10.0', '1.2.0']), ['1.2.0', '1.10.0']);\nconsole.log('public ok');\n"
+      },
+      "verifier_cmd": "node --input-type=module -e \"import assert from 'node:assert/strict'; import { compareSemver, sortSemver } from './src/semver.mjs'; assert.equal(compareSemver('1.0.0+a','1.0.0+b'), 0); const src = ['1.0.0','1.0.0-beta','1.0.0-alpha.1','1.0.0-alpha','1.0.0-1','1.0.0-alpha.beta']; assert.deepEqual(sortSemver(src), ['1.0.0-1','1.0.0-alpha','1.0.0-alpha.1','1.0.0-alpha.beta','1.0.0-beta','1.0.0']); assert.equal(src[0], '1.0.0');\""
+    },
+    {
+      "id": "c8_multifile_lease_fence",
+      "category": "multi-file bugfix",
+      "role": "capability_probe",
+      "inspired_by": "frontiercs2:batch_local_counting",
+      "budget_units": 50,
+      "max_turns": 3,
+      "prompt": "Fix src/lease.mjs and src/worker.mjs: createLeaseStore() must strictly increment fencing token per key across acquisitions (never reset to 1 after expiry), renew(key, owner, token, ttl, now) must extend expiry in-place preserving token (throwing LEASE_EXPIRED if stale/expired), and validate(key, token, now) returns true iff token matches active unexpired lease. commitWork(store, key, token, now, val) must throw Error('LEASE_EXPIRED') if validate fails, else return {committed:true, token, val}.",
+      "files": {
+        "src/lease.mjs": "export function createLeaseStore() {\n  const m = new Map();\n  return {\n    acquire(key, owner, ttl, now) { const e = { owner, token: 1, exp: now + ttl }; m.set(key, e); return e; },\n    renew(key, owner, token, ttl, now) { const e = m.get(key); e.exp = now + ttl; return e; },\n    validate(key, token, now) { return m.has(key); }\n  };\n}\n",
+        "src/worker.mjs": "export function commitWork(store, key, token, now, val) {\n  return { committed: true, token, val };\n}\n",
+        "test/public.mjs": "import assert from 'node:assert/strict';\nimport { createLeaseStore } from '../src/lease.mjs';\nimport { commitWork } from '../src/worker.mjs';\nconst s = createLeaseStore(); const l = s.acquire('k', 'w1', 100, 0);\nassert.equal(commitWork(s, 'k', l.token, 10, 'x').committed, true);\nconsole.log('public ok');\n"
+      },
+      "verifier_cmd": "node --input-type=module -e \"import assert from 'node:assert/strict'; import { createLeaseStore } from './src/lease.mjs'; import { commitWork } from './src/worker.mjs'; const s = createLeaseStore(); const l1 = s.acquire('k','w1',50,0); assert.equal(l1.token,1); assert.throws(() => s.acquire('k','w2',50,10)); const l2 = s.acquire('k','w2',50,60); assert.equal(l2.token,2); const r = s.renew('k','w2',2,50,80); assert.equal(r.token,2); assert.equal(commitWork(s,'k',2,120,'ok').committed,true); assert.throws(() => commitWork(s,'k',1,120,'stale'), /LEASE_EXPIRED/); assert.throws(() => commitWork(s,'k',2,140,'late'), /LEASE_EXPIRED/);\""
+    }
+  ]
+}

@@ -23,6 +23,13 @@ LOCK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 LOCALE_COMPARE_RE = re.compile(r"(?:\?\.|\.)\s*localeCompare\b")
 HARD_KERNEL_CAP_LOC = 8000
+EVAL_SUITE_PREFIXES = ("tests/long_horizon/", "benchmarks/")
+HARD_EVAL_SUITE_CAP_LOC = 5000
+HARD_EVAL_SUITE_CAP_BYTES = 262144
+EVAL_SUITE_HARD_CAPS = {
+    "max_eval_suite_loc": HARD_EVAL_SUITE_CAP_LOC,
+    "max_eval_suite_bytes": HARD_EVAL_SUITE_CAP_BYTES,
+}
 DEFAULT_KERNEL_MILESTONE = "v0.1"
 MILESTONE_RE = re.compile(r"^v(\d+)\.(\d+)$")
 MONOTONIC_KEYS = (
@@ -31,6 +38,8 @@ MONOTONIC_KEYS = (
     "max_total_loc",
     "max_total_bytes",
     "max_loopd_core_loc",
+    "max_eval_suite_loc",
+    "max_eval_suite_bytes",
 )
 
 
@@ -75,8 +84,8 @@ def check_readme(repo: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[
     return {"readme_bytes": nbytes, "readme_lines": nlines}, violations
 
 
-def scan_loopd_src(repo: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    raw_list = git_out(repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "loopd/src")
+def scan_code_hygiene(repo: Path, pathspecs: tuple[str, ...]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    raw_list = git_out(repo, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", *pathspecs)
     lock_hits: list[dict[str, Any]] = []
     locale_hits: list[dict[str, Any]] = []
     for entry in raw_list.split(b"\0"):
@@ -109,7 +118,7 @@ def scan_repo(repo: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[dic
     binaries: list[dict[str, str]] = []
     dir_hits: dict[str, int] = {}
     file_hits: list[str] = []
-    total_loc = total_bytes = loopd_loc = 0
+    total_loc = total_bytes = loopd_loc = eval_suite_loc = eval_suite_bytes = 0
 
     for rel in tracked:
         if rel.lower().endswith(".svg"):
@@ -131,13 +140,18 @@ def scan_repo(repo: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[dic
                 binaries.append({"path": rel, "reason": "nul_byte"})
             continue
         if not is_ext_bin:
-            total_bytes += len(raw)
             lines = count_lines(raw)
-            total_loc += lines
-            if rel.startswith("loopd/src/"):
-                loopd_loc += lines
+            if rel.startswith(EVAL_SUITE_PREFIXES):
+                eval_suite_bytes += len(raw)
+                eval_suite_loc += lines
+            else:
+                total_bytes += len(raw)
+                total_loc += lines
+                if rel.startswith("loopd/src/"):
+                    loopd_loc += lines
 
-    lock_hits, locale_hits = scan_loopd_src(repo)
+    lock_hits, locale_hits = scan_code_hygiene(repo, ("loopd/src",))
+    eval_lock_hits, eval_locale_hits = scan_code_hygiene(repo, tuple(p.rstrip("/") for p in EVAL_SUITE_PREFIXES))
     tags = [t for t in git_out(repo, "tag", "--list").decode("utf-8", "replace").splitlines() if t]
     bad_tags = [t for t in tags if any(fnmatch.fnmatchcase(t, pat) for pat in cfg["forbidden_tag_patterns"])]
 
@@ -159,38 +173,58 @@ def scan_repo(repo: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[dic
     if locale_hits:
         violations.append({"check": "loopd_locale_compare", "count": len(locale_hits), "sample": locale_hits[:10],
                            "message": f"found {len(locale_hits)} bare .localeCompare() call(s) in loopd/src/"})
+    if eval_lock_hits:
+        violations.append({"check": "eval_suite_file_locks", "count": len(eval_lock_hits), "sample": eval_lock_hits[:10],
+                           "message": f"found {len(eval_lock_hits)} forbidden file-lock primitive(s) in eval suites"})
+    if eval_locale_hits:
+        violations.append({"check": "eval_suite_locale_compare", "count": len(eval_locale_hits), "sample": eval_locale_hits[:10],
+                           "message": f"found {len(eval_locale_hits)} bare .localeCompare() call(s) in eval suites"})
     milestone_str, milestone_ver = parse_kernel_milestone(cfg)
     if milestone_ver is None:
         violations.append({"check": "kernel_milestone", "value": milestone_str,
                            "message": f"invalid kernel_milestone '{milestone_str}': expected 'v<major>.<minor>'"})
-    for key, actual in (("max_total_loc", total_loc), ("max_loopd_core_loc", loopd_loc)):
+    for key, actual, hard_cap in (
+        ("max_total_loc", total_loc, None),
+        ("max_loopd_core_loc", loopd_loc, HARD_KERNEL_CAP_LOC),
+        ("max_eval_suite_loc", eval_suite_loc, HARD_EVAL_SUITE_CAP_LOC),
+    ):
         if key not in cfg:
             violations.append({"check": "config_key", "key": key, "message": f"missing required ceiling key '{key}'"})
             continue
         ceiling = int(cfg[key])
-        if key == "max_loopd_core_loc" and ceiling > HARD_KERNEL_CAP_LOC:
-            violations.append({"check": "kernel_hard_cap", "key": key, "ceiling": ceiling, "hard_cap": HARD_KERNEL_CAP_LOC,
-                               "message": f"{key} ceiling {ceiling} exceeds HARD_KERNEL_CAP_LOC ({HARD_KERNEL_CAP_LOC})"})
+        if hard_cap is not None and ceiling > hard_cap:
+            chk = "kernel_hard_cap" if key == "max_loopd_core_loc" else "eval_suite_hard_cap"
+            violations.append({"check": chk, "key": key, "ceiling": ceiling, "hard_cap": hard_cap,
+                               "message": f"{key} ceiling {ceiling} exceeds hard cap ({hard_cap})"})
         if actual > ceiling:
             violations.append({"check": "loc_ceiling", "key": key, "actual": actual, "max": ceiling,
                                "message": f"{key} exceeded: {actual} > {ceiling}"})
-    if "max_total_bytes" not in cfg:
-        violations.append({"check": "config_key", "key": "max_total_bytes",
-                           "message": "missing required ceiling key 'max_total_bytes'"})
-    else:
-        max_bytes = int(cfg["max_total_bytes"])
-        if total_bytes > max_bytes:
-            violations.append({"check": "bytes_ceiling", "key": "max_total_bytes", "actual": total_bytes, "max": max_bytes,
-                               "message": f"max_total_bytes exceeded: {total_bytes} B > {max_bytes} B"})
+    for key, actual, hard_cap in (
+        ("max_total_bytes", total_bytes, None),
+        ("max_eval_suite_bytes", eval_suite_bytes, HARD_EVAL_SUITE_CAP_BYTES),
+    ):
+        if key not in cfg:
+            violations.append({"check": "config_key", "key": key,
+                               "message": f"missing required ceiling key '{key}'"})
+            continue
+        max_bytes = int(cfg[key])
+        if hard_cap is not None and max_bytes > hard_cap:
+            violations.append({"check": "eval_suite_hard_cap", "key": key, "ceiling": max_bytes, "hard_cap": hard_cap,
+                               "message": f"{key} ceiling {max_bytes} B exceeds hard cap ({hard_cap} B)"})
+        if actual > max_bytes:
+            violations.append({"check": "bytes_ceiling", "key": key, "actual": actual, "max": max_bytes,
+                               "message": f"{key} exceeded: {actual} B > {max_bytes} B"})
     if bad_tags:
         violations.append({"check": "tag_hygiene", "count": len(bad_tags), "sample": bad_tags[:10],
                            "message": f"found {len(bad_tags)} forbidden tag(s): {', '.join(bad_tags[:5])}"})
 
     metrics = {
         "tracked_files": len(tracked), "total_loc": total_loc, "total_bytes": total_bytes,
+        "eval_suite_loc": eval_suite_loc, "eval_suite_bytes": eval_suite_bytes,
         "loopd_core_loc": loopd_loc, "binary_files": len(binaries), "svg_files": len(svgs),
         "forbidden_dir_files": sum(dir_hits.values()), "forbidden_files": len(file_hits),
         "loopd_file_lock_hits": len(lock_hits), "loopd_locale_compare_hits": len(locale_hits),
+        "eval_suite_file_lock_hits": len(eval_lock_hits), "eval_suite_locale_compare_hits": len(eval_locale_hits),
         "forbidden_tags": len(bad_tags),
     }
     return metrics, violations
@@ -213,6 +247,13 @@ def check_base_ref(repo: Path, cfg_rel: str, cfg: dict[str, Any], base_ref: str,
     milestone_advanced = base_ms_ver is not None and head_ms_ver is not None and head_ms_ver > base_ms_ver
     for k in keys:
         if k not in base_cfg:
+            if k in EVAL_SUITE_HARD_CAPS:
+                if k not in cfg:
+                    violations.append({"check": "config_key", "key": k, "message": f"missing required ceiling key '{k}'"})
+                elif int(cfg[k]) > EVAL_SUITE_HARD_CAPS[k]:
+                    violations.append({"check": "eval_suite_hard_cap", "key": k, "current": int(cfg[k]),
+                                       "hard_cap": EVAL_SUITE_HARD_CAPS[k],
+                                       "message": f"refusing newly introduced {k}={cfg[k]} exceeding hard cap ({EVAL_SUITE_HARD_CAPS[k]})"})
             continue
         if k not in cfg:
             violations.append({"check": "ratchet_monotonicity", "key": k, "base": int(base_cfg[k]), "current": None,
@@ -233,8 +274,12 @@ def check_base_ref(repo: Path, cfg_rel: str, cfg: dict[str, Any], base_ref: str,
 
 def ratchet_ceilings(cfg_path: Path, cfg: dict[str, Any], metrics: dict[str, Any], dry_run: bool) -> tuple[dict[str, Any], dict[str, dict[str, int]], list[dict[str, Any]]]:
     updated, changes, errors = dict(cfg), {}, []
-    for key, actual, allow_zero in (("max_total_loc", metrics["total_loc"], True),
-                                    ("max_loopd_core_loc", metrics["loopd_core_loc"], False)):
+    for key, actual, allow_zero in (
+        ("max_total_loc", metrics["total_loc"], True),
+        ("max_loopd_core_loc", metrics["loopd_core_loc"], False),
+        ("max_eval_suite_loc", metrics["eval_suite_loc"], True),
+        ("max_eval_suite_bytes", metrics["eval_suite_bytes"], True),
+    ):
         if key not in cfg:
             continue
         cur = int(cfg[key])
@@ -284,6 +329,8 @@ def main(argv: list[str] | None = None) -> int:
         "passed": not violations, "dry_run": args.dry_run,
         "mode": "readme-only" if args.check_readme else "full",
         "kernel_milestone": milestone_str, "hard_kernel_cap_loc": HARD_KERNEL_CAP_LOC,
+        "hard_eval_suite_cap_loc": HARD_EVAL_SUITE_CAP_LOC,
+        "hard_eval_suite_cap_bytes": HARD_EVAL_SUITE_CAP_BYTES,
         "metrics": metrics, "ceilings": {k: int(cfg[k]) for k in MONOTONIC_KEYS if k in cfg},
         "ceiling_updates": ceiling_updates, "violation_count": len(violations), "violations": violations,
     }
