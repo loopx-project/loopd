@@ -1,67 +1,55 @@
 name: First run
-description: Optional public feedback after installing and running LoopX for the first time.
-title: "First run: [OS] / [host]"
+description: Optional public feedback after building and running loopd and loopctl for the first time.
+title: "First run: [OS] / [arch]"
 labels: ["first-run", "triage"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for trying LoopX. This issue is optional and public. Do not paste logs,
-        absolute paths, credentials, internal project names, or goal contents.
+        Thanks for trying `loopd`. This issue is optional and public. Do not paste logs,
+        absolute paths, credentials, internal project names, or `.loopd/` state contents.
   - type: input
     id: version
     attributes:
-      label: LoopX version
-      description: Output of `loopx --version`, if available.
-      placeholder: "0.4.4"
+      label: loopd version or commit SHA
+      placeholder: "v0.1.0 or 54156d7"
   - type: dropdown
     id: os
     attributes:
       label: Operating system
       options:
-        - macOS
         - Linux
-        - Windows
+        - macOS
         - WSL
         - Other
-  - type: dropdown
-    id: host
+  - type: input
+    id: runtimes
     attributes:
-      label: Host surface
-      options:
-        - Codex App
-        - Codex CLI
-        - Claude Code
-        - OpenCode
-        - TraeX
-        - Pi
-        - Gemini CLI
-        - Cursor
-        - Shell or custom runner
-        - Other
+      label: Node.js and Go versions
+      placeholder: "Node v24.23.0, Go 1.24"
   - type: checkboxes
     id: steps
     attributes:
       label: Completed steps
       options:
-        - label: Install
-        - label: loopx doctor
-        - label: connect
-        - label: Create a goal or todo
-        - label: Complete a writeback
-        - label: Resume across sessions
+        - label: make build-loopd build-loopctl
+        - label: Started loopd on a Unix Domain Socket
+        - label: loopctl health / stats
+        - label: Created a goal and added tasks
+        - label: Acquired a lease and settled a turn
+        - label: Ran make test dst bench ratchet
   - type: input
     id: task_type
     attributes:
-      label: Task type (optional)
-      description: One short generic label such as research, coding, ops, or a personal project.
-      placeholder: "research"
+      label: Workload type (optional)
+      description: One short generic label such as coding, orchestration, ops, or research.
+      placeholder: "coding"
   - type: checkboxes
     id: boundaries
     attributes:
       label: Public/private boundary
       options:
-        - label: This issue does not contain logs, paths, credentials, internal project names, or goal contents.
+        - label: This issue does not contain logs, local paths, credentials, internal project names, or goal contents.
           required: true
   - type: checkboxes
     id: citation

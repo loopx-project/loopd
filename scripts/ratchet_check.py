@@ -22,7 +22,13 @@ LOCK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("O_EXCL", re.compile(r"\bO_EXCL\b")),
 )
 LOCALE_COMPARE_RE = re.compile(r"(?:\?\.|\.)\s*localeCompare\b")
-MONOTONIC_KEYS = ("max_readme_bytes", "max_readme_lines", "max_total_loc", "max_legacy_loopx_loc", "max_loopd_core_loc")
+MONOTONIC_KEYS = (
+    "max_readme_bytes",
+    "max_readme_lines",
+    "max_total_loc",
+    "max_total_bytes",
+    "max_loopd_core_loc",
+)
 
 
 def git_out(repo: Path, *args: str) -> bytes:
@@ -90,7 +96,7 @@ def scan_repo(repo: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[dic
     binaries: list[dict[str, str]] = []
     dir_hits: dict[str, int] = {}
     file_hits: list[str] = []
-    total_loc = legacy_loc = loopd_loc = 0
+    total_loc = total_bytes = loopd_loc = 0
 
     for rel in tracked:
         if rel.lower().endswith(".svg"):
@@ -112,11 +118,10 @@ def scan_repo(repo: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[dic
                 binaries.append({"path": rel, "reason": "nul_byte"})
             continue
         if not is_ext_bin:
+            total_bytes += len(raw)
             lines = count_lines(raw)
             total_loc += lines
-            if rel.startswith("loopx/"):
-                legacy_loc += lines
-            elif rel.startswith("loopd/src/"):
+            if rel.startswith("loopd/src/"):
                 loopd_loc += lines
 
     lock_hits, locale_hits = scan_loopd_src(repo)
@@ -132,26 +137,37 @@ def scan_repo(repo: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[dic
                            "message": f"found {len(svgs)} tracked .svg file(s)"})
     for d, cnt in sorted(dir_hits.items()):
         violations.append({"check": "forbidden_dir", "path": d, "count": cnt,
-                           "message": f"forbidden Non-Goal dir '{d}' has {cnt} tracked file(s)"})
+                           "message": f"forbidden Non-Goal/legacy dir '{d}' has {cnt} tracked file(s)"})
     for f in sorted(file_hits):
-        violations.append({"check": "forbidden_file", "path": f, "message": f"forbidden installer/telemetry file '{f}'"})
+        violations.append({"check": "forbidden_file", "path": f, "message": f"forbidden legacy/packaging file '{f}'"})
     if lock_hits:
         violations.append({"check": "loopd_file_locks", "count": len(lock_hits), "sample": lock_hits[:10],
                            "message": f"found {len(lock_hits)} forbidden file-lock primitive(s) in loopd/src/"})
     if locale_hits:
         violations.append({"check": "loopd_locale_compare", "count": len(locale_hits), "sample": locale_hits[:10],
                            "message": f"found {len(locale_hits)} bare .localeCompare() call(s) in loopd/src/"})
-    for key, actual in (("max_total_loc", total_loc), ("max_legacy_loopx_loc", legacy_loc), ("max_loopd_core_loc", loopd_loc)):
+    for key, actual in (("max_total_loc", total_loc), ("max_loopd_core_loc", loopd_loc)):
+        if key not in cfg:
+            violations.append({"check": "config_key", "key": key, "message": f"missing required ceiling key '{key}'"})
+            continue
         ceiling = int(cfg[key])
         if actual > ceiling:
             violations.append({"check": "loc_ceiling", "key": key, "actual": actual, "max": ceiling,
                                "message": f"{key} exceeded: {actual} > {ceiling}"})
+    if "max_total_bytes" not in cfg:
+        violations.append({"check": "config_key", "key": "max_total_bytes",
+                           "message": "missing required ceiling key 'max_total_bytes'"})
+    else:
+        max_bytes = int(cfg["max_total_bytes"])
+        if total_bytes > max_bytes:
+            violations.append({"check": "bytes_ceiling", "key": "max_total_bytes", "actual": total_bytes, "max": max_bytes,
+                               "message": f"max_total_bytes exceeded: {total_bytes} B > {max_bytes} B"})
     if bad_tags:
         violations.append({"check": "tag_hygiene", "count": len(bad_tags), "sample": bad_tags[:10],
                            "message": f"found {len(bad_tags)} forbidden tag(s): {', '.join(bad_tags[:5])}"})
 
     metrics = {
-        "tracked_files": len(tracked), "total_loc": total_loc, "legacy_loopx_loc": legacy_loc,
+        "tracked_files": len(tracked), "total_loc": total_loc, "total_bytes": total_bytes,
         "loopd_core_loc": loopd_loc, "binary_files": len(binaries), "svg_files": len(svgs),
         "forbidden_dir_files": sum(dir_hits.values()), "forbidden_files": len(file_hits),
         "loopd_file_lock_hits": len(lock_hits), "loopd_locale_compare_hits": len(locale_hits),
@@ -168,15 +184,16 @@ def check_base_ref(repo: Path, cfg_rel: str, cfg: dict[str, Any], base_ref: str,
     return [
         {"check": "ratchet_monotonicity", "key": k, "base": int(base_cfg[k]), "current": int(cfg[k]),
          "message": f"refusing ceiling increase on {k}: {base_cfg[k]} -> {cfg[k]}"}
-        for k in keys if k in base_cfg and int(cfg[k]) > int(base_cfg[k])
+        for k in keys if k in base_cfg and k in cfg and int(cfg[k]) > int(base_cfg[k])
     ]
 
 
 def ratchet_ceilings(cfg_path: Path, cfg: dict[str, Any], metrics: dict[str, Any], dry_run: bool) -> tuple[dict[str, Any], dict[str, dict[str, int]], list[dict[str, Any]]]:
     updated, changes, errors = dict(cfg), {}, []
     for key, actual, allow_zero in (("max_total_loc", metrics["total_loc"], True),
-                                    ("max_legacy_loopx_loc", metrics["legacy_loopx_loc"], True),
                                     ("max_loopd_core_loc", metrics["loopd_core_loc"], False)):
+        if key not in cfg:
+            continue
         cur = int(cfg[key])
         if actual > cur:
             errors.append({"check": "update_ceilings", "key": key, "actual": actual, "max": cur,
@@ -222,7 +239,7 @@ def main(argv: list[str] | None = None) -> int:
     report = {
         "passed": not violations, "dry_run": args.dry_run,
         "mode": "readme-only" if args.check_readme else "full",
-        "metrics": metrics, "ceilings": {k: int(cfg[k]) for k in MONOTONIC_KEYS},
+        "metrics": metrics, "ceilings": {k: int(cfg[k]) for k in MONOTONIC_KEYS if k in cfg},
         "ceiling_updates": ceiling_updates, "violation_count": len(violations), "violations": violations,
     }
     if args.json:

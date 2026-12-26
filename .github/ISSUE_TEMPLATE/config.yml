@@ -1,17 +1,14 @@
 blank_issues_enabled: false
 contact_links:
   - name: Ask a question
-    url: https://github.com/loopx-project/loopx/discussions/categories/q-a
-    about: Get community help with usage, configuration, or design questions.
-  - name: Discord community
-    url: https://discord.gg/XmGgQyCFZd
-    about: Join informal onboarding, workflow, and show-and-tell conversations.
+    url: https://github.com/loopx-project/loopd/discussions/categories/q-a
+    about: Get community help with usage, protocol, or architecture questions.
   - name: Report a security vulnerability
-    url: https://github.com/loopx-project/loopx/security/advisories/new
+    url: https://github.com/loopx-project/loopd/security/advisories/new
     about: Privately report suspected unpatched vulnerabilities. Do not open a public issue.
-  - name: Contributor task board
-    url: https://github.com/loopx-project/loopx/blob/main/docs/development/contributor-tasks.md
-    about: Start here for public, claimable work.
-  - name: Current technical directions
-    url: https://github.com/loopx-project/loopx/blob/main/docs/project/technical-directions.md
-    about: Understand active programs, maturity, ownership boundaries, and promotion gates.
+  - name: Protocol specification
+    url: https://github.com/loopx-project/loopd/blob/main/PROTOCOL.md
+    about: Read the canonical NDJSON/UDS RPC specification for the 6 kernel primitives.
+  - name: Roadmap and non-goals
+    url: https://github.com/loopx-project/loopd/blob/main/ROADMAP.md
+    about: Review scope boundaries, anti-entropy ratchet ceilings, and engineering laws.

@@ -3,37 +3,37 @@
 ## Supported Versions
 
 Security fixes are developed on `main` and released in the latest published
-version of LoopX. Earlier releases are not maintained as separate security
-branches; users should upgrade to the latest release before reporting a
-version-specific regression.
+version of `loopd`. Earlier releases are not maintained as separate security
+branches; upgrade to the latest release before reporting a version-specific
+regression.
 
-## Reporting A Vulnerability
+## Reporting a Vulnerability
 
 Please report suspected vulnerabilities through
-[GitHub Private Vulnerability Reporting](https://github.com/loopx-project/loopx/security/advisories/new).
+[GitHub Private Vulnerability Reporting](https://github.com/loopx-project/loopd/security/advisories/new).
 Do not open a public issue, discussion, or pull request for an unpatched
 vulnerability.
 
 A useful report includes:
 
-- the affected LoopX version or commit;
-- the affected surface and expected security boundary;
+- the affected `loopd` version or commit SHA;
+- the affected surface (`loopd/`, `cmd/loopctl/`, UDS `0600` socket boundary, SQLite WAL storage, or CI) and expected security boundary;
 - minimal reproduction steps or a proof of concept;
 - the potential impact and any known mitigations; and
 - a way to contact the reporter for follow-up.
 
-Do not include credentials, private user data, or unrelated internal material.
-If a reproduction needs sensitive evidence, describe how the maintainers can
-obtain it through the private report instead of attaching it publicly.
+Do not include credentials, private user data, `.loopd/` state files, or
+unrelated internal material. If a reproduction requires sensitive evidence,
+describe how maintainers can obtain it privately instead of attaching it.
 
-The maintainers aim to acknowledge a report within five business days. After
-triage, they will coordinate scope, remediation, release, and disclosure with
-the reporter. Please allow time for a fix and advisory before publishing
-technical details that would put users at risk.
+Maintainers aim to acknowledge reports within five business days and coordinate
+scope, remediation, release, and disclosure with the reporter.
 
 ## Scope
 
-This policy covers LoopX source code, distributed packages, installation
-paths, and repository-owned automation. Vulnerabilities that exist only in an
-upstream dependency should normally be reported to that project; report them
-to LoopX as well when LoopX's usage or configuration creates additional risk.
+This policy covers `loopd` daemon source code (`loopd/`), the static Go
+`loopctl` CLI (`cmd/loopctl/`), test and benchmark harnesses (`tests/dst/`,
+`scripts/`), and repository-owned CI workflows (`.github/`). Upstream
+Node.js, SQLite, or Go runtime vulnerabilities should also be reported upstream;
+report them here when `loopd`'s usage or configuration introduces additional
+risk.
