@@ -42,8 +42,6 @@ _EXPORT_SUBMODULES: dict[str, str] = {
     "register_quota_command": "quota",
     "handle_registry_admin_command": "registry_admin",
     "register_registry_admin_commands": "registry_admin",
-    "handle_slash_commands_command": "slash_commands",
-    "register_slash_commands_command": "slash_commands",
     "handle_codex_cli_bootstrap_message_command": "starter_bootstrap",
     "handle_loopx_bootstrap_command_pack_command": "starter_bootstrap",
     "handle_new_project_prompt_command": "starter_bootstrap",
@@ -66,10 +64,6 @@ _EXPORT_SUBMODULES: dict[str, str] = {
     "register_todo_command": "todo_registration",
     "handle_version_command": "version",
     "register_version_command": "version",
-    "handle_usage_ping_command": "usage_ping",
-    "register_usage_ping_command": "usage_ping",
-    "handle_workflow_skills_command": "workflow_skills",
-    "register_workflow_skills_command": "workflow_skills",
 }
 
 __all__ = sorted(_EXPORT_SUBMODULES)

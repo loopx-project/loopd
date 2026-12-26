@@ -26,7 +26,7 @@ from loopx.file_lock import (
     process_is_alive,
     try_exclusive_file_lock,
 )
-from loopx.presentation.markdown import append_operator_action_markdown
+from loopx.cli_runtime import append_operator_action_markdown
 
 
 pytestmark = pytest.mark.skipif(

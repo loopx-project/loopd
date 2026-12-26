@@ -31,13 +31,7 @@ Ask the agent to inspect LoopX status, gates, todos, and next action.
 Start or continue one concrete long\-running goal through the agent.
 .TP
 \fBloopx doctor\fR
-Check install, PATH, release snapshot, skills, and import health.
-.TP
-\fBloopx usage\-ping [status|enable|disable]\fR
-Show or change the default\-on basic usage statistics and its exact payload.
-.TP
-\fBloopx slash\-commands \-\-install\fR
-Refresh host slash\-command prompt and skill files.
+Check install, PATH, release snapshot, and import health.
 .TP
 \fBloopx start\-goal \-\-guided \-\-project . \-\-goal\-text "<goal>"\fR
 Preview the shell fallback for the same agent\-safe `/loopx <goal>` path.
@@ -155,12 +149,6 @@ Read one public\-safe supervisor packet over peer status and evidence.
 .TP
 \fBloopx supervisor\-event\fR
 Preview, append, or read supervisor proposals and host execution receipts.
-.TP
-\fBloopx update check / loopx update plan / loopx update apply / loopx upgrade\fR
-Inspect installation ownership, then explicitly apply archive updates, or run one command that upgrades the CLI and the installed macOS App.
-.TP
-\fBloopx workflow\-skills\fR
-Inspect, install, or remove packaged user\-level LoopX workflow skills.
 .SH MAINTAINER AND ADAPTER COMMANDS
 .TP
 \fBloopx task\-lease \-\-help\fR

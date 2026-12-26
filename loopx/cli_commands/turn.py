@@ -933,9 +933,6 @@ def _handle_turn_command_scoped(
         else:
             raise ValueError("turn requires the `plan` or `run-once` subcommand")
     except Exception as exc:  # noqa: BLE001 - CLI boundary renders typed JSON failure
-        from ..usage_ping import capture_failure
-
-        capture_failure(exc)
         payload = build_turn_error_payload(
             payload, exc, turn_command=args.turn_command,
         )

@@ -28,7 +28,6 @@ from ..control_plane.turn_driver.decision_capture import LocalChatHostRunner
 from ..control_plane.turn_driver.quiet_turn_store import build_cli_quiet_turn_option
 from ..file_lock import LockAcquireTimeoutError
 from ..hosts.capabilities import builtin_native_session_file
-from ..usage_ping import capture_failure
 from .turn_cadence import managed_start_requests, uses_effect_bound_start_identity
 from .turn_host_request import (
     build_codex_cli_host_runner,
@@ -602,7 +601,6 @@ def build_turn_run_once_exception_payload(
         return build_turn_error_payload(
             payload, exc, turn_command="run-once", prior_decision=prior_launch_decision,
         )
-    capture_failure(exc)
     journal_readback = None
     if execution_started:
         transaction = payload.get("transaction") or {}

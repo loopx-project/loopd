@@ -40,8 +40,8 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
         ".control_plane.todos.user_gate",
         "project_global_todo_readiness",
     ),
-    "public_safe_boundary": (".presentation.public_safety", "public_safe_boundary"),
-    "redact_public_text": (".presentation.public_safety", "redact_public_text"),
+    "public_safe_boundary": (".public_safe_text", "public_safe_boundary"),
+    "redact_public_text": (".public_safe_text", "redact_public_text"),
     "build_quota_should_run": (".quota", "build_quota_should_run"),
     "collect_status": (".status", "collect_status"),
 }

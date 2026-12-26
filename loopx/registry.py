@@ -86,19 +86,19 @@ def orchestration_policy_summary(*args: Any, **kwargs: Any) -> Any:
 
 
 def markdown_code(*args: Any, **kwargs: Any) -> Any:
-    from .presentation.markdown import markdown_code as _markdown_code
+    from .cli_runtime import markdown_code as _markdown_code
 
     return _markdown_code(*args, **kwargs)
 
 
 def markdown_table_row(*args: Any, **kwargs: Any) -> Any:
-    from .presentation.markdown import markdown_table_row as _markdown_table_row
+    from .cli_runtime import markdown_table_row as _markdown_table_row
 
     return _markdown_table_row(*args, **kwargs)
 
 
 def markdown_table_separator(*args: Any, **kwargs: Any) -> Any:
-    from .presentation.markdown import markdown_table_separator as _markdown_table_separator
+    from .cli_runtime import markdown_table_separator as _markdown_table_separator
 
     return _markdown_table_separator(*args, **kwargs)
 

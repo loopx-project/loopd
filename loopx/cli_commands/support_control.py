@@ -55,12 +55,6 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
         ".support_control_supervisor",
         "register_supervisor_control_commands",
     ),
-    "UPDATE_CONTROL_COMMANDS": (
-        ".support_control_update",
-        "UPDATE_CONTROL_COMMANDS",
-    ),
-    "handle_update_command": (".support_control_update", "handle_update_command"),
-    "register_update_command": (".support_control_update", "register_update_command"),
 }
 
 
@@ -89,15 +83,12 @@ _SUPERVISOR_CONTROL_COMMANDS = frozenset({
     "supervisor-observe",
     "supervisor-prompt",
 })
-_UPDATE_CONTROL_COMMANDS = frozenset({"update", "upgrade"})
 
 SUPPORT_CONTROL_COMMANDS = {
     "configuration-backup",
     "automation-prompts",
     "backup-state",
     "heartbeat-prequota",
-    "update",
-    "upgrade",
     "registry",
     "registry-boundary",
 } | _SUPERVISOR_CONTROL_COMMANDS
@@ -116,7 +107,6 @@ def register_support_control_commands(
     register_configuration_backup(subparsers, add_subcommand_format)
     _resolve("register_heartbeat_control_commands")(subparsers, add_subcommand_format)
     _resolve("register_supervisor_control_commands")(subparsers, add_subcommand_format)
-    _resolve("register_update_command")(subparsers, add_subcommand_format)
     _resolve("_register_registry_inspection_commands")(subparsers)
 
 
@@ -183,15 +173,6 @@ def handle_support_control_command(
         )
         if supervisor_result is not None:
             return supervisor_result
-
-    if args.command in _UPDATE_CONTROL_COMMANDS:
-        return _resolve("handle_update_command")(
-            args,
-            registry_path=registry_path,
-            registry_was_supplied=registry_was_supplied,
-            print_payload=print_payload,
-            output_format=output_format,
-        )
 
     if args.command in {"registry", "registry-boundary"}:
         return _resolve("_handle_registry_inspection_command")(

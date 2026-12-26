@@ -41,7 +41,7 @@ from ..control_plane.status.autonomous_replan_projection import (
 from ..control_plane.todos.contract import normalize_todo_claimed_by
 from ..control_plane.todos.path_resolution import resolve_todo_state_path
 from ..history import load_registry
-from ..presentation.markdown import markdown_scalar
+from ..cli_runtime import markdown_scalar
 from ..registry import find_registry_goal
 from ..runtime import validate_goal_id_path_segment
 from .shared_goal_alignment import call_shared_goal_governance

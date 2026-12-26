@@ -354,11 +354,6 @@ def test_real_collection_preserves_acceptance_before_display_run_trimming(tmp_pa
         ("todo_review", "owner_decision"), ("vision_acceptance_gap", "evidence_precondition"),
     }
     validate_public_safe_value(lifecycle)
-    from loopx.presentation.renderers.goal_artifact_lifecycle_markdown import append_goal_artifact_lifecycle_markdown
-    lines = []
-    append_goal_artifact_lifecycle_markdown(lines, goal)
-    assert "phase=waiting_owner" in "\n".join(lines)
-    assert "vision_acceptance_gap" in "\n".join(lines)
 
 
 def test_closed_stage_retains_canonical_successor_requirement():
@@ -383,39 +378,6 @@ def test_other_goal_run_cannot_supply_acceptance_or_historical_progress():
     )
     assert result["acceptance_gaps"] == []
     assert result["historical_progress"] == []
-
-
-def test_status_markdown_surfaces_gap_and_unknown_owner_without_completion_claim():
-    from loopx.presentation.renderers.status_markdown import append_run_history_markdown
-
-    goal = {"id": "acceptance-demo", "latest_runs": [vision_run("")]}
-    goal["acceptance_observation"] = build_goal_acceptance_observation(goal, {})
-    lines = []
-    append_run_history_markdown(lines, {"goals": [goal]})
-    rendered = "\n".join(lines)
-    assert "acceptance observations (partial; not completion proof)" in rendered
-    assert "owner=unknown: Independent verification report" in rendered
-    assert "gaps=1" in rendered
-
-
-def test_markdown_rejects_the_distinct_full_lifecycle_contract():
-    from loopx.presentation.renderers.goal_acceptance_observation_markdown import (
-        append_goal_acceptance_observation_markdown,
-    )
-
-    observation = build_goal_acceptance_observation(
-        {"id": "acceptance-demo", "latest_runs": [vision_run()]}, {}
-    )
-    broad = {**observation, "schema_version": "goal_artifact_lifecycle_projection_v0"}
-    for goal in ({"artifact_lifecycle": broad}, {"acceptance_observation": broad}):
-        lines = []
-        append_goal_acceptance_observation_markdown(lines, goal)
-        assert lines == []
-    lines = []
-    append_goal_acceptance_observation_markdown(
-        lines, {"acceptance_observation": observation}
-    )
-    assert "Independent verification report" in "\n".join(lines)
 
 
 def test_lifecycle_evidence_survives_real_display_trimming(tmp_path):

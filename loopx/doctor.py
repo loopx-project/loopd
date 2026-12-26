@@ -784,17 +784,12 @@ def collect_doctor(
         project_skill = skills["loopx-project"]
     elif canonical_agent_type in {"agy", "antigravity-app"}:
         from .hosts.agy import antigravity_config_home
-        from .slash_command_install import inspect_skill_facades
 
         agy_cfg_skills = antigravity_config_home() / "skills"
         if _path_exists(agy_cfg_skills / "loopx-project" / "SKILL.md"):
             skill_roots = (agy_cfg_skills,)
             skills = installed_skill_summary(skill_roots)
             project_skill = skills["loopx-project"]
-        elif _path_exists(agy_cfg_skills / "loopx" / "SKILL.md"):
-            skill_roots = (agy_cfg_skills,)
-            skills = inspect_skill_facades(agy_cfg_skills, host_surface="antigravity-app")
-            project_skill = skills["loopx"]
         else:
             skill_roots = (agy_cfg_skills, *codex_skill_roots())
             skills = installed_skill_summary(skill_roots)
@@ -1169,16 +1164,14 @@ def collect_doctor(
         },
     ]
     checks.append(_oar_runtime_doctor_check(oar_runtime, typescript_control_plane))
-    from .desktop_installation import desktop_installation_status
-
-    desktop_installation = desktop_installation_status(release_manifest_source.get("git_commit"))
-    if desktop_installation["apps"]:
-        checks.append({
-            "id": "desktop_app_runtime_pairing",
-            "required": False,
-            "ok": desktop_installation["status"] == "paired",
-            "detail": desktop_installation["recommended_action"] or "App bundle and CLI source revisions match; running App not verified",
-        })
+    desktop_installation = {
+        "schema_version": "loopx_desktop_installation_v0",
+        "status": "not_detected",
+        "apps": [],
+        "scope": "standard_macos_install_locations",
+        "running_app_verified": False,
+        "recommended_action": None,
+    }
     if deep_validation:
         checks.extend(deep_validation["checks"])
     from .release_candidate import collect_companion_distribution_diagnostics, progress_review_api_check
@@ -1312,7 +1305,6 @@ def collect_doctor(
             inspect_hooks_missing_antigravity_watchdogs,
             inspect_hooks_unknown_antigravity_watchdogs,
         )
-        from .slash_command_install import inspect_skill_facades
 
         agy_cfg_home = antigravity_config_home()
         legacy_agy_home = agy_home()
@@ -1321,10 +1313,7 @@ def collect_doctor(
             required_skill_ids=REQUIRED_HOST_SKILL_IDS,
             source_root=repo_root,
         )
-        agy_facades = inspect_skill_facades(
-            agy_cfg_home / "skills",
-            host_surface="antigravity-app",
-        )
+        agy_facades: dict[str, Any] = {}
         workflow_skill_ids = set(
             agy_workflow_readback.get("materialized_skill_ids") or ()
         )

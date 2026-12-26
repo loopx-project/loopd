@@ -19,11 +19,7 @@ from loopx.control_plane.quota.turn_envelope import (
     bind_turn_decision_capture,
 )
 from loopx.control_plane.turn_driver.host_candidate import extract_turn_authority
-from loopx.presentation.renderers.quota_markdown import render_quota_should_run_markdown
-
-from loopx.presentation.renderers.turn_envelope_markdown import (
-    render_turn_envelope_markdown,
-)
+from loopx.quota import render_quota_should_run_markdown
 
 FIXTURE = Path(__file__).parents[1] / "fixtures" / "protocol_packet_history_v0.json"
 HISTORY = json.loads(FIXTURE.read_text(encoding="utf-8"))
@@ -65,8 +61,6 @@ def test_retired_release_objects_are_rejected_without_resigning(case):
         turn_envelope_action_signature_document(envelope)
     with pytest.raises(EffectRuntimeRejected, match=ERROR):
         extract_turn_authority({"turn_envelope": envelope})
-    with pytest.raises(EffectRuntimeRejected, match=ERROR):
-        render_turn_envelope_markdown(envelope)
     with pytest.raises(EffectRuntimeRejected, match=ERROR):
         bind_turn_decision_capture(
             MODERN["decision"],

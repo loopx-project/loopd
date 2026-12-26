@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Any, cast
 
 
-from .presentation.markdown import (
+from .cli_runtime import (
     markdown_code,
     markdown_table_row,
     markdown_table_separator,
