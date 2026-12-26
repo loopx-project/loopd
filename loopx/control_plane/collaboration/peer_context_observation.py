@@ -6,7 +6,6 @@ from typing import Any
 from .goal_instance_scope import CollaborationGoalScope
 from .inbox import _entry, _read, _root
 from . import conversation_scope
-from ..effect_runtime import EffectRuntimeRejected, effect_runtime_result
 
 
 def require_parent_context_access(root: Path, registry: Path, parent: dict[str, Any], target_agent_id: str,
@@ -50,7 +49,8 @@ def require_parent_context_access(root: Path, registry: Path, parent: dict[str, 
         "origin": "web" if str(original.get("source_id", "")).startswith("web:") else "unknown",
     }
     grant = None
-    local_source = conversation_scope(conversation, origin=conversation["origin"])["private_conversation"]
+    scope_info = conversation_scope(conversation, origin=conversation["origin"])
+    local_source = scope_info["private_conversation"]
     if not local_source:
         # Use the original provider/store provenance and the existing source
         # authority owner. Reading must not recover or rewrite a return route.
@@ -69,13 +69,26 @@ def require_parent_context_access(root: Path, registry: Path, parent: dict[str, 
             raise ValueError("original source conversation unavailable for peer context forwarding") from exc
         grant = source_context_authority(root, registry, session, turn)
 
-    try:
-        effect_runtime_result("collaboration.peer.context_access", {
-            "conversation": conversation, "source_id": original.get("source_id"),
-            "goal_id": scope.goal_id, "agent_ids": sorted(agents), "grant": grant,
-        })
-    except EffectRuntimeRejected as exc:
-        raise ValueError(str(exc)) from exc
+    scope_kind = scope_info.get("kind")
+    if scope_kind not in {"owner_goal", "owner_portfolio"}:
+        if scope_kind != "external_audience":
+            raise ValueError("original source conversation unavailable for peer context forwarding")
+        source_id = original.get("source_id")
+        if (
+            not isinstance(grant, dict)
+            or not isinstance(source_id, str)
+            or not source_id.strip()
+            or grant.get("mode") != "context_only"
+            or grant.get("source_id") != source_id
+            or not isinstance(grant.get("targets"), list)
+        ):
+            raise ValueError("original source authorization unavailable for peer context forwarding")
+        targets = [t for t in grant["targets"] if isinstance(t, dict)]
+        for recipient in sorted(agents):
+            if not recipient.strip():
+                raise ValueError("peer context recipients must be nonempty")
+            if not any(t.get("goal_id") == scope.goal_id and t.get("agent_id") == recipient for t in targets):
+                raise ValueError(f"peer context recipient {recipient} is not authorized for the original source")
     return {
         "local_source": local_source,
         "source_id": original["source_id"],

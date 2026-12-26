@@ -66,7 +66,7 @@ def test_persisted_local_evidence_is_omitted_from_public_lifecycle(tmp_path, loc
 def test_persisted_work_observation_coverage_before_display_trimming(
     tmp_path, display_limit, adapter_kind, include_work_projection,
 ):
-    from loopx.presentation.renderers.status_markdown import render_status_markdown
+    from loopx.cli_commands.status import render_status_markdown
 
     project = tmp_path / "project"
     runtime = tmp_path / "runtime"

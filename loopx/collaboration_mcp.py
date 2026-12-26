@@ -68,9 +68,19 @@ from .control_plane.collaboration.source_grant_observation import (
     read_delegation_source_execution, verify_delegation_source_execution,
 )
 from .control_plane.collaboration.source_policy_fence import source_policy_fence
-from .presentation.answer_instruction import (
-    collaboration_answer_instruction, collaboration_brief_instruction, conversation_answer_instruction,
-)
+def collaboration_brief_instruction() -> str:
+    return (
+        "Preserve the goal, relevant corrections, intended reader, and return path "
+        "with outcome first, evidence, negative results, and unknowns."
+    )
+
+
+def collaboration_answer_instruction() -> str:
+    return "Lead with the outcome, concrete evidence, and remaining gaps. " + collaboration_brief_instruction()
+
+
+def conversation_answer_instruction() -> str:
+    return collaboration_answer_instruction()
 
 
 _PINNED_MODULE_LAUNCHER = (

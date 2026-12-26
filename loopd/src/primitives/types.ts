@@ -1,0 +1,189 @@
+import { createHash } from "node:crypto";
+import type { DatabaseSync } from "node:sqlite";
+
+import { LoopdError } from "./errors.ts";
+
+export interface StorageBackend {
+  enqueueWrite<T>(fn: (db: DatabaseSync) => T): Promise<T>;
+  read<T>(fn: (db: DatabaseSync) => T): T;
+  stats(): Record<string, unknown>;
+}
+
+export type Clock = () => number;
+export type GoalStatus = "draft" | "active" | "paused" | "verifying" | "completed" | "failed" | "canceled";
+export type TaskStatus = "pending" | "claimed" | "completed" | "failed" | "superseded";
+export type TurnStatus = "running" | "active" | "completed" | "settled" | "failed" | "canceled" | "aborted";
+
+export interface GoalRecord {
+  id: string; title: string; spec: Record<string, unknown>; status: GoalStatus;
+  version: number; created_at_ms: number; updated_at_ms: number;
+}
+
+export interface TaskRecord {
+  id: string; goal_id: string; title: string; payload: Record<string, unknown>;
+  status: TaskStatus; owner: string | null; lease_fencing_token: number | null;
+  superseded_by: string | null; depends_on: string[]; version: number;
+  created_at_ms: number; updated_at_ms: number;
+}
+
+export interface LeaseRecord {
+  resource_key: string; owner: string; fencing_token: number;
+  expires_at_ms: number; updated_at_ms: number;
+}
+
+export interface TurnRecord {
+  id: string; goal_id: string; task_id: string | null; agent_id: string;
+  status: TurnStatus; effect_id: string | null; result: Record<string, unknown> | null;
+  started_at_ms: number; settled_at_ms: number | null;
+}
+
+export interface LedgerEventRecord {
+  seq: number; goal_id: string; turn_id: string | null; kind: string;
+  payload: Record<string, unknown>; digest: string; created_at_ms: number;
+}
+
+export interface BudgetStatusRecord {
+  goal_id: string; limit_units: number; spent_units: number;
+  reserved_units: number; remaining_units: number; updated_at_ms: number;
+}
+
+export interface BudgetEntryRecord {
+  effect_id: string; effect_ref: string; goal_id: string; turn_id: string | null;
+  todo_id: string | null; replan_id: string | null; units: number; kind: string;
+  request_digest: string; voided: boolean; created_at_ms: number;
+}
+
+export interface VerifierGateRecord {
+  id: string; goal_id: string; name: string; required: boolean;
+  spec: Record<string, unknown>; created_at_ms: number;
+}
+
+export interface VerifierResultRecord {
+  id: string; gate_id: string; goal_id: string; turn_id: string | null;
+  passed: boolean; evidence: Record<string, unknown>; created_at_ms: number;
+}
+
+export interface VerifierGateEvaluation {
+  gate_id: string; name: string; required: boolean; status: "passed" | "failed" | "missing";
+  latest_result_id: string | null; latest_passed: boolean | null; latest_recorded_at_ms: number | null;
+}
+
+export interface VerifierEvaluationRecord {
+  goal_id: string; passed: boolean; required_total: number; required_passed: number;
+  missing_gates: string[]; failed_gates: string[]; gates: VerifierGateEvaluation[];
+}
+
+/** Strict UTF-16 code-unit order: 100% locale-invariant across all ICU/POSIX locales (INV-4). */
+export function codePointCompare(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function serializeCanonical(value: unknown, stack: Set<object>): string {
+  if (value === null) return "null";
+  const kind = typeof value;
+  if (kind === "boolean" || kind === "string") return JSON.stringify(value);
+  if (kind === "number") {
+    if (!Number.isFinite(value as number)) {
+      throw new LoopdError("INVALID_ARGUMENT", "Canonical JSON requires finite numbers");
+    }
+    return JSON.stringify(Object.is(value, -0) ? 0 : value);
+  }
+  if (kind !== "object") {
+    throw new LoopdError("INVALID_ARGUMENT", `Unsupported value type in canonical JSON: ${kind}`);
+  }
+  const obj = value as object;
+  if (stack.has(obj)) throw new LoopdError("INVALID_ARGUMENT", "Circular structure in canonical JSON");
+  stack.add(obj);
+  try {
+    if (Array.isArray(obj)) {
+      return `[${obj.map((v) => (v === undefined ? "null" : serializeCanonical(v, stack))).join(",")}]`;
+    }
+    const rec = obj as Record<string, unknown>;
+    const parts: string[] = [];
+    for (const key of Object.keys(rec).sort(codePointCompare)) {
+      if (rec[key] !== undefined) parts.push(`${JSON.stringify(key)}:${serializeCanonical(rec[key], stack)}`);
+    }
+    return `{${parts.join(",")}}`;
+  } finally {
+    stack.delete(obj);
+  }
+}
+
+export function canonicalJson(value: unknown): string {
+  return serializeCanonical(value, new Set<object>());
+}
+
+export function sha256Hex(input: string): string {
+  return createHash("sha256").update(input, "utf8").digest("hex");
+}
+
+export function parseJsonObject(raw: string | null): Record<string, unknown> {
+  if (!raw) return {};
+  const parsed: unknown = JSON.parse(raw);
+  return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+    ? (parsed as Record<string, unknown>)
+    : {};
+}
+
+export function requireGoalExists(db: DatabaseSync, goalId: string): void {
+  if (!db.prepare("SELECT id FROM goals WHERE id = ?").get(goalId)) {
+    throw new LoopdError("NOT_FOUND", `Goal not found: ${goalId}`, { goal_id: goalId });
+  }
+}
+
+export function checkIdempotencyReceipt<T extends object>(
+  db: DatabaseSync,
+  effectId: string,
+  requestDigest: string,
+): (T & { request_digest: string; replayed: true }) | null {
+  const row = db
+    .prepare("SELECT request_digest, response_json FROM idempotency_receipts WHERE effect_id = ?")
+    .get(effectId) as { request_digest: string; response_json: string } | undefined;
+  if (!row) return null;
+  if (row.request_digest !== requestDigest) {
+    throw new LoopdError("CONFLICT", `Idempotency conflict for effect_id ${effectId}: request digest mismatch`, {
+      effect_id: effectId,
+      expected_digest: row.request_digest,
+      actual_digest: requestDigest,
+    });
+  }
+  const persisted = JSON.parse(row.response_json) as T;
+  return { ...persisted, request_digest: requestDigest, replayed: true };
+}
+
+export function storeIdempotencyReceipt(
+  db: DatabaseSync,
+  effectId: string,
+  requestDigest: string,
+  response: unknown,
+  nowMs: number,
+): void {
+  db.prepare(
+    "INSERT INTO idempotency_receipts (effect_id, request_digest, response_json, created_at_ms) VALUES (?, ?, ?, ?)",
+  ).run(effectId, requestDigest, canonicalJson(response), nowMs);
+}
+
+export function appendLedgerEvent(
+  db: DatabaseSync,
+  params: {
+    goal_id: string; turn_id: string | null; kind: string;
+    payload: Record<string, unknown>; created_at_ms: number; digest?: string;
+  },
+): LedgerEventRecord {
+  const payloadJson = canonicalJson(params.payload);
+  const digest =
+    params.digest ??
+    sha256Hex(canonicalJson({ goal_id: params.goal_id, turn_id: params.turn_id, kind: params.kind, payload: params.payload }));
+  const res = db
+    .prepare("INSERT INTO ledger_events (goal_id, turn_id, kind, payload_json, digest, created_at_ms) VALUES (?, ?, ?, ?, ?, ?)")
+    .run(params.goal_id, params.turn_id, params.kind, payloadJson, digest, params.created_at_ms);
+  return {
+    seq: Number(res.lastInsertRowid),
+    goal_id: params.goal_id,
+    turn_id: params.turn_id,
+    kind: params.kind,
+    payload: JSON.parse(payloadJson) as Record<string, unknown>,
+    digest,
+    created_at_ms: params.created_at_ms,
+  };
+}

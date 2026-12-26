@@ -19,7 +19,7 @@ from ..control_plane.work_items.task_lease_acquire_adapter import (
     execute_native_task_lease_acquire,
 )
 from ..file_lock import LockAcquireTimeoutError
-from ..presentation.markdown import append_operator_action_markdown
+from ..cli_runtime import append_operator_action_markdown
 from .action_help import install_action_help
 from .task_lease_arguments import LEASE_ACTION_FIELDS, TaskLeaseArgumentError, validate_task_lease_arguments
 

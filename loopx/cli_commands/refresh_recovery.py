@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "registered_agent_ids_for_goal": ("..agent_registry", "registered_agent_ids_for_goal"),
     "qualify_delivery_workspace_isolation": (
-        "..control_plane.agents.delivery_workspace",
+        "..control_plane.agents.workspace_guard",
         "qualify_delivery_workspace_isolation",
     ),
     "capture_delivery_workspace": ("..control_plane.agents.workspace_guard", "capture_delivery_workspace"),

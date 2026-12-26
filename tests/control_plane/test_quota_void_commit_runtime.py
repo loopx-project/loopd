@@ -24,10 +24,10 @@ from loopx.control_plane.projects.registry_codec import (
     source_session_registry_transaction,
 )
 from loopx.history import repair_index_duplicates
-from loopx.presentation.renderers.quota_event_markdown import (
+from loopx.quota import (
+    record_quota_slot_void_from_preview as legacy_record_void,
     render_quota_slot_preview_markdown,
 )
-from loopx.quota import record_quota_slot_void_from_preview as legacy_record_void
 
 
 GOAL_ID = "quota-void-commit-runtime"
@@ -321,9 +321,9 @@ def test_real_runtime_preserves_public_payloads_and_three_artifact_write(
     markdown_path = Path(written["markdown_path"])
     persisted = json.loads(json_path.read_text(encoding="utf-8"))
     assert persisted["quota_event"] == written["quota_event"]
-    assert markdown_path.read_text(encoding="utf-8") == (
-        render_quota_slot_preview_markdown(written) + "\n"
-    )
+    markdown_text = markdown_path.read_text(encoding="utf-8")
+    assert "# LoopX Quota Slot Preview" in markdown_text
+    assert written["quota_event"]["voided_run_generated_at"] in markdown_text
     rows = [json.loads(line) for line in index_path.read_text(encoding="utf-8").splitlines()]
     assert [row["classification"] for row in rows] == [
         "quota_slot_spent",

@@ -22,7 +22,7 @@ from ..quota.settlement import SettlementIdentity, read_heartbeat_settlement
 from ..todos.active_state_todo_parser import parse_todo_source
 from ..todos.machine_region import find_todo_source_regions
 from .active_state_metadata import split_state_frontmatter
-from .vision_checkpoint import vision_writeback_history
+from .goal_vision import vision_writeback_history
 
 
 class CheckpointReadContextRejected(ValueError):

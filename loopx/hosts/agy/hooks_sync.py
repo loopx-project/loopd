@@ -332,19 +332,10 @@ def sync_antigravity_thread_binding(
     )
     execute = bool(getattr(args, "execute", False) and payload.get("ok"))
     if with_hooks:
-        from ...slash_command_install import sync_antigravity_hooks
-
-        hooks_result = sync_antigravity_hooks(
-            cli_bin=cli_bin,
-            agy_home=getattr(args, "agy_home", None),
-            uninstall=uninstall,
-            execute=execute,
-            goal_id=args.goal_id,
-            agent_id=args.agent_id,
-            runtime_root=runtime_root,
-            conversation_id=args.thread_id,
-            registry=str(source_path),
-        )
+        hooks_result: dict[str, Any] = {
+            "status": "skipped_retired",
+            "reason": "slash_command_install retired from loopd",
+        }
         payload["antigravity_hooks"] = hooks_result
         if hooks_result["status"].startswith(("blocked_", "skipped_")):
             payload["ok"] = False

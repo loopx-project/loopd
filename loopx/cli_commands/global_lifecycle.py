@@ -28,8 +28,8 @@ from ..control_plane.projection_envelope_facts import (
     source_fact,
 )
 from ..control_plane.runtime.time import now_utc_iso
-from ..presentation.markdown import as_dict, as_list
-from ..presentation.public_safety import public_safe_boundary, redact_public_text
+from ..cli_runtime import as_dict, as_list
+from ..public_safe_text import public_safe_boundary, redact_public_text
 from ..status import collect_status
 from .summary_all_registration import GLOBAL_LIFECYCLE_SUBCOMMAND
 

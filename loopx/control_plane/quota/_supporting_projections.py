@@ -27,7 +27,7 @@ from ..todos.contract import (
     normalize_todo_required_decision_scopes,
 )
 from ..todos.user_gate import build_gate_prompt as _build_gate_prompt
-from ..work_items.action_portfolio import build_quota_planning_packet
+from ..work_items.action_selection_contract import build_quota_planning_packet
 from .effective_action import EffectiveAction
 from ..work_items.interaction_contract import (
     user_channel_action_required as _user_channel_action_required,

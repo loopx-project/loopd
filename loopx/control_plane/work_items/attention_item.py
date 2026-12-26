@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Any, Callable, Optional
 
 
@@ -75,3 +76,57 @@ def attention_item(
             item["dreaming_lane_badge"] = dreaming_lane_badge
             project_asset["dreaming_lane_badge"] = dreaming_lane_badge
     return item
+
+
+_GOAL_FAILURE_STATUS_RE = re.compile(
+    r"(^|[_\s-])(failure|failed|error|broken|unhealthy|blocked[_\s-]?health|health[_\s-]?blocked)([_\s-]|$)",
+    re.IGNORECASE,
+)
+
+
+def reconcile_goal_attention_item(
+    *,
+    warning: dict[str, object] | None,
+    current_run: dict[str, object] | None,
+    item: dict[str, object],
+    active_state_item: dict[str, object] | None,
+) -> tuple[dict[str, object], dict[str, object] | None]:
+    if not warning:
+        return item, None
+    goal_id = item.get("goal_id")
+    if not isinstance(goal_id, str) or not goal_id.strip():
+        raise ValueError("item.goal_id must be a non-empty string")
+    run = current_run if isinstance(current_run, dict) else None
+    outcome = run.get("delivery_outcome") if run is not None else None
+    progress = outcome in {"outcome_progress", "primary_goal_outcome"}
+    refresh = item.get("status") == "state_refreshed" and (
+        outcome is None or outcome == "surface_only" or progress
+    )
+    has_failure = any(
+        isinstance(v, str) and bool(_GOAL_FAILURE_STATUS_RE.search(v))
+        for v in (
+            item.get("status"),
+            run.get("classification") if run is not None else None,
+            run.get("lifecycle_phase") if run is not None else None,
+        )
+    )
+    if (
+        warning.get("requires_refresh_state") is not True
+        or active_state_item is None
+        or has_failure
+        or active_state_item.get("goal_id") != goal_id
+        or active_state_item.get("source") != "active_state"
+        or str(active_state_item.get("status"))
+        not in {"active_state_agent_todo", "active_state_user_todo", "active_state_user_gate"}
+        or (
+            item.get("source") != "active_state"
+            and (
+                item.get("source") != "latest_run"
+                or (not progress and not refresh)
+                or item.get("severity") == "high"
+                or item.get("waiting_on") in {"controller", "user_or_controller"}
+            )
+        )
+    ):
+        return item, warning
+    return {**item, **active_state_item}, None

@@ -8,7 +8,7 @@ from hashlib import sha256
 from typing import Any
 
 from ...hosts.capabilities import get_builtin_host_capabilities
-from ..agent_context import envelope_agent_context
+from ..hook_runtime.turn_context import envelope_agent_context
 from ..effect_program import SettlementIdentity
 from ..effect_runtime import EffectRuntimeRejected
 from .subagent_host_adapter import (

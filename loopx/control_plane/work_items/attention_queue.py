@@ -6,8 +6,8 @@ from pathlib import Path
 from typing import cast
 
 from ..coordination.local_authority import LocalCoordinationAuthorityUnavailable
-from ..effect_runtime import effect_runtime_result
 from ..goals.legacy_event_source import RetiredTodoEventSourceError
+from .attention_item import reconcile_goal_attention_item
 from .attention_queue_types import (
     ACTIONABLE_REGISTRY_SEVERITIES as ACTIONABLE_REGISTRY_SEVERITIES,
     ATTENTION_WAITING_ON_VALUES as ATTENTION_WAITING_ON_VALUES,
@@ -142,39 +142,6 @@ def build_attention_queue_projection(
     if autonomous_monitor_candidates:
         queue["autonomous_monitor_candidates"] = autonomous_monitor_candidates
     return queue
-
-
-def _reconcile_active_state_item(
-    goal: dict[str, object],
-    current_run: dict[str, object] | None,
-    item: dict[str, object],
-    active_state_item: dict[str, object] | None,
-    context: AttentionQueueContext,
-) -> tuple[dict[str, object], dict[str, object] | None]:
-    warning = context.active_state_projection_warning(goal, current_run)
-    if not warning:
-        return item, None
-    reconciled = effect_runtime_result(
-        "presentation.goal_attention.reconcile",
-        {
-            "item": item,
-            "active_state_item": active_state_item,
-            "warning": warning,
-            "historical_run": current_run,
-        },
-    )
-    reconciled_item = reconciled["item"]
-    reconciled_warning = reconciled["warning"]
-    if not isinstance(reconciled_item, dict):
-        raise TypeError("presentation.goal_attention.reconcile item must be a dict")
-    if reconciled_warning is not None and not isinstance(reconciled_warning, dict):
-        raise TypeError(
-            "presentation.goal_attention.reconcile warning must be a dict or None"
-        )
-    return (
-        cast(dict[str, object], reconciled_item),
-        cast(dict[str, object] | None, reconciled_warning),
-    )
 
 
 def _active_state_goal_context(
@@ -354,8 +321,11 @@ def _build_goal_attention_item(
     )
     if not selected:
         return None
-    item, projection_warning = _reconcile_active_state_item(
-        goal, current_status_run, selected, active_state_item, context
+    item, projection_warning = reconcile_goal_attention_item(
+        warning=context.active_state_projection_warning(goal, current_status_run),
+        current_run=current_status_run,
+        item=selected,
+        active_state_item=active_state_item,
     )
     item["activation_state"] = str(goal.get("activation_state") or "active")
     agent_lane_recommendation = context.compact_agent_lane_recommendation(

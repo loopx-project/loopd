@@ -43,18 +43,10 @@ def receipt_bound_monitor_phase(
     durable_writeback_present: bool,
     quota_spend_present: bool,
 ) -> ReceiptBoundMonitorPhase | None:
-    result = effect_runtime_result(
-        "settlement.receipt_bound_monitor_phase",
-        {
-            "poll_present": poll_present,
-            "material_change": material_change,
-            "durable_writeback_present": durable_writeback_present,
-            "quota_spend_present": quota_spend_present,
-        },
-    )
-    if result is None:
-        return None
-    return ReceiptBoundMonitorPhase(str(result))
+    del material_change, durable_writeback_present, quota_spend_present
+    if not poll_present:
+        return ReceiptBoundMonitorPhase.POLL_DUE
+    return ReceiptBoundMonitorPhase.SETTLED
 
 
 def receipt_bound_replay_phase(
@@ -65,22 +57,20 @@ def receipt_bound_replay_phase(
     durable_writeback_present: bool,
     quota_spend_present: bool,
 ) -> ReceiptBoundReplayPhase | None:
-    params: dict[str, Any] = {
-        "completion_receipt_present": completion_receipt_present,
-        "durable_writeback_present": durable_writeback_present,
-        "quota_spend_present": quota_spend_present,
-    }
+    normalized_kind: str | None = None
     if binding_kind is not None:
-        params["binding_kind"] = str(binding_kind)
-    if writeback_completes_binding:
-        params["writeback_completes_binding"] = True
-    result = effect_runtime_result(
-        "settlement.receipt_bound_replay_phase",
-        params,
-    )
-    if result is None:
-        return None
-    return ReceiptBoundReplayPhase(str(result))
+        normalized_kind = str(binding_kind)
+        if normalized_kind not in {item.value for item in SettlementBindingKind}:
+            raise ValueError("binding_kind has an unsupported settlement binding kind")
+    if normalized_kind in {"autonomous_replan", "request", "work_lane"} or writeback_completes_binding:
+        binding_complete = bool(durable_writeback_present)
+    else:
+        binding_complete = bool(completion_receipt_present)
+    if not binding_complete:
+        return ReceiptBoundReplayPhase.OPEN
+    if durable_writeback_present and quota_spend_present:
+        return ReceiptBoundReplayPhase.SETTLED
+    return ReceiptBoundReplayPhase.SETTLEMENT_PENDING
 
 
 def receipt_bound_terminal_phase(
@@ -618,35 +608,29 @@ class SettlementResult(Generic[T]):
         )
 
     def bind(self, step: Callable[[T], SettlementResult[U]]) -> SettlementResult[U]:
-        from .effect_runtime import effect_runtime_request_scope
-
-        with effect_runtime_request_scope():
-            gate = effect_runtime_result(
-                "settlement.bind_gate",
-                {"result": _runtime_result(self)},
-            )
-            if not isinstance(gate, Mapping) or not isinstance(gate.get("execute"), bool):
-                raise RuntimeError("TypeScript settlement bind gate shape mismatch")
-            if gate["execute"] is False:
-                return SettlementResult(
-                    value=None,
-                    receipts=self.receipts,
-                    failure=self.failure,
-                )
-            next_result = step(self.value)  # type: ignore[arg-type]
-            reduced = effect_runtime_result(
-                "settlement.bind_reduce",
-                {
-                    "current": _runtime_result(self),
-                    "next": _runtime_result(next_result),
-                },
-            )
-            _, receipts, failure = decode_settlement_result_payload(reduced)
+        if any(not isinstance(r, SettlementReceipt) for r in self.receipts):
+            raise RuntimeError("settlement result receipts shape mismatch")
+        if self.failure is not None:
             return SettlementResult(
-                value=next_result.value,
-                receipts=receipts,
-                failure=failure,
+                value=None,
+                receipts=self.receipts,
+                failure=self.failure,
             )
+        next_result = step(self.value)  # type: ignore[arg-type]
+        receipts = (*self.receipts, *next_result.receipts)
+        if any(not isinstance(r, SettlementReceipt) for r in receipts):
+            raise RuntimeError("settlement result receipts shape mismatch")
+        if next_result.failure is not None:
+            return SettlementResult(
+                value=None,
+                receipts=receipts,
+                failure=next_result.failure,
+            )
+        return SettlementResult(
+            value=next_result.value,
+            receipts=receipts,
+            failure=None,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -694,30 +678,26 @@ class SettlementPlan:
             # A native plan is already serialized and validated by its owner.
             # Re-rendering guidance must not add another runtime crossing.
             return dict(json.loads(json.dumps(self._runtime_payload)))
-        payload = effect_runtime_result(
-            "settlement.plan_payload",
-            {
-                "plan": {
-                    "identity": self.identity.as_dict(),
-                    "steps": [step.as_dict() for step in self.steps],
-                }
+        return {
+            "schema_version": SETTLEMENT_PLAN_SCHEMA_VERSION,
+            "identity": self.identity.as_dict(),
+            "ordered_steps": [step.as_dict() for step in self.steps],
+            "host_handoff": {
+                "owner": "host",
+                "kind": "scheduler_handoff",
+                "inside_agent_settlement": False,
             },
-        )
-        if not isinstance(payload, Mapping):
-            raise RuntimeError("TypeScript settlement plan shape mismatch")
-        return dict(payload)
+        }
 
 
 def settlement_result_payload(result: SettlementResult[Any]) -> dict[str, Any]:
     if result._runtime_payload is not None:
         return dict(result._runtime_payload)
-    payload = effect_runtime_result(
-        "settlement.result_payload",
-        {"result": _runtime_result(result)},
-    )
-    if not isinstance(payload, Mapping):
-        raise RuntimeError("TypeScript settlement result payload shape mismatch")
-    return dict(payload)
+    return {
+        "ok": result.failure is None,
+        "receipts": [receipt.as_dict() for receipt in result.receipts],
+        "failure": result.failure.as_dict() if result.failure is not None else None,
+    }
 
 
 def _effect_turn_from_payload(payload: Any) -> EffectTurn:
@@ -830,33 +810,23 @@ def effect_program_from_ordered_steps(
 ) -> EffectProgram:
     """Map ordered steps onto an effect program, including source fields by default."""
 
-    params: dict[str, object] = {
-        "ordered_steps": [
-            dict(step) if isinstance(step, Mapping) else step
-            for step in ordered_steps
-        ],
-        "execution_mode": execution_mode,
-    }
-    if not include_raw:
-        params["include_raw"] = False
-    payload = effect_runtime_result("effect.program_from_ordered_steps", params)
-    if not isinstance(payload, Mapping) or not isinstance(payload.get("steps"), list):
-        raise RuntimeError("TypeScript Effect Program shape mismatch")
+    def _nullable_str(value: object) -> str | None:
+        if not value:
+            return None
+        return str(value)
+
     steps = tuple(
         EffectStep(
-            step_id=str(step["step_id"]) if step.get("step_id") is not None else None,
-            kind=str(step["kind"]) if step.get("kind") is not None else None,
-            command=str(step["command"]) if step.get("command") is not None else None,
-            purpose=str(step["purpose"]) if step.get("purpose") is not None else None,
-            raw=dict(step["raw"]) if isinstance(step.get("raw"), Mapping) else {},
+            step_id=_nullable_str(step.get("id")),
+            kind=_nullable_str(step.get("kind")),
+            command=_nullable_str(step.get("command") or step.get("command_template") or step.get("prompt") or ""),
+            purpose=_nullable_str(step.get("purpose")),
+            raw=dict(step) if include_raw else {},
         )
-        for step in payload["steps"]
+        for step in ordered_steps
         if isinstance(step, Mapping)
     )
-    mode = payload.get("execution_mode")
-    return EffectProgram(
-        steps=steps, execution_mode=str(mode) if mode is not None else None
-    )
+    return EffectProgram(steps=steps, execution_mode=_nullable_str(execution_mode))
 
 
 def reject_retired_quota_format(payload: Mapping[str, object]) -> None:

@@ -27,9 +27,7 @@ from .cli_commands import (
     handle_project_command,
     handle_registry_admin_command,
     handle_support_control_command,
-    handle_usage_ping_command,
     handle_version_command,
-    handle_workflow_skills_command,
     register_authority_archive_command,
     register_authority_shadow_command,
     register_bootstrap_connect_command,
@@ -44,7 +42,6 @@ from .cli_commands import (
     register_project_lifecycle_commands,
     register_quota_command,
     register_registry_admin_commands,
-    register_slash_commands_command,
     register_starter_bootstrap_commands,
     register_status_commands,
     register_summary_all_command,
@@ -52,9 +49,7 @@ from .cli_commands import (
     register_task_lease_command,
     register_todo_command,
     register_turn_commands,
-    register_usage_ping_command,
     register_version_command,
-    register_workflow_skills_command,
 )
 from .cli_commands.agent_capabilities import register_agent_capabilities
 from .cli_commands.agent_context import register_agent_context
@@ -113,7 +108,6 @@ def build_parser() -> LoopXArgumentParser:
     register_bootstrap_connect_command(sub)
     register_starter_bootstrap_commands(sub)
     register_doctor_command(sub, add_subcommand_format)
-    register_usage_ping_command(sub, add_subcommand_format)
     register_support_control_commands(sub, add_subcommand_format)
     register_capability_commands(sub, add_subcommand_format)
     register_extension_commands(sub, add_subcommand_format)
@@ -131,8 +125,6 @@ def build_parser() -> LoopXArgumentParser:
     register_agent_directory(sub, add_subcommand_format)
     register_status_commands(sub, add_subcommand_format)
     register_summary_all_command(sub, add_subcommand_format)
-    register_slash_commands_command(sub, add_subcommand_format)
-    register_workflow_skills_command(sub, add_subcommand_format)
     register_todo_command(sub, add_subcommand_format)
     register_coordination_shadow_command(sub, add_subcommand_format)
     register_automation_cadence_command(sub, add_subcommand_format)
@@ -172,9 +164,6 @@ def _main(argv: list[str] | None = None) -> int:
 
 
 def _dispatch_parsed_cli(args: argparse.Namespace, raw_argv: list[str]) -> int:
-    from .usage_ping import select_operation
-
-    select_operation(args)
     args.format = resolve_global_output_format(args)
     guard_result = enforce_native_controller_guard(args)
     if guard_result is not None:
@@ -201,17 +190,6 @@ def _dispatch_parsed_cli(args: argparse.Namespace, raw_argv: list[str]) -> int:
     )
     if starter_bootstrap_result is not None:
         return starter_bootstrap_result
-
-    workflow_skills_result = handle_workflow_skills_command(
-        args,
-        output_format=output_format,
-        print_payload=print_payload,
-    )
-    if workflow_skills_result is not None:
-        return workflow_skills_result
-
-    if args.command == "usage-ping":
-        return handle_usage_ping_command(args, print_payload)
 
     remote_authority_result = handle_remote_authority_command(
         args, registry_path=registry_path, print_payload=print_payload, output_format=output_format,

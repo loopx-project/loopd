@@ -71,26 +71,27 @@ from .control_plane.todos.todo_semantics import (
     todo_projection_sort_key as _todo_projection_sort_key,  # noqa: F401
 )
 from .execution_profile import execution_profile_outcome_floor, outcome_floor_threshold
-from .presentation.renderers.quota_event_markdown import (
-    render_quota_slot_preview_markdown as render_quota_slot_preview_markdown,
+from .cli_runtime import (
+    render_compact_markdown as render_quota_markdown,
+    render_compact_markdown as render_quota_scheduler_ack_markdown,
+    render_compact_markdown as render_quota_slot_preview_markdown,
 )
-from .presentation.renderers.quota_markdown import (
-    render_quota_markdown as render_quota_markdown,
-    render_quota_scheduler_ack_markdown as render_quota_scheduler_ack_markdown,
-    render_quota_should_run_markdown as render_quota_should_run_markdown,
-)
+
+
+def render_quota_should_run_markdown(payload: dict[str, Any]) -> str:
+    from .control_plane.effect_program import reject_retired_quota_format
+
+    reject_retired_quota_format(payload)
+    return render_quota_markdown(payload)
+
 
 _PUBLIC_COMPAT_REEXPORTS = {
     "AUTONOMOUS_CANDIDATE_CONTEXT_FIELDS": "loopx.control_plane.quota.policy_constants",
     "MONITOR_DUE_ITEM_LIMIT": "loopx.control_plane.quota.policy_constants",
     "build_quota_monitor_poll_event": "loopx.control_plane.quota.monitor_poll",
-    "render_quota_markdown": "loopx.presentation.renderers.quota_markdown",
-    "render_quota_scheduler_ack_markdown": "loopx.presentation.renderers.quota_markdown",
-    "render_quota_should_run_markdown": "loopx.presentation.renderers.quota_markdown",
     "quota_slot_contribution": "loopx.control_plane.quota.ledger_readback",
     "build_quota_slot_void_event": "loopx.control_plane.quota.slot_accounting",
     "record_quota_slot_void_from_preview": "loopx.control_plane.quota.slot_accounting",
-    "render_quota_slot_preview_markdown": "loopx.presentation.renderers.quota_event_markdown",
 }
 _LAZY_PUBLIC_COMPAT_REEXPORTS = frozenset({
     "build_quota_slot_void_event",

@@ -46,7 +46,7 @@ forbidden = [
     "loopx.control_plane.todos.decision_scope",
     "loopx.control_plane.todos.user_gate",
     "loopx.history",
-    "loopx.presentation.public_safety",
+    "loopx.public_safe_text",
     "loopx.quota",
     "loopx.status",
 ]
@@ -65,12 +65,11 @@ print(json.dumps({
 
 
 def test_global_manager_boards_lazy_reexports_preserve_identity() -> None:
-    from loopx import global_risks, global_todos, history, quota, status, summary_all
-    from loopx.presentation import public_safety
+    from loopx import global_risks, global_todos, history, public_safe_text, quota, status, summary_all
 
     assert summary_all.collect_status is status.collect_status
     assert summary_all.build_quota_should_run is quota.build_quota_should_run
-    assert summary_all.BOUNDARY == public_safety.public_safe_boundary()
+    assert summary_all.BOUNDARY == public_safe_text.public_safe_boundary()
     assert global_todos.collect_status is status.collect_status
     assert global_todos.build_quota_should_run is quota.build_quota_should_run
     assert global_risks.collect_status is status.collect_status

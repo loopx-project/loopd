@@ -48,7 +48,6 @@ forbidden = [
     "loopx.file_lock",
     "loopx.explore_graph",
     "loopx.orchestration",
-    "loopx.presentation.markdown",
 ]
 print(json.dumps({
     "found_id": found["id"] if found else None,

@@ -18,7 +18,7 @@ from ..control_plane.goals.first_party_host_admission import (
     capture_first_party_host_goal_ref,
 )
 from ..control_plane.goals.source_session_registry_state import exact_goal_ref
-from ..control_plane.goals.vision_checkpoint import prepare_vision_refresh
+from ..control_plane.goals.goal_vision import prepare_vision_refresh
 from ..control_plane.work_items.progress_observation import ProgressResultClass
 
 INLINE_VISION_FIELDS = {

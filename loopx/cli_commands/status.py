@@ -35,7 +35,7 @@ from ..control_plane.todos.quota_summary import (
 from ..control_plane.todos.todo_index import (
     compact_agent_lane_todo_index_for_status_display,
 )
-from ..presentation.renderers.status_markdown import render_status_markdown
+from ..cli_runtime import render_compact_markdown as render_status_markdown
 from ..quota import build_quota_should_run
 from ..status import AUTONOMOUS_REPLAN_PERIODIC_LOOKBACK, collect_status
 from .status_diagnostics import (

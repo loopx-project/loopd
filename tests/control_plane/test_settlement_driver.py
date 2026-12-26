@@ -11,7 +11,7 @@ from loopx.control_plane.settlement_driver import (
     effect_ids_match,
     settlement_receipt,
 )
-from loopx.control_plane.turn_driver.settlement import execute_turn_driver_settlement
+from loopx.control_plane.settlement_driver import execute_turn_driver_settlement
 
 
 IDENTITY = SettlementIdentity(

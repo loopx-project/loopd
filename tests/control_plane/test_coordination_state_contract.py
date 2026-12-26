@@ -7,8 +7,8 @@ import subprocess
 
 import pytest
 
-from loopx.control_plane.agents import delivery_workspace
-from loopx.control_plane.coordination.coordination_state_contract import (
+from loopx.control_plane.agents import workspace_guard as delivery_workspace
+from loopx.control_plane.coordination.configuration import (
     CoordinationStateContractError,
     TODO_CANONICAL_READ_RECORD_FIELDS,
     TODO_CANONICAL_REQUIRED_READ_FIELDS,
@@ -115,7 +115,7 @@ def test_python_binding_equals_language_neutral_contract() -> None:
             / "loopx/control_plane/coordination/coordination_state_contract_v0.json"
         ).read_text(encoding="utf-8")
     )
-    from loopx.control_plane.coordination.coordination_state_contract import (
+    from loopx.control_plane.coordination.configuration import (
         COORDINATION_STATE_CONTRACT,
     )
 
@@ -123,7 +123,7 @@ def test_python_binding_equals_language_neutral_contract() -> None:
 
 
 def test_generated_contract_is_deeply_immutable() -> None:
-    from loopx.control_plane.coordination.coordination_state_contract import (
+    from loopx.control_plane.coordination.configuration import (
         COORDINATION_STATE_CONTRACT,
     )
 

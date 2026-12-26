@@ -18,7 +18,7 @@ import tempfile
 from collections.abc import Iterable, Mapping
 from typing import Any, NoReturn
 
-from .coordination_state_contract import TODO_CANONICAL_READ_RECORD_FIELDS
+from .configuration import TODO_CANONICAL_READ_RECORD_FIELDS
 from .coordination_state_contract_generated import (
     LOCAL_AUTHORITY_SHADOW_PROJECTION_SCHEMA,
     COORDINATION_STATE_CONTRACT,

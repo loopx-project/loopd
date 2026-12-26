@@ -40,15 +40,7 @@ COMMAND_GROUPS: list[dict[str, object]] = [
             },
             {
                 "command": "loopx doctor",
-                "purpose": "Check install, PATH, release snapshot, skills, and import health.",
-            },
-            {
-                "command": "loopx usage-ping [status|enable|disable]",
-                "purpose": "Show or change the default-on basic usage statistics and its exact payload.",
-            },
-            {
-                "command": "loopx slash-commands --install",
-                "purpose": "Refresh host slash-command prompt and skill files.",
+                "purpose": "Check install, PATH, release snapshot, and import health.",
             },
             {
                 "command": 'loopx start-goal --guided --project . --goal-text "<goal>"',
@@ -204,17 +196,6 @@ COMMAND_GROUPS: list[dict[str, object]] = [
             {
                 "command": "loopx supervisor-event",
                 "purpose": "Preview, append, or read supervisor proposals and host execution receipts.",
-            },
-            {
-                "command": "loopx update check / loopx update plan / loopx update apply / loopx upgrade",
-                "purpose": (
-                    "Inspect installation ownership, then explicitly apply archive updates, "
-                    "or run one command that upgrades the CLI and the installed macOS App."
-                ),
-            },
-            {
-                "command": "loopx workflow-skills",
-                "purpose": "Inspect, install, or remove packaged user-level LoopX workflow skills.",
             },
         ],
     },
@@ -376,7 +357,6 @@ def render_concise_help(
             *workspace,
             "  loopx doctor --installation-only",
             "                                Check this installation.",
-            "  loopx update plan              Inspect the installed split runtime and update path.",
             "", "Global options: --registry PATH   --runtime-root PATH   --format markdown|json   --cli-bin PROGRAM",
             "More: loopx commands; loopx <command> --help", "",
         ])
@@ -390,16 +370,11 @@ def render_concise_help(
             "Start here:",
             "  /loopx                         Ask the agent to inspect LoopX state.",
             "  /loopx <goal text>             Start or continue a concrete long-running goal.",
-            "  loopx doctor                   Check install, PATH, release snapshot, and skills.",
-            "  loopx slash-commands --install Refresh host slash-command skill files.",
-            "  loopx preset list              Show safe preset start packets.",
-            "  loopx ready-score --goal-id ID Score install/status/quota readiness.",
+            "  loopx doctor                   Check install, PATH, and runtime health.",
             "  loopx start-goal --guided --project . --goal-text \"<goal>\"",
             "                                  Preview the shell fallback for /loopx <goal>.",
             "",
             "Daily operator commands:",
-            "  loopx workbench start --with-core",
-            "                                  Open LoopX Workbench with local Core.",
             "  loopx status                   Show current goals, gates, and next action.",
             "  loopx diagnose --goal-id ID    Build a compact evidence packet.",
             "  loopx todo --help              Add, claim, complete, update, or archive todos.",

@@ -71,21 +71,9 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
         "normalize_required_capabilities",
     ),
     "registry_project_root": (".paths", "registry_project_root"),
-    "USER_DIAGNOSE_PROMPT": (
-        ".presentation.renderers.diagnose_markdown",
-        "USER_DIAGNOSE_PROMPT",
-    ),
-    "_goal_frontier_projection_line": (
-        ".presentation.renderers.diagnose_markdown",
-        "_goal_frontier_projection_line",
-    ),
-    "_scheduler_hint_line": (
-        ".presentation.renderers.diagnose_markdown",
-        "_scheduler_hint_line",
-    ),
     "render_diagnosis_markdown": (
-        ".presentation.renderers.diagnose_markdown",
-        "render_diagnosis_markdown",
+        ".cli_runtime",
+        "render_compact_markdown",
     ),
     "render_available_capability_args": (
         ".project_prompt",
@@ -94,6 +82,8 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "build_quota_should_run": (".quota", "build_quota_should_run"),
     "collect_status": (".status", "collect_status"),
 }
+
+USER_DIAGNOSE_PROMPT = "Inspect the LoopX diagnosis payload and resolve any blocking condition."
 
 
 def _resolve(name: str) -> object:

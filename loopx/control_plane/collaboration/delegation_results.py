@@ -16,12 +16,19 @@ from collections import deque
 
 from .inbox import _entry, _read, _root, _write
 from .peers import input_readiness, require_operation_id, return_result
+from ..content_digest import BARE_SHA256_PATTERN
 from ..effect_runtime import (
     EffectRuntimeRemoteError,
     effect_runtime_request_scope,
     effect_runtime_result,
 )
 from ...file_lock import exclusive_file_lock
+import re
+
+_DELEGATION_RESULT_USE_MAX_OPERATIONS = 64
+_DELEGATION_RESULT_USE_MAX_DEPTH = 16
+_DELEGATION_RESULT_USE_MAX_SECONDS = 15
+_DELEGATION_OP_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,159}$")
 
 
 def _artifacts(binding):
@@ -96,7 +103,11 @@ class _ResultUseRead:
 
     def __init__(self, service):
         self.service = service
-        self.limits = effect_runtime_result("collaboration.delegation.result_use_limits", {})
+        self.limits = {
+            "max_operations": _DELEGATION_RESULT_USE_MAX_OPERATIONS,
+            "max_depth": _DELEGATION_RESULT_USE_MAX_DEPTH,
+            "max_seconds": _DELEGATION_RESULT_USE_MAX_SECONDS,
+        }
         self.deadline = time.monotonic() + self.limits["max_seconds"]
         self.nodes = {}
         self.truncated = False
@@ -143,9 +154,101 @@ class _ResultUseRead:
             self.truncated = True
 
     def qualify(self, roots):
-        return effect_runtime_result("collaboration.delegation.result_use", {
-            "roots": roots, "nodes": list(self.nodes.values()), "truncated": self.truncated,
-        })
+        return _qualify_delegation_result_use(roots, list(self.nodes.values()), self.truncated)
+
+
+def _qualify_delegation_result_use(roots: list[dict[str, object]], raw_nodes: list[dict[str, object]], truncated: bool) -> dict[str, object]:
+    def _req(cond: bool, msg: str) -> None:
+        if not cond:
+            raise ValueError(msg)
+
+    def _op(v: object) -> str:
+        _req(isinstance(v, str) and bool(_DELEGATION_OP_ID_RE.match(v)), "valid delegation operation required")
+        return str(v)
+
+    def _ref(v: object) -> str:
+        _req(isinstance(v, str) and 0 < len(v) <= 1024 and not v.startswith("/") and "\\" not in v and ".." not in v.split("/"),
+             "local delegation artifact reference required")
+        return str(v)
+
+    def _ver(v: object) -> str:
+        _req(isinstance(v, str) and bool(BARE_SHA256_PATTERN.match(v)), "delegation version required")
+        return str(v)
+
+    def _parse_inputs(val: object) -> list[dict[str, object]]:
+        _req(isinstance(val, list) and len(val) <= 32, "bounded delegation inputs required")
+        out = []
+        for row in val:
+            _req(isinstance(row, dict) and isinstance(row.get("input_available"), bool), "current input observation required")
+            out.append({
+                "operation_id": _op(row.get("operation_id")), "ref": _ref(row.get("ref")),
+                "sha256": _ver(row.get("sha256")), "input_ref": _ref(row.get("input_ref")),
+                "input_available": row["input_available"],
+            })
+        return out
+
+    parsed_roots = _parse_inputs(roots)
+    _req(isinstance(raw_nodes, list) and len(raw_nodes) <= _DELEGATION_RESULT_USE_MAX_OPERATIONS,
+         "bounded delegation source observations required")
+    nodes: dict[str, dict[str, object]] = {}
+    for row in raw_nodes:
+        _req(isinstance(row, dict), "delegation source observation must be an object")
+        op_id = _op(row.get("operation_id"))
+        _req(op_id not in nodes, "duplicate delegation source observation")
+        arts = row.get("artifacts")
+        _req(isinstance(row.get("accepted"), bool) and isinstance(arts, list) and len(arts) <= 20,
+             "current source acceptance and artifacts required")
+        nodes[op_id] = {
+            "operation_id": op_id, "accepted": row["accepted"],
+            "artifacts": [{"ref": _ref(a.get("ref")), "sha256": _ver(a.get("sha256"))} for a in arts if isinstance(a, dict)],
+            "inputs": _parse_inputs(row.get("inputs")),
+        }
+    checked: set[str] = set()
+    complete: set[str] = set()
+    visiting: set[str] = set()
+
+    def _unavail(reason: str, path: list[str], **extra: object) -> dict[str, object]:
+        return {
+            "state": "unavailable", "reason": reason,
+            **({"blocking_operation_id": path[-1]} if path else {}),
+            "path": path, "checked_operation_count": len(checked), **extra,
+        }
+
+    def _visit(inp: dict[str, object], path: list[str]) -> dict[str, object] | None:
+        if not inp["input_available"]:
+            return _unavail("input_unavailable", path, blocking_input_ref=inp["input_ref"])
+        op_id = str(inp["operation_id"])
+        nxt = [*path, op_id]
+        if len(nxt) > _DELEGATION_RESULT_USE_MAX_DEPTH:
+            return _unavail("verification_budget_exhausted", nxt)
+        if op_id in visiting:
+            return _unavail("dependency_cycle", nxt)
+        source = nodes.get(op_id)
+        if source is None:
+            return _unavail("verification_budget_exhausted" if truncated else "source_unavailable", nxt)
+        checked.add(op_id)
+        if not source["accepted"]:
+            return _unavail("source_unavailable", nxt)
+        if not any(a["ref"] == inp["ref"] and a["sha256"] == inp["sha256"] for a in source["artifacts"]):
+            return _unavail("source_version_changed", nxt)
+        if op_id in complete:
+            return None
+        visiting.add(op_id)
+        for anc in source["inputs"]:
+            fail = _visit(anc, nxt)
+            if fail is not None:
+                return fail
+        visiting.remove(op_id)
+        complete.add(op_id)
+        return None
+
+    for inp in parsed_roots:
+        fail = _visit(inp, [])
+        if fail is not None:
+            return fail
+    if truncated:
+        return _unavail("verification_budget_exhausted", [str(parsed_roots[0]["operation_id"])] if parsed_roots else [])
+    return {"state": "current", "checked_operation_count": len(checked)}
 
 
 def _dependency_observation(service, binding, brief):

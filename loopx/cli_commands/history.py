@@ -36,8 +36,8 @@ _LAZY_HISTORY_EXPORTS = {
     "resolve_runtime_root": ("loopx.paths", "resolve_runtime_root"),
     "validate_goal_id_path_segment": ("loopx.paths", "validate_goal_id_path_segment"),
     "render_trajectory_hygiene_markdown": (
-        "loopx.presentation.renderers.trajectory_hygiene_markdown",
-        "render_trajectory_hygiene_markdown",
+        "loopx.cli_runtime",
+        "render_compact_markdown",
     ),
 }
 

@@ -67,7 +67,7 @@ from .interface_budget import interface_budget_cadence_for_runs
 from .long_task_cadence import build_long_task_cadence_hint
 from .orchestration import compact_orchestration_policy
 from .paths import resolve_runtime_root
-from .control_plane.work_items.task_graph import (
+from .control_plane.work_items.status_contract import (
     build_task_graph_projection as _build_task_graph_projection_read_model,
 )
 from .control_plane.work_items.project_asset import (

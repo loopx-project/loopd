@@ -29,16 +29,6 @@ CASES = [
         ],
         "has_complete_runtime_projection",
     ),
-    (
-        "loopx.control_plane.work_items.action_portfolio",
-        [
-            "loopx.control_plane.effect_runtime",
-            "loopx.control_plane.goals.goal_vision_policy",
-            "loopx.control_plane.todos.contract",
-            "loopx.control_plane.work_items.planning_inventory",
-        ],
-        "build_quota_planning_packet",
-    ),
 ]
 
 
@@ -68,8 +58,6 @@ print(json.dumps({{
 
 def test_runtime_and_portfolio_lazy_getattr_exports_resolve() -> None:
     from loopx.control_plane.runtime import runtime_projection_writer, status_projection_cache
-    from loopx.control_plane.work_items import action_portfolio
 
     assert callable(status_projection_cache.load_registry)
     assert callable(runtime_projection_writer.exclusive_run_index_lock)
-    assert callable(action_portfolio.effect_runtime_result)

@@ -1,27 +1,18 @@
 import {
-  effectIdsMatch,
-  effectProgramFromOrderedSteps,
   interpretQuotaShouldRunPacket,
   interpretTurnResultPacket,
   settlementBindGate,
-  settlementBindReduce,
-  settlementReceipt,
   settlementIdentity,
   executionRequestSubject,
   settlementIdentityPayload,
-  settlementPlanPayload,
-  settlementResultPayload,
-  SETTLEMENT_BINDING_KINDS,
   SETTLEMENT_FAILURE_KINDS,
   SETTLEMENT_STEP_KINDS,
   type JsonObject,
   type SettlementFailure,
   type SettlementFailureKind,
   type SettlementIdentityInput,
-  type SettlementPlan,
   type SettlementReceipt,
   type SettlementResult,
-  type SettlementStep,
   type SettlementStepKind,
 } from "./effect_program.ts";
 
@@ -29,7 +20,6 @@ import { EffectRuntimeRequestError } from "./effect_runtime_errors.ts";
 import type { SqliteRuntimeIdentity } from "./coordination/sqlite_runtime.ts";
 import {
   optionalNonEmptyString as optionalString,
-  requireBoolean,
   requireJsonObject as requiredObject,
   requireNonEmptyString as requiredString,
   requireStringLiteral,
@@ -172,52 +162,6 @@ function settlementResultInput(value: unknown, label: string): SettlementResult 
   };
 }
 
-function settlementStepInput(value: unknown, label: string): SettlementStep {
-  const step = requiredObject(value, label);
-  if (step.conditional !== undefined && step.conditional !== true) {
-    throw new EffectRuntimeRequestError(`${label}.conditional must be true when present`);
-  }
-  return {
-    kind: settlementStepKind(step.kind, `${label}.kind`),
-    owner: requiredString(step.owner, `${label}.owner`),
-    precondition: requiredString(step.precondition, `${label}.precondition`),
-    idempotency_key_ref: requiredString(
-      step.idempotency_key_ref,
-      `${label}.idempotency_key_ref`,
-    ),
-    expected_receipt: requiredString(
-      step.expected_receipt,
-      `${label}.expected_receipt`,
-    ),
-    ...(optionalString(step.command_template, `${label}.command_template`)
-      ? {
-          command_template: optionalString(
-            step.command_template,
-            `${label}.command_template`,
-          )!,
-        }
-      : {}),
-    ...(step.conditional === true ? { conditional: true } : {}),
-    ...(step.command_condition === undefined ? {} : {
-      command_condition: requireStringLiteral(step.command_condition,
-        ["todo_deliverable_complete"] as const, `${label}.command_condition`),
-    }),
-  };
-}
-
-function settlementPlanInput(value: unknown, label: string): SettlementPlan {
-  const plan = requiredObject(value, label);
-  if (!Array.isArray(plan.steps)) {
-    throw new EffectRuntimeRequestError(`${label}.steps must be an array`);
-  }
-  return {
-    identity: settlementIdentity(settlementIdentityInput(plan.identity, `${label}.identity`)),
-    steps: plan.steps.map((step, index) =>
-      settlementStepInput(step, `${label}.steps[${index}]`)
-    ),
-  };
-}
-
 function turnJournalInspectionRequest(
   value: unknown,
 ): TurnJournalInspectionRequest {
@@ -285,7 +229,6 @@ export function createEffectRuntimeHandlers(
       lazyHandler(() => import("./turn_driver/turn_journal.ts"), ({interpretTurnJournal}) => (params) => interpretTurnJournal(turnJournalInspectionRequest(params))),
     ],
     ["host_failure.retry", lazyHandler(() => import("./turn_driver/host_failure.ts"), ({hostFailureRetryRequest}) => hostFailureRetryRequest)],
-    ["host_failure.record", lazyHandler(() => import("./turn_driver/host_failure.ts"), ({hostFailureRecordRequest}) => hostFailureRecordRequest)],
     ["host_failure.observe", lazyHandler(() => import("./turn_driver/host_failure.ts"), ({hostFailureObservationRequest}) => hostFailureObservationRequest)],
     ["turn.controller", lazyHandler(() => import("./turn_driver/loop_controller.ts"), ({controllerRequest}) => controllerRequest)],
     ["turn.codex_role_context", lazyHandler(() => import("./turn_driver/turn_journal.ts"),
@@ -302,7 +245,6 @@ export function createEffectRuntimeHandlers(
     ["turn_journal.find_instance", lazyHandler(() => import("./turn_driver/turn_journal_query.ts"), ({findTurnJournalByInstance}) => findTurnJournalByInstance)],
     ["turn_journal.find_instances", lazyHandler(() => import("./turn_driver/turn_journal_query.ts"), ({findTurnJournalsByInstance}) => findTurnJournalsByInstance)],
     ["turn_journal.observed_capabilities", lazyHandler(() => import("./turn_driver/turn_journal_query.ts"), ({readTurnJournalCapabilities}) => readTurnJournalCapabilities)],
-    ["todo.priority.plan", lazyHandler(() => import("./todos/priority.ts"), ({evaluateTodoPriority}) => evaluateTodoPriority)],
     ["todo.read", lazyHandler(() => import("./todos/read_transport.ts"), ({readTodoRuntime}) => readTodoRuntime)],
     ["todo.authority_head.verify", lazyHandler(() => import("./todos/read_transaction.ts"), ({verifyCanonicalTodoAuthorityWitness}) => verifyCanonicalTodoAuthorityWitness)],
     ["todo.succession.project", lazyHandler(() => import("./todos/succession.ts"), ({projectTodoSuccession}) => projectTodoSuccession)],
@@ -310,21 +252,15 @@ export function createEffectRuntimeHandlers(
     ["projection.envelope.seal", lazyHandler(() => import("./projection_envelope.ts"), ({sealProjectionEnvelope}) => sealProjectionEnvelope)],
     ["todo.global_readiness.project", lazyHandler(() => import("./todos/decision_scope.ts"), ({projectGlobalTodoReadiness}) => projectGlobalTodoReadiness)],
     ["todo.decision_scope.evaluate", lazyHandler(() => import("./todos/decision_scope.ts"), ({evaluateDecisionScope}) => evaluateDecisionScope)],
-    ["todo.user_completion.plan", lazyHandler(() => import("./todos/user_completion.ts"), ({evaluateUserCompletion}) => evaluateUserCompletion)],
     ["agent.capability_gate.evaluate", lazyHandler(() => import("./agents/capability_gate.ts"), ({evaluateCapabilityGate}) => evaluateCapabilityGate)],
-    ["agent.capability_memory", lazyHandler(() => import("./agents/capability_memory.ts"), ({agentCapabilityMemory}) => agentCapabilityMemory)],
     ["agent.supervisor.policy", lazyHandler(() => import("./agents/supervisor_policy.ts"), ({evaluateSupervisorPolicy}) => evaluateSupervisorPolicy)],
     ["runtime.trajectory_hygiene.project", lazyHandler(() => import("./runtime/trajectory_hygiene_policy.ts"), ({evaluateTrajectoryHygienePolicy}) => evaluateTrajectoryHygienePolicy)],
     ["todo.archive.capture_dependencies", lazyHandler(() => Promise.all([import("./todos/archive_capture.ts"), import("./coordination/source_transfer.ts")]), ([{captureArchivedTodoDependencies}, {withCoordinationSourceTransfer}]) => withCoordinationSourceTransfer("todo.archive.capture_dependencies", captureArchivedTodoDependencies))],
-    ["agent.supervisor.plan_append", lazyHandler(() => import("./agents/supervisor_event_append.ts"), ({planSupervisorEventAppend}) => planSupervisorEventAppend)],
     ["agent.management_projection.build", lazyHandler(() => import("./agents/management_projection_policy.ts"), ({projectAgentManagement}) => projectAgentManagement)],
     ["agent.management_projection.goals", lazyHandler(() => import("./agents/management_projection_policy.ts"), ({projectAgentGoals}) => projectAgentGoals)],
     ["agent.management_projection.registered_ids", lazyHandler(() => import("./agents/management_projection_policy.ts"), ({projectRegisteredAgentIds}) => projectRegisteredAgentIds)],
-    ["agent.material_handoff.project_frontier", lazyHandler(() => import("./agents/management_projection_policy.ts"), ({handleProjectMaterialFrontierForHandoff}) => handleProjectMaterialFrontierForHandoff)],
-    ["agent.material_handoff.build_note_v1", lazyHandler(() => import("./agents/management_projection_policy.ts"), ({handleBuildMaterialHandoffNoteV1}) => handleBuildMaterialHandoffNoteV1)],
     ["coordination.source.project", lazyHandler(() => Promise.all([import("./coordination/source_projection.ts"), import("./coordination/source_transfer.ts")]), ([{projectCoordinationSource}, {withCoordinationSourceTransfer}]) => withCoordinationSourceTransfer("coordination.source.project", projectCoordinationSource))],
     ["coordination.source.inspect", lazyHandler(() => Promise.all([import("./coordination/cold_source_inspection.ts"), import("./coordination/source_transfer.ts")]), ([{inspectColdCoordinationSource}, {withCoordinationSourceTransfer}]) => withCoordinationSourceTransfer("coordination.source.inspect", inspectColdCoordinationSource))],
-    ["coordination.source.inspect_storage", lazyHandler(() => Promise.all([import("./coordination/cold_source_inspection.ts"), import("./coordination/source_transfer.ts")]), ([{inspectColdCoordinationStorage}, {withCoordinationSourceTransfer}]) => withCoordinationSourceTransfer("coordination.source.inspect_storage", inspectColdCoordinationStorage))],
     ["todo.creation_scope.plan", lazyHandler(() => import("./todos/creation_scope.ts"), ({planTodoCreationScope}) => planTodoCreationScope)],
     ["todo.authoring_scope.plan", lazyHandler(() => import("./todos/authoring_scope.ts"), ({planTodoAuthoringScope}) => planTodoAuthoringScope)],
     ["todo.contract_diagnostics.evaluate", lazyHandler(() => import("./todos/authoring_scope.ts"), ({evaluateTodoContractDiagnostics}) => evaluateTodoContractDiagnostics)],
@@ -336,7 +272,6 @@ export function createEffectRuntimeHandlers(
     ["todo.resume_condition.evaluate", lazyHandler(() => import("./todos/resume_condition.ts"), ({evaluateTodoResumeConditionsFromSource}) => evaluateTodoResumeConditionsFromSource)],
     ["goal.fallback_disposition.project", lazyHandler(() => import("./goals/goal_frontier/fallback_disposition.ts"), ({projectFallbackDisposition}) => projectFallbackDisposition)],
     ["goal.replan_rules.evaluate", lazyHandler(() => import("./goals/goal_frontier/replan_rules_policy.ts"), ({evaluateGoalFrontierReplanRules}) => evaluateGoalFrontierReplanRules)],
-    ["todo.pr_wait_observation.plan", lazyHandler(() => import("./todos/pr_wait_observation.ts"), ({planPrWaitObservationsFromSource}) => planPrWaitObservationsFromSource)],
     ["todo.resume_planning.project", lazyHandler(() => import("./todos/resume_planning.ts"), ({projectTodoResumePlanning}) => projectTodoResumePlanning)],
     ["todo.quota_planning.project", lazyHandler(
       () => Promise.all([import("./todos/quota_selection.ts"), import("./todos/read_transaction.ts")]),
@@ -385,8 +320,6 @@ export function createEffectRuntimeHandlers(
     ["goal.shared_goal_alignment.read", lazyHandler(() => import("./goals/shared_goal_governance_runtime.ts"), ({readSharedGoalAlignmentRuntime}) => readSharedGoalAlignmentRuntime)],
     ["goal.shared_goal_work_source.read", lazyHandler(() => import("./goals/shared_goal_governance_runtime.ts"), ({readSharedGoalWorkSourceRuntime}) => readSharedGoalWorkSourceRuntime)],
     ["goal.peer_coordination_digest.project", lazyHandler(() => import("./goals/peer_coordination_digest.ts"), ({projectPeerCoordinationDigest}) => projectPeerCoordinationDigest)],
-    ["goal.operator_actions.project", lazyHandler(() => import("./goals/operator_actions.ts"), ({projectGoalOperatorActions}) => projectGoalOperatorActions)],
-    ["goal.activation.migrate", lazyHandler(() => import("./goals/activation_migration.ts"), ({migrateGoalActivationMetadata}) => migrateGoalActivationMetadata)],
     ["goal.amendment.execute", lazyHandler(() => import("./goals/goal_amendment_authority.ts"), ({goalAmendmentLocal}) => goalAmendmentLocal)],
     ["goal.direction.execute", lazyHandler(() => import("./goals/direction_authority.ts"), ({directionLocal}) => directionLocal)],
     ["goal.amendment_proposal.admit", lazyHandler(() => import("./goals/goal_amendment_proposal.ts"), ({admitGoalAmendmentProposal}) => admitGoalAmendmentProposal)],
@@ -403,9 +336,6 @@ export function createEffectRuntimeHandlers(
     ["goal.first_party_host_runtime.decide", lazyHandler(() => import("./goals/first_party_host_runtime.ts"), ({decideFirstPartyHostRuntime}) => decideFirstPartyHostRuntime)],
     ["goal.chat_session.lifecycle.decide", lazyHandler(() => import("./goals/chat_session_lifecycle.ts"), ({decideChatSessionLifecycle}) => decideChatSessionLifecycle)],
     ["goal.task.validation_plan", lazyHandler(() => import("./goals/task_validation_plan.ts"), ({canonicalTaskValidationPlan}) => canonicalTaskValidationPlan)],
-    ["goal.task.creation_selection", lazyHandler(() => import("./goals/task_validation_plan.ts"), ({originalCreationTaskSelection}) => originalCreationTaskSelection)],
-    ["goal.creation.execution_request.prepare", lazyHandler(() => import("./goals/creation_execution.ts"), ({prepareGoalCreationExecutionRequest}) => prepareGoalCreationExecutionRequest)],
-    ["goal.creation.execution_request", lazyHandler(() => import("./goals/creation_execution.ts"), ({projectGoalCreationExecutionRequest}) => projectGoalCreationExecutionRequest)],
     ["goals.goal_channel_projection.policy", lazyHandler(() => import("./goals/goal_channel_projection_policy.ts"), ({evaluateGoalChannelProjectionPolicy}) => evaluateGoalChannelProjectionPolicy)],
     ["status.diagnose_projection.project", lazyHandler(() => import("./status/diagnose_projection_policy.ts"), ({evaluateDiagnoseProjectionPolicy}) => evaluateDiagnoseProjectionPolicy)],
     ["goal.acceptance.oracle.plan", lazyHandler(() => import("./goals/acceptance_oracle.ts"), ({planAcceptanceOracle}) => planAcceptanceOracle)],
@@ -456,8 +386,6 @@ export function createEffectRuntimeHandlers(
     ["quota.turn_envelope.evaluate", lazyHandler(() => import("./quota/turn_envelope.ts"), ({evaluateTurnEnvelope}) => evaluateTurnEnvelope)],
     ["quota.heartbeat_guidance.build", lazyHandler(() => import("./quota/heartbeat_guidance_policy.ts"), ({buildHeartbeatRecommendationPolicy}) => buildHeartbeatRecommendationPolicy)],
     ["quota.heartbeat_guidance.action_selection_recovery", lazyHandler(() => import("./quota/heartbeat_guidance_policy.ts"), ({buildActionSelectionRecoveryRecommendationPolicy}) => buildActionSelectionRecoveryRecommendationPolicy)],
-    ["quota.cooldown", lazyHandler(() => import("./quota/run_decision.ts"), ({quotaCooldownSeconds}) =>
-      params => quotaCooldownSeconds(params, typeof params.quota_attempt === "number" ? params.quota_attempt : 1))],
     ["quota.run_decision", lazyHandler(() => import("./quota/run_decision.ts"), ({admitQuotaRunDecision}) => admitQuotaRunDecision)],
     ["quota.workspace_guard_stall.evaluate", lazyHandler(() => import("./quota/workspace_guard_stall.ts"), ({evaluateWorkspaceGuardStall}) => evaluateWorkspaceGuardStall)],
     ["quota.scoped_override.project", lazyHandler(() => import("./quota/scoped_override.ts"), ({projectScopedOverride}) => projectScopedOverride)],
@@ -516,7 +444,6 @@ export function createEffectRuntimeHandlers(
       "coordination.local_authority.legacy_write_check",
       lazyHandler(() => import("./coordination/legacy_writer_fence.ts"), ({checkLegacyCoordinationWriteAllowed}) => checkLegacyCoordinationWriteAllowed),
     ],
-    ["handoff.review_batch.policy", lazyHandler(() => import("./handoff/review_batch_policy.ts"), ({evaluateReviewBatchPolicy}) => evaluateReviewBatchPolicy)],
     ["task_lease.write_scopes.overlap", lazyHandler(() => import("./work_items/task_lease_acquire_decision.ts"), ({evaluateTaskLeaseWriteScopesOverlap}) => evaluateTaskLeaseWriteScopesOverlap)],
     ["quota.task_orchestration.admit", lazyHandler(() => import("./quota/adaptive_children.ts"), ({admitAdaptiveChildren}) => admitAdaptiveChildren)],
     ["quota.write_scope_coverage", lazyHandler(() => import("./work_items/task_lease_acquire_decision.ts"), ({evaluateWriteScopeCoverage}) => evaluateWriteScopeCoverage)],
@@ -524,37 +451,16 @@ export function createEffectRuntimeHandlers(
     ["quota.selected_todo.project", lazyHandler(() => import("./quota/selected_todo_projection_policy.ts"), ({evaluateSelectedTodoProjectionPolicy}) => evaluateSelectedTodoProjectionPolicy)],
     ["quota.stall_repair.evaluate", lazyHandler(() => import("./quota/stall_repair_policy.ts"), ({evaluateQuotaStallRepairPolicy}) => evaluateQuotaStallRepairPolicy)],
     ["presentation.global_risks.project", lazyHandler(() => import("./presentation/global_risk_read.ts"), ({projectGlobalRisks}) => projectGlobalRisks)],
-    ["presentation.decision_notice.project", lazyHandler(() => import("./presentation/decision_notice.ts"), ({projectDecisionNotice}) => projectDecisionNotice)],
-    ["presentation.decision_notice.validate_references", lazyHandler(() => import("./presentation/decision_notice.ts"), ({validateDecisionNoticeReferences}) => validateDecisionNoticeReferences)],
     ["presentation.global_summary.project", lazyHandler(() => import("./presentation/global_manager_read.ts"), ({projectGlobalSummary}) => projectGlobalSummary)],
     ["presentation.global_gates.project", lazyHandler(() => import("./presentation/global_manager_read.ts"), ({projectGlobalGates}) => projectGlobalGates)],
-    ["presentation.goal_attention.project", lazyHandler(() => import("./presentation/goal_attention.ts"), ({projectGoalAttention}) => projectGoalAttention)],
-    ["presentation.goal_attention.bound", lazyHandler(() => import("./presentation/goal_attention.ts"), ({boundGoalAttention}) => boundGoalAttention)],
-    ["presentation.goal_attention.reconcile", lazyHandler(() => import("./presentation/goal_attention.ts"), ({reconcileGoalAttention}) => reconcileGoalAttention)],
-    ["operation.agent_executor.normalize", lazyHandler(() => import("./work_items/operation_agent_handoff.ts"), ({normalizeAgentOperationExecutor}) => normalizeAgentOperationExecutor)],
-    ["operation.source_route.resolve", lazyHandler(() => import("./work_items/operation_agent_handoff.ts"), ({resolveOperationSourceRoute}) => resolveOperationSourceRoute)],
     ["operation.managed_binding.current", lazyHandler(() => import("./work_items/operation_agent_handoff.ts"), ({managedOperationBindingCurrent}) => managedOperationBindingCurrent)],
     ["operation.managed_transport.project", lazyHandler(() => import("./work_items/operation_agent_handoff.ts"), ({projectManagedOperationTransport}) => projectManagedOperationTransport)],
-    ["operation.agent_handoff.actor", lazyHandler(() => import("./work_items/operation_agent_handoff.ts"), ({deriveAgentOperationActor}) => deriveAgentOperationActor)],
     ["operation.agent_handoff.plan", lazyHandler(() => import("./work_items/operation_agent_handoff.ts"), ({planAgentOperationHandoff}) => planAgentOperationHandoff)],
     ["operation.agent_handoff.inbox", lazyHandler(() => import("./work_items/operation_agent_handoff.ts"), ({projectAgentOperationInbox}) => projectAgentOperationInbox)],
     ["scheduler.monitor_batch.replay", lazyHandler(() => import("./scheduler/monitor_batch.ts"), ({replayLegacyMonitorBatch}) => replayLegacyMonitorBatch)],
     ["scheduler.monitor_target.select", lazyHandler(() => import("./scheduler/monitor_successor.ts"), ({selectMonitorTodoRequest}) => selectMonitorTodoRequest)],
-    ["capabilities.change_scope_budget.assess", lazyHandler(() => import("./capabilities/change_scope_budget.ts"), ({assessChangeScopeBudget}) => assessChangeScopeBudget)],
-    ["capabilities.change_quality.validation_gate", lazyHandler(() => import("./capabilities/change_quality_validation.ts"), ({qualifyChangeQualityValidation}) => qualifyChangeQualityValidation)],
     ["coordination.runtime_shadow.outbox_read", lazyHandler(() => import("./coordination/local_authority_shadow.ts"), ({readLocalAuthorityShadow}) => readLocalAuthorityShadow)],
-    ["coordination.runtime_shadow.drain", lazyHandler(() => import("./coordination/shadow_drain.ts"), ({drainShadowOutbox}) => drainShadowOutbox)],
     ["coordination.cold_source.import", lazyHandler(() => Promise.all([import("./coordination/cold_source_import.ts"), import("./coordination/source_transfer.ts")]), ([{executeColdSourceImport}, {withCoordinationSourceTransfer}]) => withCoordinationSourceTransfer("coordination.cold_source.import", executeColdSourceImport))],
-    [
-      "effect.program_from_ordered_steps",
-      (params) => effectProgramFromOrderedSteps(
-        Array.isArray(params.ordered_steps) ? params.ordered_steps : [],
-        typeof params.execution_mode === "string" ? params.execution_mode : null,
-        Object.hasOwn(params, "include_raw")
-          ? requireBoolean(params.include_raw, "include_raw")
-          : true,
-      ),
-    ],
     [
       "effect.interpret_quota",
       (params) => interpretQuotaShouldRunPacket(
@@ -568,33 +474,6 @@ export function createEffectRuntimeHandlers(
         asObject(params.packet),
         asObject(params.identity),
       ),
-    ],
-    [
-      "governed_capability.validate_result",
-      lazyHandler(() => import("./governed_capability.ts"), ({validateGovernedCapabilityResult}) => (params) => validateGovernedCapabilityResult({
-        value: params.value,
-        invocation_id: requiredString(params.invocation_id, "invocation_id"),
-        effect_id: requiredString(params.effect_id, "effect_id"),
-        result_schema: requiredString(params.result_schema, "result_schema"),
-        effect_class: requiredString(params.effect_class, "effect_class"),
-        transition_contract: params.transition_contract,
-      })),
-    ],
-    [
-      "governed_capability.validate_settlement_callback",
-      lazyHandler(() => import("./governed_capability.ts"), ({validateGovernedCapabilitySettlementCallback}) => (params) => validateGovernedCapabilitySettlementCallback({
-        payload: params.payload,
-        effect_id: requiredString(params.effect_id, "effect_id"),
-        effect_receipt_digest: requiredString(
-          params.effect_receipt_digest,
-          "effect_receipt_digest",
-        ),
-        require_receipt_digest: params.require_receipt_digest === true,
-      })),
-    ],
-    [
-      "quota.peer_orchestration.project",
-      lazyHandler(() => import("./quota/peer_orchestration.ts"), ({projectPeerOrchestration}) => (params) => projectPeerOrchestration(params)),
     ],
     [
       "capability_hook.agent_context.describe",
@@ -653,71 +532,24 @@ export function createEffectRuntimeHandlers(
     ["collaboration.delegation.turn_context", lazyHandler(() => import("./collaboration/delegation.ts"), ({delegationTurnWorkContext}) => delegationTurnWorkContext)],
     ["turn.selection.rejection", lazyHandler(() => import("./turn_driver/selection_rejection.ts"), ({projectTurnSelectionRejection}) => projectTurnSelectionRejection)],
     ["collaboration.delegation.preflight", lazyHandler(() => import("./collaboration/delegation.ts"), ({delegationPreflight}) => delegationPreflight)],
-    ["collaboration.delegation.lane_readiness", lazyHandler(() => import("./collaboration/delegation.ts"), ({delegationLaneReadiness}) => delegationLaneReadiness)],
     ["collaboration.delegation.validation_plan", lazyHandler(() => import("./collaboration/delegation.ts"), ({delegationValidationPlan}) => delegationValidationPlan)],
     ["collaboration.delegation.validation_failure", lazyHandler(() => import("./collaboration/delegation.ts"), ({delegationValidationFailure}) => delegationValidationFailure)],
     ["collaboration.delegation.checked_artifacts", lazyHandler(() => import("./collaboration/delegation.ts"), ({delegationCheckedArtifacts}) => delegationCheckedArtifacts)],
     ["collaboration.delegation.inventory_query", lazyHandler(() => import("./collaboration/delegation.ts"), ({delegationInventoryQuery}) => delegationInventoryQuery)],
     ["collaboration.delegation.inventory_page", lazyHandler(() => import("./collaboration/delegation.ts"), ({delegationInventoryPage}) => delegationInventoryPage)],
-    ["collaboration.goal_draft", lazyHandler(() => import("./collaboration/goal_draft.ts"), ({admitGoalDraft}) => (params) => ({draft: admitGoalDraft(params)}))],
-    ["collaboration.conversation.trigger", lazyHandler(() => import("./collaboration/conversation_trigger.ts"), ({resolveConversationTrigger}) => resolveConversationTrigger)],
-    ["collaboration.conversation.bot_loop_guard", lazyHandler(() => import("./collaboration/conversation_trigger.ts"), ({evaluateConversationBotLoopGuard}) => evaluateConversationBotLoopGuard)],
     ["collaboration.conversation.scope", lazyHandler(() => import("./collaboration/conversation_scope.ts"), ({resolveConversationScope}) => resolveConversationScope)],
-    ["collaboration.project.context", lazyHandler(() => import("./collaboration/project_conversation.ts"), ({resolveProjectConversation}) => resolveProjectConversation)],
     ["status.agent_lane_projection.compact", lazyHandler(() => import("./status/agent_lane_projection_policy.ts"), ({compactAgentLaneStatusPayload}) => compactAgentLaneStatusPayload)],
     ["status.agent_lane_projection.members", lazyHandler(() => import("./status/agent_lane_projection_policy.ts"), ({projectAgentLaneMembers}) => projectAgentLaneMembers)],
-    ["collaboration.project.recipient", lazyHandler(() => import("./collaboration/project_conversation.ts"), ({resolveOriginalConversationRecipient}) => resolveOriginalConversationRecipient)],
-    ["collaboration.project.response_schema", lazyHandler(() => import("./collaboration/project_conversation.ts"), ({originalConversationResponseSchema}) => originalConversationResponseSchema)],
     ["collaboration.project.return_route", lazyHandler(() => import("./collaboration/semantic_request.ts"), ({verifyOriginalConversationReturnRoute}) => verifyOriginalConversationReturnRoute)],
-    ["collaboration.project.request", lazyHandler(() => import("./collaboration/project_conversation.ts"), ({planOriginalConversationRequest}) => planOriginalConversationRequest)],
-    ["collaboration.project.continuation", lazyHandler(() => import("./collaboration/project_conversation.ts"), ({planOriginalConversationContinuation}) => planOriginalConversationContinuation)],
-    ["collaboration.source.original_conversation_grant", lazyHandler(() => import("./collaboration/source_grants.ts"), ({configureOriginalConversationGrant}) => configureOriginalConversationGrant)],
-    ["collaboration.source.original_conversation_access", lazyHandler(() => import("./collaboration/source_grants.ts"), ({requireOriginalConversationGrant}) => requireOriginalConversationGrant)],
-    ["collaboration.source.original_conversation_grants", lazyHandler(() => import("./collaboration/source_grants.ts"), ({inspectOriginalConversationGrants}) => inspectOriginalConversationGrants)],
     ["collaboration.project.session_identity", lazyHandler(() => import("./collaboration/conversation_scope.ts"), ({projectConversationIdentity}) => projectConversationIdentity)],
-    ["collaboration.steward.session_identity", lazyHandler(() => import("./collaboration/conversation_scope.ts"), ({stewardConversationIdentity}) => stewardConversationIdentity)],
-    ["collaboration.steward.memory_policy", lazyHandler(() => import("./collaboration/steward_memory.ts"), ({planStewardMemoryTurn}) => planStewardMemoryTurn)],
-    ["collaboration.steward.memory_followup_policy", lazyHandler(() => import("./collaboration/steward_memory.ts"), ({planStewardFollowupOwnerPreferences}) => planStewardFollowupOwnerPreferences)],
-    ["collaboration.steward.memory_preferences", lazyHandler(() => import("./collaboration/steward_memory.ts"), ({normalizeStewardMemoryPreferences}) => (params) => ({preferences: normalizeStewardMemoryPreferences(params?.memory_preferences)}))],
-    ["collaboration.steward.command", lazyHandler(() => import("./collaboration/conversation_binding.ts"), ({stewardCommand}) => stewardCommand)],
-    ["collaboration.steward.authorize_creation", lazyHandler(() => import("./collaboration/conversation_binding.ts"), ({authorizeStewardCreation}) => authorizeStewardCreation)],
-    ["collaboration.steward.managed_mode.plan", lazyHandler(() => import("./collaboration/steward_managed_mode.ts"), ({planStewardManagedMode}) => planStewardManagedMode)],
-    ["collaboration.steward.managed_mode.executor", lazyHandler(() => import("./collaboration/steward_managed_mode.ts"), ({observeStewardNativeExecutor}) => observeStewardNativeExecutor)],
-    ["collaboration.steward.managed_turn.admit", lazyHandler(() => import("./collaboration/steward_managed_mode.ts"), ({admitStewardManagedTurn}) => admitStewardManagedTurn)],
-    ["collaboration.session.managed_turn.admit", lazyHandler(() => import("./collaboration/managed_session_admission.ts"), ({admitManagedSessionTurn}) => admitManagedSessionTurn)],
-    ["collaboration.session.managed_turn.sandbox_policy", lazyHandler(() => import("./collaboration/managed_session_admission.ts"), ({canonicalNativeTaskSandboxPolicy}) => canonicalNativeTaskSandboxPolicy)],
-    ["collaboration.session.managed_identity", lazyHandler(() => import("./collaboration/managed_session_admission.ts"), ({admitManagedSessionIdentity}) => admitManagedSessionIdentity)],
-    ["collaboration.steward.monitor.plan", lazyHandler(() => import("./collaboration/steward_managed_mode.ts"), ({planStewardMonitor}) => planStewardMonitor)],
-    ["collaboration.steward.monitor.presets.project", lazyHandler(() => import("./collaboration/steward_monitor_presets.ts"), ({projectStewardMonitorPresets}) => projectStewardMonitorPresets)],
-    ["collaboration.steward.report.plan", lazyHandler(() => import("./collaboration/steward_reports.ts"), ({planStewardReport}) => planStewardReport)],
-    ["collaboration.steward.monitor.observation", lazyHandler(() => import("./collaboration/steward_managed_mode.ts"), ({observeStewardPortfolio}) => observeStewardPortfolio)],
-    ["collaboration.steward.monitor.signal_observation", lazyHandler(() => import("./collaboration/steward_signal_monitor.ts"), ({observeStewardSignalMonitor}) => observeStewardSignalMonitor)],
-    ["collaboration.steward.monitor.signal_scope.normalize", lazyHandler(() => import("./collaboration/steward_signal_monitor.ts"), ({normalizeStewardSignalMonitorScope}) => (params) => ({signal_scope: normalizeStewardSignalMonitorScope(params?.signal_scope)}))],
-    ["collaboration.session.monitor.observation", lazyHandler(() => import("./collaboration/managed_session_admission.ts"), ({observeManagedWork}) => observeManagedWork)],
-    ["collaboration.conversation.binding", lazyHandler(() => import("./collaboration/conversation_binding.ts"), ({planConversationBinding}) => planConversationBinding)],
-    ["collaboration.conversation.bound_context", lazyHandler(() => import("./collaboration/conversation_binding.ts"), ({resolveBoundConversation}) => resolveBoundConversation)],
-    ["collaboration.conversation.local_sessions", lazyHandler(() => import("./collaboration/conversation_binding.ts"), ({listLocalBoundSessions}) => listLocalBoundSessions)],
-    ["collaboration.conversation.request", lazyHandler(() => import("./collaboration/conversation_binding.ts"), ({planBoundConversationRequest}) => planBoundConversationRequest)],
-    ["collaboration.conversation.agent_target", lazyHandler(() => import("./collaboration/conversation_binding.ts"), ({resolveConversationAgentTarget}) => resolveConversationAgentTarget)],
-    ["collaboration.conversation.external_request_lifecycle", lazyHandler(() => import("./collaboration/external_request_lifecycle.ts"), ({evaluateExternalRequestLifecycle}) => evaluateExternalRequestLifecycle)],
-    ["collaboration.peer.context_access", lazyHandler(() => import("./collaboration/peer_context.ts"), ({requirePeerContextAccess}) => requirePeerContextAccess)],
     ["collaboration.source.context_authority", lazyHandler(() => import("./collaboration/source_grants.ts"), ({resolveSourceContextAuthority}) => resolveSourceContextAuthority)],
     ["collaboration.source.ingress", lazyHandler(() => import("./collaboration/source_grants.ts"), ({validateSourceIngress}) => validateSourceIngress)],
     ["collaboration.source.execution_bindings", lazyHandler(() => import("./collaboration/source_grants.ts"), ({sourceExecutionBindings}) => sourceExecutionBindings)],
-    ["collaboration.source.configure_recipient", lazyHandler(() => import("./collaboration/source_grants.ts"), ({configureSourceRecipient}) => configureSourceRecipient)],
-    ["collaboration.source.configure_scope", lazyHandler(() => import("./collaboration/source_grants.ts"), ({configureSourceScope}) => configureSourceScope)],
-    ["collaboration.source.revoke_conversation", lazyHandler(() => import("./collaboration/source_grants.ts"), ({revokeConversationSources}) => revokeConversationSources)],
-    ["collaboration.source.evidence_goals", lazyHandler(() => import("./collaboration/source_grants.ts"), ({resolveSourceEvidenceGoals}) => resolveSourceEvidenceGoals)],
-    ["collaboration.source.configure_evidence_scope", lazyHandler(() => import("./collaboration/source_grants.ts"), ({configureSourceEvidenceScope}) => configureSourceEvidenceScope)],
-    ["collaboration.conversation.reply_context", lazyHandler(() => import("./collaboration/conversation_reply_context.ts"), ({projectConversationReplyContext}) => projectConversationReplyContext)],
     ["collaboration.delegation.observe", lazyHandler(() => import("./collaboration/delegation.ts"), ({transitionDelegationObservation}) => transitionDelegationObservation)],
     ["collaboration.delegation.observe_wake", lazyHandler(() => import("./collaboration/delegation.ts"), ({decideDelegationWakeObservation}) => decideDelegationWakeObservation)],
     ["collaboration.delegation.recover_validated_settlement", lazyHandler(() => import("./collaboration/delegation.ts"), ({recoverValidatedDelegationSettlement}) => recoverValidatedDelegationSettlement)],
     ["collaboration.delegation.stop", lazyHandler(() => import("./collaboration/delegation.ts"), ({decideDelegationStop}) => decideDelegationStop)],
-    ["turn.task_validation_failure", lazyHandler(() => import("./turn_driver/task_validation_failure.ts"), ({taskValidationFailure}) => taskValidationFailure)],
     ["collaboration.delegation.revalidated", lazyHandler(() => import("./collaboration/delegation.ts"), ({recoverRevalidatedDelegation}) => recoverRevalidatedDelegation)],
-    ["collaboration.delegation.result_use_limits", lazyHandler(() => import("./collaboration/delegation_result_use.ts"), ({delegationResultUseLimits}) => delegationResultUseLimits)],
-    ["collaboration.delegation.result_use", lazyHandler(() => import("./collaboration/delegation_result_use.ts"), ({qualifyDelegationResultUse}) => qualifyDelegationResultUse)],
     ["progress_review.evidence_scope", lazyHandler(() => import("./work_items/progress_review_evidence.ts"), ({progressReviewEvidenceScope}) => progressReviewEvidenceScope)],
     ["progress_review.context.qualify", lazyHandler(() => import("./work_items/progress_review_evidence.ts"), ({qualifyProgressReviewContext}) => qualifyProgressReviewContext)],
     ["progress_review.criterion_basis", lazyHandler(() => import("./work_items/progress_review_evidence.ts"), ({progressReviewCriterionBasis}) => progressReviewCriterionBasis)],
@@ -735,20 +567,15 @@ export function createEffectRuntimeHandlers(
     ["collaboration.request.amendment_readback", lazyHandler(() => import("./collaboration/request_control.ts"), ({requestAmendmentReadback}) => requestAmendmentReadback)],
     ["goal.amendment.request_receipt", lazyHandler(() => import("./goals/goal_amendment_authority.ts"), ({projectRequestAmendmentReceipt}) => projectRequestAmendmentReceipt)],
     ["goal.vision_packet.compact", lazyHandler(() => import("./goals/goal_vision_packet_policy.ts"), ({evaluateGoalVisionPacketCompact}) => evaluateGoalVisionPacketCompact)],
-    ["collaboration.inbox.attention", lazyHandler(() => import("./collaboration/inbox_attention.ts"), ({planInboxAttention}) => planInboxAttention)],
     ["collaboration.inbox.read", lazyHandler(() => import("./collaboration/inbox_read.ts"), ({readCollaborationInbox}) => readCollaborationInbox)],
     ["multi_subagent.native_result_inbox", lazyHandler(() => import("./capabilities/native_child_result_inbox.ts"), ({nativeChildResultInbox}) => nativeChildResultInbox)],
-    ["collaboration.result.plan_receiver_actions", lazyHandler(() => import("./collaboration/result_publication.ts"), ({planReceiverActions}) => planReceiverActions)],
     ["collaboration.result.plan_publication", lazyHandler(() => import("./collaboration/result_publication.ts"), ({planCollaborationResult}) => planCollaborationResult)],
-    ["collaboration.result.task_checked_outputs", lazyHandler(() => import("./collaboration/checked_output.ts"), ({taskCheckedOutputs}) => taskCheckedOutputs)],
-    ["collaboration.result.attachment_refs", lazyHandler(() => import("./collaboration/result_publication.ts"), ({resultAttachmentRefs}) => resultAttachmentRefs)],
     ["collaboration.peer_host_route.select", lazyHandler(() => import("./collaboration/peer_route_selection.ts"), ({selectObservedPeerHostRoute}) => selectObservedPeerHostRoute)],
     ["collaboration.peer_host_route.managed_sessions", lazyHandler(() => import("./collaboration/peer_route_selection.ts"), ({evaluateManagedRuntimePeerSessions}) => evaluateManagedRuntimePeerSessions)],
     ["collaboration.session_fabric.project_ssh_host_catalog", lazyHandler(() => import("./collaboration/session_quota_fabric.ts"), ({projectSshHostCatalogRequest}) => projectSshHostCatalogRequest)],
     ["collaboration.session_fabric.evaluate_governed_session_handover", lazyHandler(() => import("./collaboration/session_quota_fabric.ts"), ({evaluateGovernedSessionHandover}) => evaluateGovernedSessionHandover)],
     ["runtime.background.project", lazyHandler(() => import("./runtime/background_services.ts"), ({projectBackgroundServices}) => projectBackgroundServices)],
     ["runtime.execution_identity.codex", lazyHandler(() => import("./runtime/execution_identity.ts"), ({readCodexExecutionIdentity}) => readCodexExecutionIdentity)],
-    ["runtime.execution_identity.match", lazyHandler(() => import("./runtime/execution_identity.ts"), ({matchExecutionDeclaration}) => matchExecutionDeclaration)],
     ["runtime.run_compaction.project", lazyHandler(() => import("./runtime/run_compaction_policy.ts"), ({evaluateRunCompactionPolicy}) => evaluateRunCompactionPolicy)],
     ["runtime.codex_heartbeat_interrupt.observe", lazyHandler(() => import("./runtime/codex_turn_interrupt.ts"), ({readCodexHeartbeatInterruptObservation}) => readCodexHeartbeatInterruptObservation)],
     [
@@ -756,17 +583,7 @@ export function createEffectRuntimeHandlers(
       lazyHandler(() => import("./collaboration/goal_instance_lifecycle.ts"), ({decideCollaborationLifecycle}) => (params) => decideCollaborationLifecycle(params)),
     ],
     ["collaboration.goal_instance.inspect_original_requests", lazyHandler(() => import("./collaboration/goal_instance_lifecycle.ts"), ({inspectOriginalRequestBatch}) => inspectOriginalRequestBatch)],
-    ["performance_diagnosis.plan", lazyHandler(() => import("./capabilities/performance_diagnosis.ts"), ({planPerformanceDiagnosis}) => planPerformanceDiagnosis)],
-    ["performance_diagnosis.inspect", lazyHandler(() => import("./capabilities/performance_diagnosis.ts"), ({summarizePerformanceProfile}) => summarizePerformanceProfile)],
     ["manager.return_delivery.enroll", lazyHandler(() => import("./collaboration/return_recovery.ts"), ({enrollReturnWitness}) => enrollReturnWitness)],
-    [
-      "manager.return_delivery.transact",
-      lazyHandler(() => import("./collaboration/return_delivery.ts"), ({transactManagerReturnDelivery}) => transactManagerReturnDelivery),
-    ],
-    [
-      "manager.return_delivery.classify_verification",
-      lazyHandler(() => import("./collaboration/return_delivery.ts"), ({classifyManagerReturnVerification}) => (params) => classifyManagerReturnVerification(params.outcome)),
-    ],
     [
       "settlement.identity",
       (params) => settlementIdentity(settlementIdentityInput(params)),
@@ -781,79 +598,18 @@ export function createEffectRuntimeHandlers(
       },
     ],
     [
-      "settlement.effect_ids_match",
-      (params) => effectIdsMatch(
-        typeof params.committed_effect_id === "string"
-          ? params.committed_effect_id
-          : null,
-        requiredString(params.expected_effect_id, "expected_effect_id"),
-      ),
-    ],
-    [
       "settlement.open_todo_semantic_checkpoint",
       lazyHandler(() => import("./goals/vision_checkpoint.ts"), ({qualifiesOpenTodoSemanticCheckpoint}) => (params) =>
         qualifiesOpenTodoSemanticCheckpoint(params.writeback, settlementIdentity(settlementIdentityInput(params.identity)))),
     ],
     [
-      "settlement.receipt_bound_monitor_phase",
-      lazyHandler(() => import("./quota/settlement_phase.ts"), ({receiptBoundMonitorPhase}) => (params) => receiptBoundMonitorPhase({
-        poll_present: params.poll_present === true,
-        material_change: params.material_change === true,
-        durable_writeback_present: params.durable_writeback_present === true,
-        quota_spend_present: params.quota_spend_present === true,
-      })),
-    ],
-    [
-      "settlement.receipt_bound_replay_phase",
-      lazyHandler(() => import("./quota/settlement_phase.ts"), ({receiptBoundReplayPhase}) => (params) => receiptBoundReplayPhase({
-        binding_kind: params.binding_kind === undefined
-          ? undefined
-          : requireStringLiteral(
-            params.binding_kind,
-            SETTLEMENT_BINDING_KINDS,
-            "binding_kind",
-            "binding_kind has an unsupported settlement binding kind",
-          ),
-        writeback_completes_binding:
-          params.writeback_completes_binding === true,
-        completion_receipt_present: params.completion_receipt_present === true,
-        durable_writeback_present: params.durable_writeback_present === true,
-        quota_spend_present: params.quota_spend_present === true,
-      })),
-    ],
-    [
-      "settlement.receipt",
-      (params) => settlementReceipt(
-        settlementIdentityInput(params.identity),
-        settlementStepKind(params.step_kind, "step_kind"),
-        typeof params.source_ref === "string" ? params.source_ref : undefined,
-      ),
-    ],
-    [
       "settlement.bind_gate",
       (params) => settlementBindGate(settlementResultInput(params.result, "result")),
-    ],
-    [
-      "settlement.bind_reduce",
-      (params) => settlementBindReduce(
-        settlementResultInput(params.current, "current"),
-        settlementResultInput(params.next, "next"),
-      ),
-    ],
-    [
-      "settlement.plan_payload",
-      (params) => settlementPlanPayload(settlementPlanInput(params.plan, "plan")),
     ],
     ["settlement.turn_scoped_cli_plan", lazyHandler(() => import("./quota/settlement_plan.ts"),
       ({turnScopedCliSettlementPlanPayload}) => turnScopedCliSettlementPlanPayload)],
     ["work_item.external_progress_review.evaluate", lazyHandler(() => import("./work_items/external_progress_review_policy.ts"),
       ({evaluateExternalProgressReview}) => evaluateExternalProgressReview)],
-    [
-      "settlement.result_payload",
-      (params) => settlementResultPayload(
-        settlementResultInput(params.result, "result"),
-      ),
-    ],
 
     ["turn.settlement.reduce", lazyHandler(() => import("./turn_driver/settlement.ts"), ({reduceTurnSettlementTransaction}) => reduceTurnSettlementTransaction)],
     ["turn.host_todo_completion.evaluate", lazyHandler(() => import("./turn_driver/host_todo_completion.ts"), ({evaluateHostTodoCompletion}) => evaluateHostTodoCompletion)],

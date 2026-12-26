@@ -1,0 +1,17 @@
+{
+  "name": "loopd",
+  "version": "0.1.0",
+  "description": "Single-runtime long-horizon agent control-plane daemon over Unix Domain Socket",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/server/daemon.js",
+    "test": "node --experimental-strip-types --test test/*.test.ts"
+  }
+}

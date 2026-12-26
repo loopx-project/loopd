@@ -17,7 +17,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timedelta, timezone
 
 from ..runtime.time import parse_timestamp
-from ..coordination.coordination_state_contract import (
+from ..coordination.configuration import (
     TODO_CANONICAL_READ_RECORD_FIELDS,
     TODO_CANONICAL_REQUIRED_READ_FIELDS,
     TODO_DOMAIN_ITEM_SCHEMA_VERSION,

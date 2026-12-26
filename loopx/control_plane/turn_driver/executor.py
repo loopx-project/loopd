@@ -136,7 +136,7 @@ from .post_settlement import PostSettlement, recover_post_settlement, run_post_s
 from ..capability_hooks import capability_result_fields, project_turn_context
 from ..reward_memory import reward_memory_automation_enabled
 from .session_recovery import HostResultWithStoredSession, SessionBindingResolver, build_host_recovery_record
-from .settlement import (
+from ..settlement_driver import (
     SourceJournalPersist,
     TurnEffectResolver,
     TurnSettlementEffectAdmission,

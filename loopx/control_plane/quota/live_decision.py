@@ -17,7 +17,7 @@ from ..scheduler.execution_context import SchedulerExecutionContextResolution
 from ..scheduler.scheduler_hint import build_scheduler_hint
 from ..scheduler.state import load_app_automation_scheduler_state
 from ..todos.contract import normalize_todo_id
-from ..work_items.action_portfolio import reconcile_retained_action_selection
+from ..work_items.action_selection_contract import reconcile_retained_action_selection
 from ..work_items.autonomous_replan_obligation import (
     replan_obligation_id_from_packet,
 )

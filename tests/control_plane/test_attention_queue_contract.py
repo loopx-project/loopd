@@ -691,16 +691,11 @@ def test_build_attention_queue_unavailable_sources_and_malformed_inputs(
             context=ctx,
         )
 
-    monkeypatch.setattr(
-        aq,
-        "effect_runtime_result",
-        lambda op, payload: {"item": "not-a-dict", "warning": None},
-    )
     bad_warning_ctx = _build_context(
         _FakeRecorder(),
         goal_items={
             "g1": _attention_item(
-                goal_id="g1",
+                goal_id="",
                 status="ready",
                 waiting_on="codex",
                 severity="low",
@@ -713,20 +708,7 @@ def test_build_attention_queue_unavailable_sources_and_malformed_inputs(
         bad_warning_ctx,
         active_state_projection_warning=lambda goal, run: {"code": "stale"},
     )
-    with pytest.raises(TypeError, match="item must be a dict"):
-        aq.build_attention_queue(
-            contract={"ok": True},
-            history={"goals": [{"id": "g1", "registry_member": False}]},
-            global_registry={"findings": []},
-            context=bad_warning_ctx,
-        )
-
-    monkeypatch.setattr(
-        aq,
-        "effect_runtime_result",
-        lambda op, payload: {"item": dict(payload["item"]), "warning": "bad-warning"},
-    )
-    with pytest.raises(TypeError, match="warning must be a dict or None"):
+    with pytest.raises(ValueError, match="item.goal_id must be a non-empty string"):
         aq.build_attention_queue(
             contract={"ok": True},
             history={"goals": [{"id": "g1", "registry_member": False}]},

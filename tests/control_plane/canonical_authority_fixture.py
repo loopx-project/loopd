@@ -432,7 +432,7 @@ def promoted_create_fixture(
     registered_agents: list[str] | None = None,
 ) -> tuple[Path, Path, Path]:
     from loopx.control_plane.coordination.runtime_shadow import build_todo_runtime_shadow_projection
-    from loopx.control_plane.coordination.coordination_state_contract import (
+    from loopx.control_plane.coordination.configuration import (
         TODO_DOMAIN_READ_RECORD_SCHEMA_VERSION, TODO_DOMAIN_RECORD_FIELDS,
     )
 

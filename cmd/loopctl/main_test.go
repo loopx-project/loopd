@@ -1,0 +1,752 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type recordedReq struct {
+	ID     string         `json:"id"`
+	Method string         `json:"method"`
+	Params map[string]any `json:"params"`
+}
+
+type udsHandler func(req recordedReq) (rawResp []byte, delay time.Duration, closeWithoutReply bool)
+
+type testUDSServer struct {
+	socketPath string
+	ln         net.Listener
+	mu         sync.Mutex
+	reqs       []recordedReq
+	wg         sync.WaitGroup
+}
+
+func tempSocketPath(t *testing.T, name string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), name)
+	if len(p) <= 95 {
+		return p
+	}
+	dir, err := os.MkdirTemp("/tmp", "loopctl-test-*")
+	if err != nil {
+		t.Fatalf("mkdtemp /tmp: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	return filepath.Join(dir, name)
+}
+
+func startTestUDSServer(t *testing.T, handler udsHandler) *testUDSServer {
+	t.Helper()
+	sock := tempSocketPath(t, "loopd.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatalf("listen unix %s: %v", sock, err)
+	}
+	srv := &testUDSServer{
+		socketPath: sock,
+		ln:         ln,
+	}
+	srv.wg.Add(1)
+	go func() {
+		defer srv.wg.Done()
+		for {
+			conn, acceptErr := ln.Accept()
+			if acceptErr != nil {
+				return
+			}
+			srv.wg.Add(1)
+			go func(c net.Conn) {
+				defer srv.wg.Done()
+				defer c.Close()
+				r := bufio.NewReaderSize(c, 64*1024)
+				for {
+					line, readErr := r.ReadBytes('\n')
+					if readErr != nil {
+						return
+					}
+					var req recordedReq
+					if err := json.Unmarshal(bytes.TrimSpace(line), &req); err != nil {
+						resp, _ := json.Marshal(map[string]any{
+							"id": nil,
+							"ok": false,
+							"error": map[string]any{
+								"code":    "INVALID_ARGUMENT",
+								"message": err.Error(),
+							},
+						})
+						_, _ = c.Write(append(resp, '\n'))
+						return
+					}
+					srv.mu.Lock()
+					srv.reqs = append(srv.reqs, req)
+					srv.mu.Unlock()
+
+					rawResp, delay, closeNow := handler(req)
+					if delay > 0 {
+						time.Sleep(delay)
+					}
+					if closeNow {
+						return
+					}
+					if !bytes.HasSuffix(rawResp, []byte("\n")) {
+						rawResp = append(rawResp, '\n')
+					}
+					if _, wErr := c.Write(rawResp); wErr != nil {
+						return
+					}
+				}
+			}(conn)
+		}
+	}()
+	t.Cleanup(func() {
+		_ = ln.Close()
+		srv.wg.Wait()
+		_ = os.Remove(sock)
+	})
+	return srv
+}
+
+func (s *testUDSServer) lastReq(t *testing.T) recordedReq {
+	t.Helper()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.reqs) == 0 {
+		t.Fatalf("no requests recorded by test UDS server")
+	}
+	return s.reqs[len(s.reqs)-1]
+}
+
+func okFrame(id string, result any) []byte {
+	b, _ := json.Marshal(map[string]any{
+		"id":     id,
+		"ok":     true,
+		"result": result,
+	})
+	return b
+}
+
+func errFrame(id, code, msg string, details any) []byte {
+	errObj := map[string]any{
+		"code":    code,
+		"message": msg,
+	}
+	if details != nil {
+		errObj["details"] = details
+	}
+	b, _ := json.Marshal(map[string]any{
+		"id":    id,
+		"ok":    false,
+		"error": errObj,
+	})
+	return b
+}
+
+func runCLI(args []string, stdin string) (int, string, string) {
+	var outBuf, errBuf bytes.Buffer
+	code := Run(args, strings.NewReader(stdin), &outBuf, &errBuf)
+	return code, outBuf.String(), errBuf.String()
+}
+
+func TestAllSubcommandsAndMethods(t *testing.T) {
+	srv := startTestUDSServer(t, func(req recordedReq) ([]byte, time.Duration, bool) {
+		return okFrame(req.ID, map[string]any{
+			"echo_method": req.Method,
+			"echo_params": req.Params,
+		}), 0, false
+	})
+
+	cases := []struct {
+		name         string
+		args         []string
+		stdin        string
+		wantMethod   string
+		expectParams map[string]any
+	}{
+		{
+			name:       "health",
+			args:       []string{"--socket", srv.socketPath, "health"},
+			wantMethod: "system.health",
+		},
+		{
+			name:       "stats with trailing socket flag",
+			args:       []string{"stats", "--socket", srv.socketPath},
+			wantMethod: "system.stats",
+		},
+		{
+			name:       "shutdown",
+			args:       []string{"-s", srv.socketPath, "shutdown"},
+			wantMethod: "system.shutdown",
+		},
+		{
+			name:         "rpc inline json",
+			args:         []string{"rpc", "custom.ping", `{"n":42}`, "--socket", srv.socketPath},
+			wantMethod:   "custom.ping",
+			expectParams: map[string]any{"n": float64(42)},
+		},
+		{
+			name:         "rpc stdin json",
+			args:         []string{"--socket", srv.socketPath, "rpc", "custom.echo", "-"},
+			stdin:        `{"from":"stdin"}`,
+			wantMethod:   "custom.echo",
+			expectParams: map[string]any{"from": "stdin"},
+		},
+		{
+			name:         "goal create positional with spec",
+			args:         []string{"goal", "create", "Ship loopd v0.1", "--id", "g1", "--spec", `{"priority":1}`, "--socket", srv.socketPath},
+			wantMethod:   "goal.create",
+			expectParams: map[string]any{"id": "g1", "title": "Ship loopd v0.1"},
+		},
+		{
+			name:         "goal get",
+			args:         []string{"--socket", srv.socketPath, "goal", "get", "g1"},
+			wantMethod:   "goal.get",
+			expectParams: map[string]any{"id": "g1"},
+		},
+		{
+			name:         "goal list",
+			args:         []string{"--socket", srv.socketPath, "goal", "list", "--status", "active", "--limit", "10", "--offset", "2"},
+			wantMethod:   "goal.list",
+			expectParams: map[string]any{"status": "active", "limit": float64(10), "offset": float64(2)},
+		},
+		{
+			name:         "goal transition",
+			args:         []string{"--socket", srv.socketPath, "goal", "transition", "g1", "active", "--expected-version", "1"},
+			wantMethod:   "goal.transition",
+			expectParams: map[string]any{"id": "g1", "to_status": "active", "expected_version": float64(1)},
+		},
+		{
+			name:         "task add with deps",
+			args:         []string{"--socket", srv.socketPath, "task", "add", "--goal", "g1", "--title", "Write CLI", "--depends-on", "t1,t2", "--payload", `{"lang":"go"}`},
+			wantMethod:   "task.add",
+			expectParams: map[string]any{"goal_id": "g1", "title": "Write CLI"},
+		},
+		{
+			name:         "task get",
+			args:         []string{"--socket", srv.socketPath, "task", "get", "t3"},
+			wantMethod:   "task.get",
+			expectParams: map[string]any{"id": "t3"},
+		},
+		{
+			name:         "task list",
+			args:         []string{"--socket", srv.socketPath, "task", "list", "--goal", "g1", "--status", "pending", "--owner", "a1", "--limit", "5"},
+			wantMethod:   "task.list",
+			expectParams: map[string]any{"goal_id": "g1", "status": "pending", "owner": "a1", "limit": float64(5)},
+		},
+		{
+			name:         "task claim",
+			args:         []string{"--socket", srv.socketPath, "task", "claim", "t3", "--owner", "agent-1", "--fencing-token", "7", "--expected-version", "2"},
+			wantMethod:   "task.claim",
+			expectParams: map[string]any{"id": "t3", "owner": "agent-1", "fencing_token": float64(7), "expected_version": float64(2)},
+		},
+		{
+			name:         "task complete",
+			args:         []string{"--socket", srv.socketPath, "task", "complete", "t3", "--owner", "agent-1", "--result", `{"ok":true}`},
+			wantMethod:   "task.complete",
+			expectParams: map[string]any{"id": "t3", "owner": "agent-1"},
+		},
+		{
+			name:         "task fail",
+			args:         []string{"--socket", srv.socketPath, "task", "fail", "t3", "--reason", "timeout"},
+			wantMethod:   "task.fail",
+			expectParams: map[string]any{"id": "t3", "error": "timeout"},
+		},
+		{
+			name:         "task supersede",
+			args:         []string{"--socket", srv.socketPath, "task", "supersede", "t3", "--by", "t4", "--title", "Replacement", "--fencing-token", "5"},
+			wantMethod:   "task.supersede",
+			expectParams: map[string]any{"id": "t3", "new_task_id": "t4", "title": "Replacement", "fencing_token": float64(5)},
+		},
+		{
+			name:         "lease acquire",
+			args:         []string{"--socket", srv.socketPath, "lease", "acquire", "task:t3", "--owner", "agent-1", "--ttl-ms", "15000"},
+			wantMethod:   "lease.acquire",
+			expectParams: map[string]any{"resource_key": "task:t3", "owner": "agent-1", "ttl_ms": float64(15000)},
+		},
+		{
+			name:         "lease renew",
+			args:         []string{"--socket", srv.socketPath, "lease", "renew", "task:t3", "--owner", "agent-1", "--fencing-token", "3", "--ttl", "20s"},
+			wantMethod:   "lease.renew",
+			expectParams: map[string]any{"resource_key": "task:t3", "owner": "agent-1", "fencing_token": float64(3), "ttl_ms": float64(20000)},
+		},
+		{
+			name:         "lease release",
+			args:         []string{"--socket", srv.socketPath, "lease", "release", "task:t3", "--owner", "agent-1", "--token", "3"},
+			wantMethod:   "lease.release",
+			expectParams: map[string]any{"resource_key": "task:t3", "owner": "agent-1", "fencing_token": float64(3)},
+		},
+		{
+			name:         "lease sweep",
+			args:         []string{"--socket", srv.socketPath, "lease", "sweep", "--now-ms", "1700000000000"},
+			wantMethod:   "lease.sweep_expired",
+			expectParams: map[string]any{"now_ms": float64(1700000000000)},
+		},
+		{
+			name:       "lease sweep_expired alias",
+			args:       []string{"--socket", srv.socketPath, "lease", "sweep_expired"},
+			wantMethod: "lease.sweep_expired",
+		},
+		{
+			name:         "turn begin",
+			args:         []string{"--socket", srv.socketPath, "turn", "begin", "--goal", "g1", "--task", "t3", "--agent", "agent-1"},
+			wantMethod:   "turn.begin",
+			expectParams: map[string]any{"goal_id": "g1", "task_id": "t3", "agent_id": "agent-1"},
+		},
+		{
+			name:         "turn event",
+			args:         []string{"--socket", srv.socketPath, "turn", "event", "--goal", "g1", "--turn", "turn-1", "--kind", "tool_call", "--payload", `{"tool":"go"}`},
+			wantMethod:   "turn.record_event",
+			expectParams: map[string]any{"goal_id": "g1", "turn_id": "turn-1", "kind": "tool_call"},
+		},
+		{
+			name:         "turn record_event alias",
+			args:         []string{"--socket", srv.socketPath, "turn", "record_event", "turn-1", "note"},
+			wantMethod:   "turn.record_event",
+			expectParams: map[string]any{"turn_id": "turn-1", "kind": "note"},
+		},
+		{
+			name:         "turn settle",
+			args:         []string{"--socket", srv.socketPath, "turn", "settle", "--turn", "turn-1", "--effect-id", "eff-1", "--status", "completed", "--result", `{"tokens":12}`},
+			wantMethod:   "turn.settle",
+			expectParams: map[string]any{"turn_id": "turn-1", "effect_id": "eff-1", "status": "completed"},
+		},
+		{
+			name:         "turn recover",
+			args:         []string{"--socket", srv.socketPath, "turn", "recover", "--goal", "g1", "--agent", "agent-1", "--stale-before-ms", "1700000000000"},
+			wantMethod:   "turn.recover",
+			expectParams: map[string]any{"goal_id": "g1", "agent_id": "agent-1", "stale_before_ms": float64(1700000000000)},
+		},
+		{
+			name:         "turn ledger",
+			args:         []string{"--socket", srv.socketPath, "turn", "ledger", "--goal", "g1", "--after-seq", "5", "--limit", "50"},
+			wantMethod:   "turn.ledger",
+			expectParams: map[string]any{"goal_id": "g1", "after_seq": float64(5), "limit": float64(50)},
+		},
+		{
+			name:         "budget configure",
+			args:         []string{"--socket", srv.socketPath, "budget", "configure", "--goal", "g1", "--limit", "1000"},
+			wantMethod:   "budget.configure",
+			expectParams: map[string]any{"goal_id": "g1", "limit_units": float64(1000)},
+		},
+		{
+			name:         "budget admit",
+			args:         []string{"--socket", srv.socketPath, "budget", "admit", "g1", "--units", "25"},
+			wantMethod:   "budget.admit",
+			expectParams: map[string]any{"goal_id": "g1", "units": float64(25)},
+		},
+		{
+			name:         "budget spend with todo and replan",
+			args:         []string{"--socket", srv.socketPath, "budget", "spend", "--goal", "g1", "--effect-id", "eff-2", "--units", "50", "--turn", "turn-1", "--todo", "td-1", "--replan", "rp-1", "--kind", "llm"},
+			wantMethod:   "budget.spend",
+			expectParams: map[string]any{"goal_id": "g1", "effect_id": "eff-2", "units": float64(50), "turn_id": "turn-1", "todo_id": "td-1", "replan_id": "rp-1", "kind": "llm"},
+		},
+		{
+			name:         "budget void",
+			args:         []string{"--socket", srv.socketPath, "budget", "void", "eff-2", "--goal", "g1", "--reason", "retry"},
+			wantMethod:   "budget.void",
+			expectParams: map[string]any{"effect_id": "eff-2", "goal_id": "g1", "reason": "retry"},
+		},
+		{
+			name:         "budget status",
+			args:         []string{"--socket", srv.socketPath, "budget", "status", "g1"},
+			wantMethod:   "budget.status",
+			expectParams: map[string]any{"goal_id": "g1"},
+		},
+		{
+			name:         "verify gate",
+			args:         []string{"--socket", srv.socketPath, "verify", "gate", "--goal", "g1", "--name", "unit-tests", "--required=true", "--spec", `{"cmd":"go test"}`},
+			wantMethod:   "verify.register_gate",
+			expectParams: map[string]any{"goal_id": "g1", "name": "unit-tests", "required": true},
+		},
+		{
+			name:         "verify record",
+			args:         []string{"--socket", srv.socketPath, "verify", "record", "--gate", "gate-1", "--goal", "g1", "--turn", "turn-1", "--passed=false", "--evidence", `{"exit":1}`},
+			wantMethod:   "verify.record_result",
+			expectParams: map[string]any{"gate_id": "gate-1", "goal_id": "g1", "turn_id": "turn-1", "passed": false},
+		},
+		{
+			name:         "verify eval",
+			args:         []string{"--socket", srv.socketPath, "verify", "eval", "g1"},
+			wantMethod:   "verify.evaluate",
+			expectParams: map[string]any{"goal_id": "g1"},
+		},
+		{
+			name:         "verify evaluate alias",
+			args:         []string{"--socket", srv.socketPath, "verify", "evaluate", "--goal", "g1", "--strict"},
+			wantMethod:   "verify.evaluate",
+			expectParams: map[string]any{"goal_id": "g1", "strict": true},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, stdout, stderr := runCLI(tc.args, tc.stdin)
+			if code != ExitOK {
+				t.Fatalf("exit code = %d, want %d (stdout=%q stderr=%q)", code, ExitOK, stdout, stderr)
+			}
+			if stderr != "" {
+				t.Fatalf("unexpected stderr: %q", stderr)
+			}
+			var decoded map[string]any
+			if err := json.Unmarshal([]byte(stdout), &decoded); err != nil {
+				t.Fatalf("stdout is not valid JSON: %v (%q)", err, stdout)
+			}
+			req := srv.lastReq(t)
+			if req.Method != tc.wantMethod {
+				t.Fatalf("method = %q, want %q", req.Method, tc.wantMethod)
+			}
+			for k, wantVal := range tc.expectParams {
+				gotVal, ok := req.Params[k]
+				if !ok {
+					t.Errorf("missing param %q in %v", k, req.Params)
+					continue
+				}
+				if gotVal != wantVal {
+					t.Errorf("param %q = %#v, want %#v", k, gotVal, wantVal)
+				}
+			}
+		})
+	}
+}
+
+func TestExitCodesAndErrorHandling(t *testing.T) {
+	srv := startTestUDSServer(t, func(req recordedReq) ([]byte, time.Duration, bool) {
+		switch req.Method {
+		case "error.rpc":
+			return errFrame(req.ID, "BUDGET_EXCEEDED", "limit reached", map[string]any{"remaining": 0}), 0, false
+		case "slow.op":
+			return okFrame(req.ID, map[string]any{"slow": true}), 250 * time.Millisecond, false
+		case "bad.json":
+			return []byte("{not-json\n"), 0, false
+		case "wrong.id":
+			return okFrame("different-id", map[string]any{}), 0, false
+		case "eof.drop":
+			return nil, 0, true
+		case "large.payload":
+			return okFrame(req.ID, map[string]any{"blob": strings.Repeat("x", 150*1024)}), 0, false
+		default:
+			return okFrame(req.ID, map[string]any{"ok": true}), 0, false
+		}
+	})
+
+	t.Run("rpc error exits 1 with valid error json on stderr", func(t *testing.T) {
+		code, stdout, stderr := runCLI([]string{"--socket", srv.socketPath, "rpc", "error.rpc"}, "")
+		if code != ExitRPCError {
+			t.Fatalf("exit = %d, want %d", code, ExitRPCError)
+		}
+		if stdout != "" {
+			t.Fatalf("expected empty stdout, got %q", stdout)
+		}
+		var errObj map[string]any
+		if err := json.Unmarshal([]byte(stderr), &errObj); err != nil {
+			t.Fatalf("stderr not valid JSON: %v (%q)", err, stderr)
+		}
+		if errObj["code"] != "BUDGET_EXCEEDED" {
+			t.Fatalf("code = %v, want BUDGET_EXCEEDED", errObj["code"])
+		}
+		if errObj["message"] != "limit reached" {
+			t.Fatalf("message = %v, want 'limit reached'", errObj["message"])
+		}
+	})
+
+	t.Run("timeout exits 2 promptly", func(t *testing.T) {
+		start := time.Now()
+		code, _, stderr := runCLI([]string{"--socket", srv.socketPath, "--timeout", "40ms", "rpc", "slow.op"}, "")
+		elapsed := time.Since(start)
+		if code != ExitUsageConn {
+			t.Fatalf("exit = %d, want %d (stderr=%q)", code, ExitUsageConn, stderr)
+		}
+		if elapsed > 200*time.Millisecond {
+			t.Fatalf("timeout took too long: %v", elapsed)
+		}
+	})
+
+	t.Run("missing socket exits 2", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "does-not-exist.sock")
+		code, _, stderr := runCLI([]string{"--socket", missing, "health"}, "")
+		if code != ExitUsageConn {
+			t.Fatalf("exit = %d, want %d (stderr=%q)", code, ExitUsageConn, stderr)
+		}
+	})
+
+	t.Run("malformed response json exits 2", func(t *testing.T) {
+		code, _, _ := runCLI([]string{"--socket", srv.socketPath, "rpc", "bad.json"}, "")
+		if code != ExitUsageConn {
+			t.Fatalf("exit = %d, want %d", code, ExitUsageConn)
+		}
+	})
+
+	t.Run("mismatched response id exits 2", func(t *testing.T) {
+		code, _, _ := runCLI([]string{"--socket", srv.socketPath, "rpc", "wrong.id"}, "")
+		if code != ExitUsageConn {
+			t.Fatalf("exit = %d, want %d", code, ExitUsageConn)
+		}
+	})
+
+	t.Run("unexpected eof exits 2", func(t *testing.T) {
+		code, _, _ := runCLI([]string{"--socket", srv.socketPath, "rpc", "eof.drop"}, "")
+		if code != ExitUsageConn {
+			t.Fatalf("exit = %d, want %d", code, ExitUsageConn)
+		}
+	})
+
+	t.Run("large payload over 128KB succeeds", func(t *testing.T) {
+		code, stdout, stderr := runCLI([]string{"--socket", srv.socketPath, "rpc", "large.payload"}, "")
+		if code != ExitOK {
+			t.Fatalf("exit = %d, want 0 (stderr=%q)", code, stderr)
+		}
+		if len(stdout) < 150*1024 {
+			t.Fatalf("stdout truncated: len=%d", len(stdout))
+		}
+	})
+
+	t.Run("usage errors exit 2", func(t *testing.T) {
+		badInvocations := [][]string{
+			{},
+			{"unknowncmd"},
+			{"--timeout", "notaduration", "health"},
+			{"rpc"},
+			{"rpc", "x", "{bad"},
+			{"goal"},
+			{"goal", "create"},
+			{"goal", "create", "--title", "x", "--spec", "{bad"},
+			{"task", "add", "--goal", "g1"},
+			{"lease", "renew", "k1", "--owner", "a1"},
+			{"budget", "spend", "--goal", "g1", "--units", "5"},
+			{"verify", "record", "--gate", "gt1", "--goal", "g1"},
+		}
+		for _, argv := range badInvocations {
+			code, _, _ := runCLI(argv, "")
+			if code != ExitUsageConn {
+				t.Errorf("argv=%v exit=%d, want %d", argv, code, ExitUsageConn)
+			}
+		}
+	})
+
+	t.Run("env socket, pretty, envelope, help, version", func(t *testing.T) {
+		t.Setenv("LOOPD_SOCKET", srv.socketPath)
+		code, stdout, _ := runCLI([]string{"--pretty", "--envelope", "health"}, "")
+		if code != ExitOK {
+			t.Fatalf("exit = %d, want 0", code)
+		}
+		if !strings.Contains(stdout, "\n  \"ok\": true") {
+			t.Fatalf("expected pretty envelope output, got %q", stdout)
+		}
+
+		if c, out, _ := runCLI([]string{"--version"}, ""); c != ExitOK || !strings.Contains(out, Version) {
+			t.Fatalf("--version failed: code=%d out=%q", c, out)
+		}
+		if c, out, _ := runCLI([]string{"--help"}, ""); c != ExitOK || !strings.Contains(out, "Commands:") {
+			t.Fatalf("--help failed: code=%d out=%q", c, out)
+		}
+	})
+}
+
+func TestDaemonLifecycle(t *testing.T) {
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not available in PATH")
+	}
+
+	sock := tempSocketPath(t, "daemon.sock")
+	dbPath := filepath.Join(t.TempDir(), "daemon.sqlite")
+	logPath := filepath.Join(t.TempDir(), "daemon.log")
+	scriptPath := filepath.Join(t.TempDir(), "mock_daemon.mjs")
+
+	daemonSrc := `
+import net from "node:net";
+import fs from "node:fs";
+
+const args = process.argv.slice(2);
+let sock = "";
+let db = "";
+for (let i = 0; i < args.length; i++) {
+  if (args[i] === "--socket") sock = args[++i];
+  if (args[i] === "--db") db = args[++i];
+}
+if (!sock) process.exit(2);
+try { fs.unlinkSync(sock); } catch {}
+
+const server = net.createServer((conn) => {
+  let buf = "";
+  conn.on("data", (chunk) => {
+    buf += chunk.toString("utf8");
+    let idx;
+    while ((idx = buf.indexOf("\n")) !== -1) {
+      const line = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
+      if (!line) continue;
+      const req = JSON.parse(line);
+      if (req.method === "system.health") {
+        conn.write(JSON.stringify({ id: req.id, ok: true, result: { status: "ok", pid: process.pid, socket: sock, db } }) + "\n");
+      } else if (req.method === "system.shutdown") {
+        conn.write(JSON.stringify({ id: req.id, ok: true, result: { shutting_down: true } }) + "\n");
+        conn.end();
+        server.close(() => {
+          try { fs.unlinkSync(sock); } catch {}
+          process.exit(0);
+        });
+      } else {
+        conn.write(JSON.stringify({ id: req.id, ok: false, error: { code: "NOT_FOUND", message: req.method } }) + "\n");
+      }
+    }
+  });
+});
+server.listen(sock);
+`
+	if err := os.WriteFile(scriptPath, []byte(daemonSrc), 0o600); err != nil {
+		t.Fatalf("write mock daemon: %v", err)
+	}
+
+	// Ensure cleanup if test fails mid-way.
+	t.Cleanup(func() {
+		_, _, _ = runCLI([]string{"daemon", "stop", "--socket", sock, "--timeout", "1s"}, "")
+	})
+
+	// 1. Before start: daemon status exits 2.
+	code, _, stderr := runCLI([]string{"daemon", "status", "--socket", sock}, "")
+	if code != ExitUsageConn || !strings.Contains(stderr, `"status":"stopped"`) {
+		t.Fatalf("pre-start status: code=%d stderr=%q", code, stderr)
+	}
+
+	// 2. Start daemon detached and wait for health.
+	code, stdout, stderr := runCLI([]string{
+		"daemon", "start",
+		"--socket", sock,
+		"--db", dbPath,
+		"--daemon-script", scriptPath,
+		"--node", nodeBin,
+		"--log", logPath,
+		"--timeout", "5s",
+	}, "")
+	if code != ExitOK {
+		t.Fatalf("daemon start failed: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	var startRes map[string]any
+	if err := json.Unmarshal([]byte(stdout), &startRes); err != nil {
+		t.Fatalf("daemon start output not JSON: %v (%q)", err, stdout)
+	}
+	if startRes["status"] != "started" {
+		t.Fatalf("status = %v, want started", startRes["status"])
+	}
+
+	// 3. Status should now return ok (exit 0).
+	code, stdout, stderr = runCLI([]string{"daemon", "status", "--socket", sock}, "")
+	if code != ExitOK || !strings.Contains(stdout, `"status":"ok"`) {
+		t.Fatalf("daemon status failed: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	// 4. Second start should be idempotent (already_running).
+	code, stdout, stderr = runCLI([]string{
+		"daemon", "start",
+		"--socket", sock,
+		"--db", dbPath,
+		"--daemon-script", scriptPath,
+		"--node", nodeBin,
+	}, "")
+	if code != ExitOK || !strings.Contains(stdout, `"already_running":true`) {
+		t.Fatalf("idempotent start failed: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	// 5. Stop daemon cleanly via system.shutdown.
+	code, stdout, stderr = runCLI([]string{"daemon", "stop", "--socket", sock, "--timeout", "3s"}, "")
+	if code != ExitOK || !strings.Contains(stdout, `"shutting_down":true`) {
+		t.Fatalf("daemon stop failed: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	// 6. Post-stop status returns stopped (exit 2).
+	code, _, _ = runCLI([]string{"daemon", "status", "--socket", sock}, "")
+	if code != ExitUsageConn {
+		t.Fatalf("post-stop status code = %d, want %d", code, ExitUsageConn)
+	}
+
+	// 7. Failing script exits fast with code 2.
+	badScript := filepath.Join(t.TempDir(), "crash.mjs")
+	_ = os.WriteFile(badScript, []byte("process.exit(1);\n"), 0o600)
+	t0 := time.Now()
+	code, _, _ = runCLI([]string{
+		"daemon", "start",
+		"--socket", sock,
+		"--daemon-script", badScript,
+		"--node", nodeBin,
+		"--timeout", "3s",
+	}, "")
+	if code != ExitUsageConn {
+		t.Fatalf("crashing daemon code = %d, want %d", code, ExitUsageConn)
+	}
+	if time.Since(t0) > 2*time.Second {
+		t.Fatalf("crashing daemon did not fail fast: %v", time.Since(t0))
+	}
+}
+
+func TestCompiledBinaryColdLatency(t *testing.T) {
+	srv := startTestUDSServer(t, func(req recordedReq) ([]byte, time.Duration, bool) {
+		return okFrame(req.ID, map[string]any{
+			"status":           "ok",
+			"pid":              os.Getpid(),
+			"protocol_version": "v1",
+		}), 0, false
+	})
+
+	binPath := filepath.Join(t.TempDir(), "loopctl")
+	buildCmd := exec.Command("go", "build", "-trimpath", "-ldflags=-s -w", "-o", binPath, ".")
+	buildCmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := buildCmd.CombinedOutput(); err != nil {
+		t.Fatalf("go build failed: %v\n%s", err, out)
+	}
+
+	// Warm OS page cache once before measuring 20 cold invocations.
+	if out, err := exec.Command(binPath, "--socket", srv.socketPath, "health").CombinedOutput(); err != nil {
+		t.Fatalf("warmup health failed: %v\n%s", err, out)
+	}
+
+	const runs = 20
+	latencies := make([]time.Duration, 0, runs)
+	for i := 0; i < runs; i++ {
+		start := time.Now()
+		out, err := exec.Command(binPath, "--socket", srv.socketPath, "health").CombinedOutput()
+		dur := time.Since(start)
+		if err != nil {
+			t.Fatalf("run %d failed: %v\n%s", i, err, out)
+		}
+		var res map[string]any
+		if uErr := json.Unmarshal(out, &res); uErr != nil || res["status"] != "ok" {
+			t.Fatalf("run %d unexpected output: %q (err=%v)", i, out, uErr)
+		}
+		latencies = append(latencies, dur)
+	}
+
+	sort.Slice(latencies, func(i, j int) bool { return latencies[i] < latencies[j] })
+	p50 := latencies[runs/2]
+	p95Idx := int(float64(runs)*0.95) - 1
+	if p95Idx < 0 {
+		p95Idx = 0
+	}
+	if p95Idx >= runs {
+		p95Idx = runs - 1
+	}
+	p95 := latencies[p95Idx]
+
+	t.Logf("compiled loopctl health over %d runs: min=%.2fms p50=%.2fms p95=%.2fms max=%.2fms",
+		runs,
+		float64(latencies[0].Microseconds())/1000.0,
+		float64(p50.Microseconds())/1000.0,
+		float64(p95.Microseconds())/1000.0,
+		float64(latencies[runs-1].Microseconds())/1000.0,
+	)
+
+	if p95 > 50*time.Millisecond {
+		t.Fatalf("compiled loopctl P95 latency too high: %v (want < 50ms in test, < 10ms target)", p95)
+	}
+	_ = fmt.Sprintf("verified %d runs", runs)
+}

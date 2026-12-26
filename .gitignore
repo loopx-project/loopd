@@ -1,7 +1,7 @@
 .DS_Store
 .venv/
 .idea
-node_modules/
+node_modules
 __pycache__/
 *.pyc
 *.tsbuildinfo
@@ -46,3 +46,10 @@ logs/
 
 # pytest-split measured split baseline (CI cache, never committed)
 .test_durations
+
+# loopd build artifacts and local runtime state
+bin/
+loopd/dist/
+*.sock
+*.sqlite*
+.loopd/

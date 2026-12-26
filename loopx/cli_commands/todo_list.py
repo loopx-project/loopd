@@ -53,10 +53,8 @@ def handle_todo_list_command(
             json_references=(format_name or str(getattr(args, "format", None) or "markdown")) == "json",
         )
     except Exception as exc:
-        from ..usage_ping import capture_failure
         from .todo_event import todo_error_payload
 
-        capture_failure(exc)
         payload = todo_error_payload(
             args, exc, registry_path=registry_path, runtime_root_arg=runtime_root_arg,
         )

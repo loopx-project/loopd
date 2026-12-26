@@ -398,22 +398,12 @@ def test_apply_task_orchestration_peer_order_empty_precedence_and_fallbacks() ->
     assert hybrid_lane["reason_codes"] == ["eligible_child_lanes"]
 
 
-def test_registered_peer_malformed_runtime_result_returns_fallback(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_registered_peer_malformed_runtime_result_returns_fallback() -> None:
     fallback: dict[str, object] = {"lane": "advancement_task"}
-    monkeypatch.setattr(
-        task_orchestration,
-        "effect_runtime_result",
-        lambda *_args, **_kwargs: "invalid",
-    )
     contract, lane = task_orchestration.apply_task_orchestration_contract(
         fallback_work_lane_contract=fallback,
         goal_boundary={
-            "peer_task_coordination": {
-                "enabled": True,
-                "coordinator_agent_id": "codex-main",
-            }
+            "peer_task_coordination": "invalid",  # type: ignore[dict-item]
         },
         agent_identity={
             "agent_id": "codex-main",

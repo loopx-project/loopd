@@ -756,24 +756,10 @@ def test_settlement_result_short_circuits_without_erasing_failure(
 
 def test_settlement_result_bind_rejects_corrupted_receipts() -> None:
     def writeback(value: int) -> SettlementResult[int]:
-        return SettlementResult.pure(value + 1)
+        return SettlementResult.pure(value + 1, receipts=("corrupted-receipt",))  # type: ignore[arg-type]
 
-    with patch.object(core_effect_program, "effect_runtime_result") as runtime_result:
-        runtime_result.side_effect = [
-            {"execute": True},
-            {
-                "value": {
-                    "completed_phases": [],
-                    "writeback": None,
-                    "quota_spend": None,
-                },
-                "receipts": ["corrupted-receipt"],
-                "failure": None,
-            },
-        ]
-
-        with pytest.raises(RuntimeError, match="receipts shape mismatch"):
-            SettlementResult.pure(2).bind(writeback)
+    with pytest.raises(RuntimeError, match="receipts shape mismatch"):
+        SettlementResult.pure(2).bind(writeback)
 
 
 @pytest.mark.parametrize(

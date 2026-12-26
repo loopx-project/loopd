@@ -15,9 +15,20 @@ from ..control_plane.turn_driver import (
     TurnRecoveryBlockedError,
 )
 from ..control_plane.turn_driver.host_failure import quota_reset_fields, turn_host_error_code
-from ..presentation.renderers.turn_envelope_markdown import (
-    turn_envelope_budget_warning_lines,
-)
+def turn_envelope_budget_warning_lines(payload: dict[str, Any]) -> list[str]:
+    compaction = payload.get("compaction") or {}
+    warning = compaction.get("warning") or {}
+    if warning.get("code") != "turn_envelope_budget_exceeded":
+        return []
+    sections = warning.get("section_bytes") or {}
+    return [
+        "- WARNING: TurnEnvelope exceeds its performance target by "
+        f"{warning.get('excess_bytes')} UTF-8 bytes; Turn routing is unchanged.",
+        "- section_bytes: "
+        + ", ".join(f"{key}={value}" for key, value in sections.items()),
+        "- Review over-target sections: "
+        + ", ".join(warning.get("over_target_sections") or []),
+    ]
 
 
 def project_turn_plan_inspection(plan: dict[str, Any], runtime_root: Path) -> None:
