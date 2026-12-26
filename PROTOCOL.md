@@ -421,7 +421,7 @@ Shared v0.3 value shapes:
     - `roster`: array of `board_members` joined with active `leases` and `claimed` tasks (`agent_id`, `role`, `state`, `channels`, `parked_since_seq`, `last_read_seq`, `last_post_seq`, `claimed_task_ids`, `active_leases`)
     - `all_waiting`: boolean — **O(1) 0-Token Stall Detector**: `true` iff at least one live member (`state NOT IN ('stopped','killed')`) exists and every live member has `state === 'waiting'`.
     - `tasks`: `{"counts_by_status","ready_ids","claimed","waiting_human","waiting_external","failed_ids"}`
-    - `budget`: `BudgetStatus | null`
+    - `budget`: `{"limit_units":number,"spent_units":number,"reserved_units":number,"remaining_units":number} | null`
     - `unread_messages`: incremental `BoardMessage[]` since `since_seq ?? member.last_read_seq` respecting `message_limit`, `max_bytes`, and `body_cut`.
   - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`.
 

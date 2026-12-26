@@ -2231,7 +2231,8 @@ func runBoard(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 			var refs int64List
 			var artifacts repeatedString
 			var ifChannelSeq optInt64
-			return runSubRPC(cfg, "board post", "loopctl board post --goal <id> --sender <id> [--channel main] [--mention a1,a2] [--kind brief|update|review|blocker|handoff|done|decision] [--refs 12,15] [--artifact path1] [--visibility public|agent_only|quiet_for_people] [--if-channel-seq N] [--effect-id id] <body>", "board.post", a,
+			var strictMentions optBool
+			return runSubRPC(cfg, "board post", "loopctl board post --goal <id> --sender <id> [--channel main] [--mention a1,a2] [--kind brief|update|review|blocker|handoff|done|decision] [--refs 12,15] [--artifact path1] [--visibility public|agent_only|quiet_for_people] [--if-channel-seq N] [--effect-id id] [--strict-mentions=true|false] <body>", "board.post", a,
 				func(fs *flag.FlagSet) {
 					bindStr(fs, &goalID, "Goal ID", "goal", "goal-id")
 					bindStr(fs, &sender, "Sender agent ID", "sender", "from")
@@ -2246,6 +2247,7 @@ func runBoard(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					bindStr(fs, &visibility, "Visibility (public|agent_only|quiet_for_people)", "visibility")
 					bindInt(fs, &ifChannelSeq, "Scoped freshness gate max channel sequence", "if-channel-seq")
 					bindStr(fs, &effectID, "Idempotency effect ID", "effect-id")
+					fs.Var(&strictMentions, "strict-mentions", "Reject unregistered @mention targets when roster is non-empty (default true)")
 					bindStr(fs, &body, "Message body (or pass positionally)", "body")
 				},
 				func(pos []string) (map[string]any, error) {
@@ -2294,6 +2296,9 @@ func runBoard(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					}
 					if effectID != "" {
 						p["effect_id"] = effectID
+					}
+					if strictMentions.set {
+						p["strict_mentions"] = strictMentions.val
 					}
 					return p, nil
 				}, stdout, stderr)

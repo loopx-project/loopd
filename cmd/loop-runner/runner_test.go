@@ -1186,3 +1186,112 @@ func TestBoardWakeLoopGuardMaxHopsAntiPingPong(t *testing.T) {
 		}
 	})
 }
+
+func TestBoardAdversarialCursorAndBudgetRegression(t *testing.T) {
+	t.Run("boardAdvance respects zero clamped cursor and ignores failed board.read", func(t *testing.T) {
+		for _, failRead := range []bool{false, true} {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var watchParams []map[string]any
+			var tasksServed int
+			var mu sync.Mutex
+			ms := startMockUDS(t, func(method string, params map[string]any) (any, *RPCError) {
+				mu.Lock()
+				defer mu.Unlock()
+				switch method {
+				case "goal.get":
+					return M{"goal": M{"id": "g-clamp", "status": "active"}}, nil
+				case "task.list":
+					tasksServed++
+					if tasksServed == 1 {
+						return M{"tasks": []M{{"id": "t1", "goal_id": "g-clamp", "title": "Clamp", "payload": M{"cmd": "echo ok"}, "status": "pending"}}}, nil
+					}
+					return M{"tasks": []M{}}, nil
+				case "lease.acquire":
+					return M{"lease": M{"fencing_token": 1}}, nil
+				case "turn.begin":
+					return M{"turn": M{"id": params["id"]}}, nil
+				case "board.snapshot":
+					return M{
+						"goal":           M{"id": "g-clamp", "status": "active"},
+						"board_head_seq": 2,
+						"budget":         M{"goal_id": "g-clamp", "limit_units": 100, "spent_units": 10, "reserved_units": 5, "remaining_units": 85},
+						"unread_messages": []M{
+							{"seq": 2, "channel": "backend", "sender": "peer", "kind": "update", "body": "ch update"},
+						},
+					}, nil
+				case "board.read":
+					if failRead {
+						return nil, &RPCError{Code: "INTERNAL", Message: "transient read error"}
+					}
+					return M{"messages": []M{}, "head_seq": 2, "cursor_seq": 0}, nil
+				case "board.watch":
+					watchParams = append(watchParams, params)
+					cancel()
+					return M{"messages": []M{}, "head_seq": 2, "timed_out": true}, nil
+				default:
+					return M{"ok": true}, nil
+				}
+			})
+			r := &Runner{
+				Cfg:    Config{Socket: ms.sock, GoalID: "g-clamp", Owner: "w1", Channel: "backend", Adapter: "cmd", LeaseTTLMs: 60000, WatchTimeoutMs: 5000, Board: true},
+				Client: &Client{Socket: ms.sock},
+			}
+			if err := r.Run(ctx); err != nil {
+				t.Fatalf("failRead=%t: Run failed: %v", failRead, err)
+			}
+			if len(watchParams) != 1 {
+				t.Fatalf("failRead=%t: expected 1 board.watch, got %d", failRead, len(watchParams))
+			}
+			if _, hasAfter := watchParams[0]["after_seq"]; hasAfter {
+				t.Fatalf("failRead=%t: expected after_seq omitted when cursor clamped/errored, got %#v", failRead, watchParams[0])
+			}
+		}
+	})
+
+	t.Run("boardWatch advances only to returned max msg seq, never skipping head_seq", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var watchParams []map[string]any
+		var mu sync.Mutex
+		ms := startMockUDS(t, func(method string, params map[string]any) (any, *RPCError) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch method {
+			case "goal.get":
+				return M{"goal": M{"id": "g-skip", "status": "active"}}, nil
+			case "task.list":
+				return M{"tasks": []M{}}, nil
+			case "board.watch":
+				watchParams = append(watchParams, params)
+				switch len(watchParams) {
+				case 1:
+					return M{"messages": []M{{"seq": 50, "channel": "main", "sender": "p", "kind": "update", "body": "msg 50"}}, "head_seq": 55, "timed_out": false}, nil
+				case 2:
+					return M{"messages": []M{}, "head_seq": 55, "timed_out": true}, nil
+				default:
+					cancel()
+					return M{"messages": []M{}, "head_seq": 55, "timed_out": true}, nil
+				}
+			default:
+				return M{"ok": true}, nil
+			}
+		})
+		r := &Runner{
+			Cfg:    Config{Socket: ms.sock, GoalID: "g-skip", Owner: "w1", Adapter: "cmd", WatchTimeoutMs: 5000, Board: true, MaxHops: 5},
+			Client: &Client{Socket: ms.sock},
+		}
+		if err := r.Run(ctx); err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if len(watchParams) != 3 {
+			t.Fatalf("expected 3 board.watch calls, got %d", len(watchParams))
+		}
+		if got, ok := watchParams[1]["after_seq"].(float64); !ok || got != 50 {
+			t.Fatalf("2nd board.watch after_seq = %#v, want 50 (must not jump to head_seq=55)", watchParams[1]["after_seq"])
+		}
+		if got, ok := watchParams[2]["after_seq"].(float64); !ok || got != 55 {
+			t.Fatalf("3rd board.watch after_seq = %#v, want 55 after empty timeout", watchParams[2]["after_seq"])
+		}
+	})
+}

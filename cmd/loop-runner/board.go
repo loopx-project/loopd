@@ -29,7 +29,12 @@ type BoardSnapshot struct {
 		CountsByStatus map[string]int `json:"counts_by_status"`
 		ReadyIDs       []string       `json:"ready_ids"`
 	}
-	Budget         map[string]int64
+	Budget *struct {
+		LimitUnits     int64 `json:"limit_units"`
+		SpentUnits     int64 `json:"spent_units"`
+		ReservedUnits  int64 `json:"reserved_units"`
+		RemainingUnits int64 `json:"remaining_units"`
+	}
 	UnreadMessages []BoardMessage `json:"unread_messages"`
 }
 type boardState struct {
@@ -77,8 +82,8 @@ func FormatStatePanel(snap BoardSnapshot) string {
 		}
 		fmt.Fprintf(&b, " ready=%d", len(snap.Tasks.ReadyIDs))
 	}
-	if len(snap.Budget) > 0 {
-		fmt.Fprintf(&b, "\nBudget: remaining=%d/%d (spent=%d reserved=%d)", snap.Budget["remaining_units"], snap.Budget["limit_units"], snap.Budget["spent_units"], snap.Budget["reserved_units"])
+	if snap.Budget != nil {
+		fmt.Fprintf(&b, "\nBudget: remaining=%d/%d (spent=%d reserved=%d)", snap.Budget.RemainingUnits, snap.Budget.LimitUnits, snap.Budget.SpentUnits, snap.Budget.ReservedUnits)
 	}
 	if len(snap.UnreadMessages) > 0 {
 		b.WriteString("\nUnread Board Notes:")
@@ -96,8 +101,9 @@ func (r *Runner) boardAdvance(ctx context.Context, msgs []BoardMessage, bs *boar
 		if whole < 0 {
 			whole = len(msgs)
 		}
-		out, _ := r.rpc(ctx, 5*time.Second, "board.read", M{"goal_id": r.Cfg.GoalID, "agent_id": r.Cfg.Owner, "channel": cmp.Or(r.Cfg.Channel, "main"), "after_seq": max(msgs[0].Seq-1, 0), "limit": whole, "max_bytes": 16384, "advance_cursor": true})
-		bs.seq = max(bs.seq, cmp.Or(out.CursorSeq, msgs[whole-1].Seq))
+		if out, err := r.rpc(ctx, 5*time.Second, "board.read", M{"goal_id": r.Cfg.GoalID, "agent_id": r.Cfg.Owner, "channel": cmp.Or(r.Cfg.Channel, "main"), "after_seq": max(msgs[0].Seq-1, 0), "limit": whole, "max_bytes": 16384, "advance_cursor": true}); err == nil {
+			bs.seq = max(bs.seq, out.CursorSeq)
+		}
 	}
 }
 func (r *Runner) boardPost(kind, effectID, body, mentionsRaw string) {
@@ -136,9 +142,13 @@ func (r *Runner) boardWatch(ctx context.Context, bs *boardState) error {
 	if err != nil {
 		return skipCode(err, "|UNAVAILABLE|")
 	}
-	bs.seq, bs.trig = max(bs.seq, out.HeadSeq), !out.TimedOut && len(out.Messages) > 0
-	for _, m := range out.Messages {
-		bs.seq = max(bs.seq, m.Seq)
+	if len(out.Messages) > 0 {
+		bs.trig = !out.TimedOut
+		for _, m := range out.Messages {
+			bs.seq = max(bs.seq, m.Seq)
+		}
+	} else {
+		bs.seq, bs.trig = max(bs.seq, out.HeadSeq), false
 	}
 	return nil
 }
