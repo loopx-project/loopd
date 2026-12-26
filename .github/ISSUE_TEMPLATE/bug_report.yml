@@ -1,12 +1,12 @@
 name: Bug Report
-description: Report reproducible incorrect or unexpected LoopX behavior.
+description: Report reproducible incorrect or unexpected loopd / loopctl behavior.
 title: "[Bug]: "
 labels: ["bug", "triage"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for helping improve LoopX. Do not report an unpatched security vulnerability here; use [Private Vulnerability Reporting](https://github.com/loopx-project/loopx/security/advisories/new). Remove credentials, private data, raw agent sessions, internal links, and local runtime state before submitting.
+        Thanks for helping improve `loopd`. Do not report an unpatched security vulnerability here; use [Private Vulnerability Reporting](https://github.com/loopx-project/loopd/security/advisories/new). Remove credentials, private data, local paths, and `.loopd/` state before submitting.
 
   - type: checkboxes
     id: preflight
@@ -27,45 +27,38 @@ body:
       description: How was this behavior identified?
       options:
         - Observed or reproduced in a real environment
-        - Inferred by an AI agent and not yet observed or reproduced
+        - Reproduced via DST seed (`tests/dst/`)
+        - Inferred by static inspection and not yet reproduced
     validations:
       required: true
 
   - type: input
     id: version
     attributes:
-      label: LoopX version or commit
-      placeholder: "For example: v0.4.2 or af85aff"
+      label: loopd version or commit SHA
+      placeholder: "For example: v0.1.0 or 54156d7"
     validations:
       required: true
 
-  - type: dropdown
-    id: host
+  - type: input
+    id: environment
     attributes:
-      label: Host or runtime surface
-      options:
-        - Codex App
-        - Codex CLI
-        - Claude Code
-        - OpenCode
-        - Custom or external worker
-        - Not host-specific
-        - Other
+      label: Runtime versions and OS
+      placeholder: "Linux x64, Node v24.23.0, Go 1.24"
     validations:
       required: true
 
   - type: dropdown
     id: area
     attributes:
-      label: LoopX area
-      description: Which public product area does this bug affect? Maintainers use this to apply the matching area label.
+      label: loopd area
+      description: Which subsystem does this bug affect?
       options:
-        - Control plane (goals, todos, quota, scheduler, registry, runtime)
-        - Benchmark boundary (adapters, runners, verifiers, scoring, evidence)
-        - Capability or extension (providers, adapters, skills)
-        - Public docs or presentation surface (README, protocols, dashboard)
-        - Build, packaging, installer, or CI
-        - Host or runtime integration
+        - loopd daemon / SQLite WAL single-writer storage
+        - Kernel primitives (goal, task, lease, turn, budget, verify)
+        - loopctl static Go CLI / NDJSON UDS protocol
+        - DST simulation, benchmark gate, or ratchet CI
+        - Documentation (README, PROTOCOL, ROADMAP)
         - Not sure
     validations:
       required: true
@@ -82,11 +75,11 @@ body:
     id: reproduce
     attributes:
       label: Minimal reproduction
-      description: Provide the smallest public-safe sequence that reproduces the problem.
+      description: Provide the smallest public-safe sequence (or `DST_SEED`) that reproduces the problem.
       placeholder: |
-        1. Install or check out ...
-        2. Run ...
-        3. Observe ...
+        1. make build-loopd build-loopctl
+        2. node loopd/dist/server/daemon.js --socket /tmp/loopd.sock --db /tmp/loopd.sqlite
+        3. LOOPD_SOCKET=/tmp/loopd.sock ./bin/loopctl ...
     validations:
       required: true
 
@@ -108,11 +101,11 @@ body:
     id: diagnostics
     attributes:
       label: Sanitized diagnostics
-      description: Add relevant `loopx doctor`, error, or environment details after removing local paths, credentials, private state, and unrelated logs.
+      description: Add relevant `loopctl health`, `loopctl stats`, or error output after removing local paths, credentials, and private state.
       render: shell
 
   - type: textarea
     id: additional-context
     attributes:
       label: Additional context
-      description: Add public links, screenshots, or related issues when useful.
+      description: Add public links or related issues when useful.

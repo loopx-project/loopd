@@ -21,16 +21,16 @@ vet:
 	cd cmd/loopctl && $(GO) vet ./...
 
 test-go:
-	cd cmd/loopctl && $(GO) vet ./... && $(GO) test -race -v ./...
+	cd cmd/loopctl && $(GO) vet ./... && $(GO) test -race -count=1 ./...
 
 test: test-go
 	$(NODE) --no-warnings --experimental-sqlite --experimental-strip-types --test loopd/test/*.test.ts
 
-dst: build-loopd
+dst: build-loopd build-loopctl
 	$(NODE) --no-warnings --experimental-sqlite --experimental-strip-types --test tests/dst/*.test.ts
 
 bench: build-loopd build-loopctl
-	$(NODE) scripts/bench_loopd.mjs --markdown --ci-gate
+	$(NODE) --no-warnings scripts/bench_loopd.mjs --markdown --ci-gate
 
 ratchet:
 	$(PYTHON) scripts/ratchet_check.py
@@ -40,10 +40,12 @@ clean:
 
 help:
 	@echo "Targets:"
+	@echo "  build          Build loopd daemon and static Go loopctl binary"
 	@echo "  build-loopd    Compile loopd TypeScript daemon to loopd/dist/"
 	@echo "  build-loopctl  Build static Go loopctl binary to $(LOOPCTL_BIN) (gitignored)"
 	@echo "  test           Run Go race tests and loopd unit tests"
-	@echo "  dst            Run Deterministic Simulation Testing fault-injection suite"
-	@echo "  bench          Run head-to-head latency & WAL contention benchmark (--ci-gate)"
-	@echo "  ratchet        Run hard anti-entropy ratchet gate"
+	@echo "  test-go        Run Go vet and -race unit tests for cmd/loopctl"
+	@echo "  dst            Run Deterministic Simulation, SIGKILL, and CLI invariant suites"
+	@echo "  bench          Run UDS latency & WAL contention benchmark (--ci-gate)"
+	@echo "  ratchet        Run hard anti-entropy ratchet gate (<= 1 MiB, zero legacy paths)"
 	@echo "  clean          Remove build artifacts (bin/, loopd/dist/)"

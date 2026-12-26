@@ -1,17 +1,17 @@
 name: Usage story
-description: Optional public report from users who ran LoopX over time, not just once.
-title: "Usage story: [duration] / [task type]"
+description: Optional public report from users running loopd over extended multi-agent sessions.
+title: "Usage story: [duration] / [workload type]"
 labels: ["usage-story", "triage"]
 body:
   - type: markdown
     attributes:
       value: |
-        Thanks for sharing a longer-run LoopX story. This issue is optional and public.
-        Do not paste logs, absolute paths, credentials, internal project names, or goal contents.
+        Thanks for sharing a longer-run `loopd` story. This issue is optional and public.
+        Do not paste logs, absolute paths, credentials, internal project names, or `.loopd/` state contents.
   - type: dropdown
     id: duration
     attributes:
-      label: How long did the loop run?
+      label: How long did the daemon run?
       options:
         - Several hours
         - Several days
@@ -22,35 +22,35 @@ body:
     attributes:
       label: What did the run exercise?
       options:
-        - label: Resume after crash or reboot
-        - label: Resume after model or runtime switch
-        - label: Multiple agents or parallel lanes
-        - label: Human gates and approval
-        - label: Quota / budget control
-        - label: Handoff across sessions
+        - label: Crash or SIGKILL WAL recovery
+        - label: Multi-agent lease contention and fencing tokens
+        - label: Task DAG dependencies and superseding
+        - label: Idempotent turn settlement and SHA-256 ledger
+        - label: Atomic budget admission and spend
+        - label: Fail-closed verifier gates
   - type: input
     id: scale
     attributes:
       label: Approximate scale (optional)
-      description: Wall-clock duration, number of goals, or number of turns.
-      placeholder: "5 days / 3 goals"
+      description: Wall-clock duration, concurrent agents, goals, or settled turns.
+      placeholder: "5 days / 16 agents / 400 turns"
   - type: textarea
     id: blockers
     attributes:
       label: What broke, and how did you recover? (optional)
       description: Public-safe failure mode only; no logs or private details.
-      placeholder: "Lost a session after a reboot; resumed from the saved state and completed the goal."
+      placeholder: "Restarted loopd after a host reboot; stale socket unlinked cleanly and WAL replayed without data loss."
   - type: textarea
     id: outcome
     attributes:
-      label: What did LoopX help you finish? (optional)
+      label: What did loopd help you finish? (optional)
       description: One public-safe outcome sentence.
   - type: checkboxes
     id: boundaries
     attributes:
       label: Public/private boundary
       options:
-        - label: This issue does not contain logs, paths, credentials, internal project names, or goal contents.
+        - label: This issue does not contain logs, local paths, credentials, internal project names, or goal contents.
           required: true
   - type: checkboxes
     id: citation
