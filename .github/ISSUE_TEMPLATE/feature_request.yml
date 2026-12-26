@@ -1,19 +1,21 @@
 name: Feature Request
-description: Propose a concrete LoopX product or documentation improvement.
+description: Propose a concrete loopd protocol, daemon, CLI, or DST improvement.
 title: "[Feature]: "
 labels: ["enhancement", "triage"]
 body:
   - type: markdown
     attributes:
       value: |
-        Describe the problem and smallest useful outcome before prescribing a large implementation. Keep examples public-safe and free of credentials, private state, and internal material.
+        Describe the problem and smallest useful outcome before prescribing a large implementation. Keep examples public-safe and aligned with `README.md` non-goals (no GUI, installers, chat bots, or Python/dual-runtime bridges).
 
   - type: checkboxes
     id: preflight
     attributes:
       label: Preflight
       options:
-        - label: I searched existing issues, discussions, and contributor tasks for this request.
+        - label: I searched existing issues and discussions for this request.
+          required: true
+        - label: This request aligns with loopd's Unix daemon scope and explicit non-goals.
           required: true
         - label: This request and its attachments contain no credentials or private/internal material.
           required: true
@@ -24,10 +26,9 @@ body:
       label: Request origin
       description: What evidence motivates this request?
       options:
-        - Observed need in a real workflow
-        - Feedback from an assisted pilot or user
-        - Inferred by an AI agent and not yet observed
-        - Design or maintenance improvement
+        - Observed need in a real agent workflow
+        - DST or benchmark finding
+        - Protocol or maintenance improvement
     validations:
       required: true
 
@@ -43,7 +44,7 @@ body:
     id: use-case
     attributes:
       label: Use case
-      description: Show the workflow in which this capability would be used.
+      description: Show the workflow or RPC sequence where this capability would be used.
     validations:
       required: true
 
@@ -51,22 +52,20 @@ body:
     id: proposed-outcome
     attributes:
       label: Proposed outcome
-      description: Describe the observable behavior you want, without requiring one implementation.
+      description: Describe the observable protocol or CLI behavior you want.
     validations:
       required: true
 
   - type: dropdown
     id: area
     attributes:
-      label: LoopX area
-      description: Which public product area does this request target? Maintainers use this to apply the matching area label.
+      label: loopd area
       options:
-        - Control plane (goals, todos, quota, scheduler, registry, runtime)
-        - Benchmark boundary (adapters, runners, verifiers, scoring, evidence)
-        - Capability or extension (providers, adapters, skills)
-        - Public docs or presentation surface (README, protocols, dashboard)
-        - Build, packaging, installer, or CI
-        - Host or runtime integration
+        - loopd daemon / SQLite WAL single-writer storage
+        - Kernel primitives (goal, task, lease, turn, budget, verify)
+        - loopctl static Go CLI / NDJSON UDS protocol
+        - DST simulation, benchmark gate, or ratchet CI
+        - Documentation (README, PROTOCOL, ROADMAP)
         - Not sure
     validations:
       required: true
@@ -75,7 +74,7 @@ body:
     id: alternatives
     attributes:
       label: Alternatives considered
-      description: What existing command, extension, workflow, or smaller change did you consider?
+      description: What existing RPC, flag, or smaller change did you consider?
 
   - type: textarea
     id: scope

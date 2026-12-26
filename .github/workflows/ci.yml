@@ -24,9 +24,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
       - name: Enforce hard anti-entropy ratchet invariants
         env:
           EVENT_NAME: ${{ github.event_name }}
@@ -42,7 +39,7 @@ jobs:
             python3 scripts/ratchet_check.py
           fi
 
-  loopd-build-and-test:
+  loopd-build-and-dst:
     name: loopd Build & DST
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -52,11 +49,21 @@ jobs:
         with:
           node-version: "24"
           cache: npm
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: cmd/loopctl/go.mod
+          cache: false
       - name: Install Node toolchain dependencies
         run: npm ci
-      - name: Compile pre-compiled loopd daemon
-        run: npx tsc -p loopd/tsconfig.json
-      - name: Run loopd unit tests & DST fault-injection suite
+      - name: Compile pre-compiled loopd daemon and static loopctl
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx tsc -p loopd/tsconfig.json
+          mkdir -p bin
+          (cd cmd/loopctl && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../../bin/loopctl .)
+          test -x bin/loopctl
+      - name: Run loopd unit tests and DST invariant/crash suite
         shell: bash
         run: |
           set -euo pipefail
@@ -84,52 +91,16 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p bin
-          if [[ -f cmd/loopctl/go.mod ]]; then
-            (
-              cd cmd/loopctl
-              go vet ./...
-              go test -race -count=1 ./...
-              go build -o ../../bin/loopctl .
-            )
-          else
+          (
+            cd cmd/loopctl
             go vet ./...
             go test -race -count=1 ./...
-            go build -o bin/loopctl ./cmd/loopctl
-          fi
+            CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../../bin/loopctl .
+          )
           test -x bin/loopctl
-
-  core-property-tests:
-    name: Core Property Tests
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@v6
-        with:
-          node-version: "24"
-          cache: npm
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - name: Install dependencies
-        run: |
-          npm ci
-          python3 -m pip install --disable-pip-version-check pytest
-      - name: Type-check legacy control-plane boundary
-        run: npx tsc -p tsconfig.control-plane.json --noEmit
-      - name: Run TS & Python property-based tests
-        shell: bash
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          ts_pbt=(tests/property_core/*.test.ts)
-          test "${#ts_pbt[@]}" -gt 0 || { echo "::error::No TS property tests found" >&2; exit 1; }
-          node --no-warnings --experimental-sqlite --experimental-strip-types --test "${ts_pbt[@]}"
-          PYTHONPATH=. python3 -m pytest -q tests/property_core
 
   latency-gate:
     name: UDS Latency & WAL Gate
-    needs: [ratchet-gate, loopd-build-and-test, loopctl-go]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -142,17 +113,14 @@ jobs:
         with:
           go-version-file: cmd/loopctl/go.mod
           cache: false
-      - name: Build loopd & loopctl
+      - name: Build loopd and static loopctl
         shell: bash
         run: |
           set -euo pipefail
           npm ci
           npx tsc -p loopd/tsconfig.json
           mkdir -p bin
-          if [[ -f cmd/loopctl/go.mod ]]; then
-            (cd cmd/loopctl && go build -o ../../bin/loopctl .)
-          else
-            go build -o bin/loopctl ./cmd/loopctl
-          fi
+          (cd cmd/loopctl && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../../bin/loopctl .)
+          test -x bin/loopctl
       - name: Assert Go loopctl UDS P95 < 15 ms & 0 SQLITE_BUSY
         run: node --no-warnings scripts/bench_loopd.mjs --ci-gate

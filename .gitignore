@@ -1,51 +1,13 @@
+# OS & editor files
 .DS_Store
-.venv/
-.idea
-node_modules
-__pycache__/
-*.pyc
+.idea/
+
+# Node.js / TypeScript
+node_modules/
 *.tsbuildinfo
-*.egg-info/
 build/
 dist/
-.pytest_cache/
-.hypothesis/
-.ruff_cache/
-.mypy_cache/
-.coverage
-coverage.xml
 coverage/
-htmlcov/
-.playwright-cli/
-output/playwright/
-
-# Local/private operator skills. Generic, reusable contracts belong in docs or
-# product code; account-specific creator/operator skills stay outside git.
-skills/loopx-social-media/
-
-# Project-local private state. Keep real project paths, task ids, tokens,
-# internal logs, and active goal state outside the public repository.
-.local/
-.loopx/
-.goal-harness/
-.goal-wrapper.local/
-.codex/goals/
-.opencode/goals/
-goals/**/ACTIVE_GOAL_STATE.md
-goals/**/ACTIVE_GOAL_STATE.md.lock
-/runtime/
-logs/
-
-# Legacy semantic census reports are derived locally, never repository authority.
-/loopx/semantics/inventory_v0.json
-/loopx/semantics/project_registry_io_manifest_v1.json
-
-# Frontend delivery artifacts are built and qualified from source.
-/loopx/web/chat/
-/loopx/web/.chat-build-*/
-
-# pytest-split measured split baseline (CI cache, never committed)
-.test_durations
 
 # loopd build artifacts and local runtime state
 bin/
@@ -53,3 +15,6 @@ loopd/dist/
 *.sock
 *.sqlite*
 .loopd/
+.local/
+/runtime/
+logs/
