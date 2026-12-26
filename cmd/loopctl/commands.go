@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-const Version = "0.2.0"
+const Version = "0.3.0"
 
 const (
 	DefaultWatchTimeoutMS    = 25000
@@ -92,6 +92,42 @@ func (s *stringList) Set(v string) error {
 		if part = strings.TrimSpace(part); part != "" {
 			*s = append(*s, part)
 		}
+	}
+	return nil
+}
+
+type repeatedString []string
+
+func (s *repeatedString) String() string { return strings.Join(*s, ",") }
+
+func (s *repeatedString) Set(v string) error {
+	if trimmed := strings.TrimSpace(v); trimmed != "" {
+		*s = append(*s, trimmed)
+	}
+	return nil
+}
+
+type int64List []int64
+
+func (l *int64List) String() string {
+	parts := make([]string, len(*l))
+	for i, v := range *l {
+		parts[i] = strconv.FormatInt(v, 10)
+	}
+	return strings.Join(parts, ",")
+}
+
+func (l *int64List) Set(v string) error {
+	for _, part := range strings.Split(v, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		n, err := strconv.ParseInt(part, 10, 64)
+		if err != nil || n <= 0 {
+			return fmt.Errorf("invalid sequence number %q (must be integer > 0)", part)
+		}
+		*l = append(*l, n)
 	}
 	return nil
 }
@@ -198,6 +234,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runBudget(&cfg, rest[1:], stdout, stderr)
 	case "verify":
 		return runVerify(&cfg, rest[1:], stdout, stderr)
+	case "board":
+		return runBoard(&cfg, rest[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "loopctl: unknown command %q (run 'loopctl --help')\n", rest[0])
 		return ExitUsageConn
@@ -230,6 +268,7 @@ Commands:
   turn                   Turn & ledger (begin|event|settle|recover|ledger|watch)
   budget                 Budget accounting (configure|admit|spend|void|release|status)
   verify                 Verifier gates (gate|register|record|decide|eval)
+  board                  Agent state board (register|post|read|wait|snapshot)
 `)
 }
 
@@ -2074,5 +2113,310 @@ func runVerify(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 		"decide_human":  decideFn,
 		"eval":          evalFn,
 		"evaluate":      evalFn,
+	}, stdout, stderr)
+}
+
+// --- board register|post|read|wait|snapshot ---
+
+func runBoard(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
+	waitFn := func(a []string) int {
+		callCfg := *cfg
+		var goalID, agentID string
+		var channels stringList
+		var afterSeq, timeoutMS, limit optInt64
+		var mentionsOnly optBool
+
+		fs := newSubFlagSet("loopctl board wait", &callCfg)
+		bindStr(fs, &goalID, "Goal ID", "goal", "goal-id")
+		bindStr(fs, &agentID, "Agent ID", "agent", "agent-id")
+		fs.Var(&channels, "channels", "Comma-separated board channels")
+		fs.Var(&channels, "channel", "Comma-separated board channels")
+		bindInt(fs, &afterSeq, "Wait for board messages strictly after sequence number", "after-seq")
+		fs.Var(&mentionsOnly, "mentions-only", "Wake only on mentions/broadcasts (default true)")
+		bindInt(fs, &timeoutMS, "Long-poll timeout in ms (default 25000, max 60000)", "timeout-ms")
+		bindInt(fs, &limit, "Max messages to return", "limit")
+
+		pos, err := parseFlexible(fs, a)
+		if err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				fmt.Fprintln(stdout, "Usage: loopctl board wait --goal <id> --agent <id> [--channels main,backend] [--after-seq N] [--mentions-only=true|false] [--timeout-ms N] [--limit N]")
+				return ExitOK
+			}
+			fmt.Fprintf(stderr, "loopctl board wait: %v\n", err)
+			return ExitUsageConn
+		}
+		fillPos(pos, &goalID, &agentID)
+		if goalID == "" || agentID == "" {
+			fmt.Fprintln(stderr, "loopctl board wait: --goal and --agent are required")
+			return ExitUsageConn
+		}
+		if err := validateNonNegative("after-seq", afterSeq); err != nil {
+			fmt.Fprintf(stderr, "loopctl board wait: %v\n", err)
+			return ExitUsageConn
+		}
+		if err := validateNonNegative("timeout-ms", timeoutMS); err != nil {
+			fmt.Fprintf(stderr, "loopctl board wait: %v\n", err)
+			return ExitUsageConn
+		}
+		if err := validatePositive("limit", limit); err != nil {
+			fmt.Fprintf(stderr, "loopctl board wait: %v\n", err)
+			return ExitUsageConn
+		}
+
+		p := map[string]any{"goal_id": goalID, "agent_id": agentID}
+		if len(channels) > 0 {
+			p["channels"] = []string(channels)
+		}
+		if afterSeq.set {
+			p["after_seq"] = afterSeq.val
+		}
+		if mentionsOnly.set {
+			p["mentions_only"] = mentionsOnly.val
+		}
+		if timeoutMS.set {
+			p["timeout_ms"] = timeoutMS.val
+		}
+		if limit.set {
+			p["limit"] = limit.val
+		}
+
+		callCfg.timeout = resolveWatchClientTimeout(callCfg.timeout, timeoutMS)
+		return executeRPC(&callCfg, "board.watch", p, stdout, stderr)
+	}
+
+	return dispatchSub("board", "register|post|read|wait|snapshot", args, map[string]func([]string) int{
+		"register": func(a []string) int {
+			var goalID, agentID, role, state string
+			var channels stringList
+			var mentionsOnly optBool
+			return runSubRPC(cfg, "board register", "loopctl board register --goal <id> --agent <id> [--role worker|reviewer|coordinator] [--state working|waiting|stopped|killed] [--channels main,backend] [--mentions-only=true|false]", "board.register", a,
+				func(fs *flag.FlagSet) {
+					bindStr(fs, &goalID, "Goal ID", "goal", "goal-id")
+					bindStr(fs, &agentID, "Agent ID", "agent", "agent-id")
+					bindStr(fs, &role, "Agent role (worker|reviewer|coordinator)", "role")
+					bindStr(fs, &state, "Agent state (working|waiting|stopped|killed)", "state")
+					fs.Var(&channels, "channels", "Comma-separated subscribed channels")
+					fs.Var(&channels, "channel", "Comma-separated subscribed channels")
+					fs.Var(&mentionsOnly, "mentions-only", "Wake only on mentions (default true)")
+				},
+				func(pos []string) (map[string]any, error) {
+					fillPos(pos, &goalID, &agentID)
+					if goalID == "" || agentID == "" {
+						return nil, &UsageError{Msg: "--goal and --agent are required"}
+					}
+					if state != "" {
+						if err := validateEnum("state", state, "working", "waiting", "stopped", "killed"); err != nil {
+							return nil, err
+						}
+					}
+					p := map[string]any{"goal_id": goalID, "agent_id": agentID}
+					if role != "" {
+						p["role"] = role
+					}
+					if state != "" {
+						p["state"] = state
+					}
+					if len(channels) > 0 {
+						p["channels"] = []string(channels)
+					}
+					if mentionsOnly.set {
+						p["mentions_only"] = mentionsOnly.val
+					}
+					return p, nil
+				}, stdout, stderr)
+		},
+		"post": func(a []string) int {
+			var goalID, sender, channel, kind, visibility, effectID, body string
+			var mentions stringList
+			var refs int64List
+			var artifacts repeatedString
+			var ifChannelSeq optInt64
+			return runSubRPC(cfg, "board post", "loopctl board post --goal <id> --sender <id> [--channel main] [--mention a1,a2] [--kind brief|update|review|blocker|handoff|done|decision] [--refs 12,15] [--artifact path1] [--visibility public|agent_only|quiet_for_people] [--if-channel-seq N] [--effect-id id] <body>", "board.post", a,
+				func(fs *flag.FlagSet) {
+					bindStr(fs, &goalID, "Goal ID", "goal", "goal-id")
+					bindStr(fs, &sender, "Sender agent ID", "sender", "from")
+					bindStr(fs, &channel, "Board channel (default main)", "channel", "ch")
+					fs.Var(&mentions, "mention", "Comma-separated mention targets")
+					fs.Var(&mentions, "mentions", "Comma-separated mention targets")
+					bindStr(fs, &kind, "Message kind (brief|update|review|blocker|handoff|done|decision)", "kind")
+					fs.Var(&refs, "refs", "Comma-separated referenced board seq numbers")
+					fs.Var(&refs, "ref", "Referenced board seq number")
+					fs.Var(&artifacts, "artifact", "Artifact pointer (repeatable)")
+					fs.Var(&artifacts, "artifacts", "Artifact pointer (repeatable)")
+					bindStr(fs, &visibility, "Visibility (public|agent_only|quiet_for_people)", "visibility")
+					bindInt(fs, &ifChannelSeq, "Scoped freshness gate max channel sequence", "if-channel-seq")
+					bindStr(fs, &effectID, "Idempotency effect ID", "effect-id")
+					bindStr(fs, &body, "Message body (or pass positionally)", "body")
+				},
+				func(pos []string) (map[string]any, error) {
+					if body == "" {
+						body = strings.Join(pos, " ")
+					} else if len(pos) > 0 {
+						return nil, &UsageError{Msg: "unexpected positional arguments when --body is set"}
+					}
+					if goalID == "" || sender == "" || strings.TrimSpace(body) == "" {
+						return nil, &UsageError{Msg: "--goal, --sender, and non-empty body are required"}
+					}
+					if kind != "" {
+						if err := validateEnum("kind", kind, "brief", "update", "review", "blocker", "handoff", "done", "decision"); err != nil {
+							return nil, err
+						}
+					}
+					if visibility != "" {
+						if err := validateEnum("visibility", visibility, "public", "agent_only", "quiet_for_people"); err != nil {
+							return nil, err
+						}
+					}
+					if err := validateNonNegative("if-channel-seq", ifChannelSeq); err != nil {
+						return nil, err
+					}
+					p := map[string]any{"goal_id": goalID, "sender": sender, "body": body}
+					if channel != "" {
+						p["channel"] = channel
+					}
+					if len(mentions) > 0 {
+						p["mentions"] = []string(mentions)
+					}
+					if kind != "" {
+						p["kind"] = kind
+					}
+					if len(refs) > 0 {
+						p["refs"] = []int64(refs)
+					}
+					if len(artifacts) > 0 {
+						p["artifacts"] = []string(artifacts)
+					}
+					if visibility != "" {
+						p["visibility"] = visibility
+					}
+					if ifChannelSeq.set {
+						p["if_channel_seq"] = ifChannelSeq.val
+					}
+					if effectID != "" {
+						p["effect_id"] = effectID
+					}
+					return p, nil
+				}, stdout, stderr)
+		},
+		"read": func(a []string) int {
+			var goalID, agentID, channel string
+			var afterSeq, limit, maxBytes optInt64
+			var seqs int64List
+			var kinds stringList
+			var advanceCursor optBool
+			return runSubRPC(cfg, "board read", "loopctl board read --goal <id> [--agent <id>] [--channel main] [--after-seq N] [--seqs 12,15] [--kinds k1,k2] [--limit N] [--max-bytes N] [--advance-cursor]", "board.read", a,
+				func(fs *flag.FlagSet) {
+					bindStr(fs, &goalID, "Goal ID", "goal", "goal-id")
+					bindStr(fs, &agentID, "Agent ID", "agent", "agent-id")
+					bindStr(fs, &channel, "Channel filter (default *)", "channel", "ch")
+					bindInt(fs, &afterSeq, "Return messages strictly after sequence number", "after-seq")
+					fs.Var(&seqs, "seqs", "Comma-separated point-lookup sequence numbers")
+					fs.Var(&kinds, "kinds", "Comma-separated message kinds filter")
+					bindInt(fs, &limit, "Max messages to return", "limit")
+					bindInt(fs, &maxBytes, "Max total body bytes budget", "max-bytes")
+					fs.Var(&advanceCursor, "advance-cursor", "Advance agent last_read_seq cursor safely")
+				},
+				func(pos []string) (map[string]any, error) {
+					fillPos(pos, &goalID)
+					if goalID == "" {
+						return nil, &UsageError{Msg: "--goal is required"}
+					}
+					if advanceCursor.set && advanceCursor.val && agentID == "" {
+						return nil, &UsageError{Msg: "--agent is required when --advance-cursor is set"}
+					}
+					if err := validateNonNegative("after-seq", afterSeq); err != nil {
+						return nil, err
+					}
+					if err := validatePositive("limit", limit); err != nil {
+						return nil, err
+					}
+					if err := validatePositive("max-bytes", maxBytes); err != nil {
+						return nil, err
+					}
+					for _, k := range kinds {
+						if err := validateEnum("kinds", k, "brief", "update", "review", "blocker", "handoff", "done", "decision"); err != nil {
+							return nil, err
+						}
+					}
+					p := map[string]any{"goal_id": goalID}
+					if agentID != "" {
+						p["agent_id"] = agentID
+					}
+					if channel != "" {
+						p["channel"] = channel
+					}
+					if afterSeq.set {
+						p["after_seq"] = afterSeq.val
+					}
+					if len(seqs) > 0 {
+						p["seqs"] = []int64(seqs)
+					}
+					if len(kinds) > 0 {
+						p["kinds"] = []string(kinds)
+					}
+					if limit.set {
+						p["limit"] = limit.val
+					}
+					if maxBytes.set {
+						p["max_bytes"] = maxBytes.val
+					}
+					if advanceCursor.set {
+						p["advance_cursor"] = advanceCursor.val
+					}
+					return p, nil
+				}, stdout, stderr)
+		},
+		"wait":  waitFn,
+		"watch": waitFn,
+		"snapshot": func(a []string) int {
+			var goalID, agentID, channel string
+			var sinceSeq, messageLimit, maxBytes optInt64
+			var noMessages optBool
+			return runSubRPC(cfg, "board snapshot", "loopctl board snapshot --goal <id> [--agent <id>] [--channel main] [--since-seq N] [--no-messages] [--message-limit N] [--max-bytes N]", "board.snapshot", a,
+				func(fs *flag.FlagSet) {
+					bindStr(fs, &goalID, "Goal ID", "goal", "goal-id")
+					bindStr(fs, &agentID, "Agent ID", "agent", "agent-id")
+					bindStr(fs, &channel, "Channel filter", "channel", "ch")
+					bindInt(fs, &sinceSeq, "Unread messages strictly after sequence number", "since-seq")
+					fs.Var(&noMessages, "no-messages", "Omit unread messages from state panel snapshot")
+					bindInt(fs, &messageLimit, "Max unread messages to include", "message-limit", "limit")
+					bindInt(fs, &maxBytes, "Max unread body bytes budget", "max-bytes")
+				},
+				func(pos []string) (map[string]any, error) {
+					fillPos(pos, &goalID)
+					if goalID == "" {
+						return nil, &UsageError{Msg: "--goal is required"}
+					}
+					if err := validateNonNegative("since-seq", sinceSeq); err != nil {
+						return nil, err
+					}
+					if err := validatePositive("message-limit", messageLimit); err != nil {
+						return nil, err
+					}
+					if err := validatePositive("max-bytes", maxBytes); err != nil {
+						return nil, err
+					}
+					p := map[string]any{"goal_id": goalID}
+					if agentID != "" {
+						p["agent_id"] = agentID
+					}
+					if channel != "" {
+						p["channel"] = channel
+					}
+					if sinceSeq.set {
+						p["since_seq"] = sinceSeq.val
+					}
+					if noMessages.set {
+						p["include_messages"] = !noMessages.val
+					}
+					if messageLimit.set {
+						p["message_limit"] = messageLimit.val
+					}
+					if maxBytes.set {
+						p["max_bytes"] = maxBytes.val
+					}
+					return p, nil
+				}, stdout, stderr)
+		},
 	}, stdout, stderr)
 }

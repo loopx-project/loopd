@@ -1,10 +1,10 @@
-# loopd Protocol Specification (`v1`, Schema `v2`)
+# loopd Protocol Specification (`v1`, Schema `v3`)
 
-This document specifies the wire framing, concurrency and durability semantics, error model, SQLite Schema v2 tables, and RPC methods exposed by `loopd` over a local Unix Domain Socket. Wire framing remains backward-compatible (`protocol_version: "v1"`), while storage and kernel semantics target Schema v2 (`schema_version: 2` surfaced by `system.health`).
+This document specifies the wire framing, concurrency and durability semantics, error model, SQLite Schema v3 tables, and RPC methods exposed by `loopd` over a local Unix Domain Socket. Wire framing remains backward-compatible (`protocol_version: "v1"`), while storage and kernel semantics target Schema v3 (`schema_version: 3` surfaced by `system.health`), adding the **State-Panel-First Agent Board (`board.*`)**.
 
 ## 1. Method Inventory
 
-`loopd` exposes **6 unchanged orthogonal kernel primitives** plus `system` daemon administration (**36 RPCs total**: `3` system + `33` core):
+`loopd` exposes **7 orthogonal kernel primitives** plus `system` daemon administration (**41 RPCs total**: `3` system + `38` core):
 
 | Namespace | Count | Methods |
 | --- | --- | --- |
@@ -15,6 +15,7 @@ This document specifies the wire framing, concurrency and durability semantics, 
 | `turn` | 6 | `begin`, `record_event`, `settle`, `recover`, `ledger`, `watch` |
 | `budget` | 6 | `configure`, `admit`, `spend`, `void`, `release`, `status` |
 | `verify` | 4 | `register_gate`, `record_result`, `decide_human`, `evaluate` |
+| `board` | 5 | `register`, `post`, `read`, `watch`, `snapshot` |
 
 ## 2. Transport and Wire Framing
 
@@ -27,7 +28,7 @@ This document specifies the wire framing, concurrency and durability semantics, 
 - **Safe stale-socket recovery**: If `socketPath` already exists on startup, `loopd` probes it with `connect()`.
   - If a live daemon accepts the connection, startup MUST fail fast with `EADDRINUSE` and NEVER unlink the live socket.
   - If the probe fails with `ECONNREFUSED`, `loopd` unlinks the stale socket file and binds cleanly.
-- **Graceful shutdown**: On `system.shutdown`, `SIGTERM`, or `SIGINT`, `loopd` stops accepting new connections, immediately aborts all parked `turn.watch` long-poll waiters with `UNAVAILABLE` *before* draining regular in-flight requests (preventing shutdown stalls), flushes queued writes, runs `PRAGMA wal_checkpoint(PASSIVE)`, closes SQLite handles, and unlinks the socket and PID files.
+- **Graceful shutdown**: On `system.shutdown`, `SIGTERM`, or `SIGINT`, `loopd` stops accepting new connections, immediately aborts all parked `turn.watch` and `board.watch` long-poll waiters with `UNAVAILABLE` *before* draining regular in-flight requests (preventing shutdown stalls), flushes queued writes, runs `PRAGMA wal_checkpoint(PASSIVE)`, closes SQLite handles, and unlinks the socket and PID files.
 
 ### 2.2 NDJSON Envelopes
 
@@ -63,9 +64,9 @@ Framing rules:
 - **Writer handle** (1 dedicated read-write handle):
   `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`, `PRAGMA journal_size_limit = 67108864`, `PRAGMA temp_store = MEMORY`, `PRAGMA busy_timeout = 5000`, `PRAGMA foreign_keys = ON`.
 - **Group commit batching**: Concurrent mutating RPCs enqueue into an in-process single-writer actor and flush together inside a single `BEGIN IMMEDIATE ... COMMIT` transaction (default `--max-batch 64`, `--flush-ms 2`; flushes immediately when queue length reaches `maxBatchSize`).
-- **Post-commit watch hook**: Immediately after `COMMIT` succeeds (never on rollback), the writer notifies `LedgerWatchHub` with the current `MAX(ledger_events.seq)` so parked `turn.watch` calls wake with sub-millisecond latency, zero polling, and zero per-watcher event buffering.
+- **Post-commit watch hook**: Immediately after `COMMIT` succeeds (never on rollback), the writer notifies `LedgerWatchHub` with the current `MAX(ledger_events.seq)` (skipped when zero ledger watchers are active) and any committed `BoardCommitNotice` records so parked `turn.watch` and targeted `board.watch` calls wake with sub-millisecond latency, zero polling, and zero per-watcher event buffering.
 - **Per-operation savepoint isolation**: Each operation `i` inside a batch executes inside `SAVEPOINT sp_i`. On success `RELEASE sp_i`; on business error `ROLLBACK TO sp_i; RELEASE sp_i`. A rejected write never aborts valid sibling writes in the same batch.
-- **Read-only pool**: Read-only RPCs (`system.health`, `system.stats`, `goal.get`, `goal.list`, `task.get`, `task.list`, `turn.recover`, `turn.ledger`, `turn.watch`, `budget.admit` when `!reserve`, `budget.status`, `verify.evaluate`) execute on a pool of `readOnly: true` handles with `PRAGMA query_only = ON`, `PRAGMA busy_timeout = 5000`, and `PRAGMA temp_store = MEMORY` without blocking behind write flushes.
+- **Read-only pool**: Read-only RPCs (`system.health`, `system.stats`, `goal.get`, `goal.list`, `task.get`, `task.list`, `turn.recover`, `turn.ledger`, `turn.watch`, `budget.admit` when `!reserve`, `budget.status`, `verify.evaluate`, `board.read` when `!advance_cursor`, `board.snapshot`, and `board.watch` reads) execute on a pool of `readOnly: true` handles with `PRAGMA query_only = ON`, `PRAGMA busy_timeout = 5000`, and `PRAGMA temp_store = MEMORY` without blocking behind write flushes.
 
 ### 3.2 Locale-Invariant SHA-256 Canonicalization (`INV-4`)
 
@@ -80,12 +81,12 @@ All digests (`request_digest`, `ledger_events.digest`) are computed as lowercase
 
 ### 3.3 Idempotent `effect_id` CAS Semantics (`INV-4`, `INV-5`)
 
-Idempotent mutating RPCs (`turn.settle`, `budget.admit` with `reserve: true`, `budget.spend`, `verify.decide_human`) require a caller-supplied `effect_id` and compute `request_digest = sha256(canonicalJson(normalized_params))`:
+Idempotent mutating RPCs (`turn.settle`, `budget.admit` with `reserve: true`, `budget.spend`, `verify.decide_human`, and `board.post` when `effect_id` is supplied) compute `request_digest = sha256(canonicalJson(normalized_params))`:
 
 - The mutation and its `idempotency_receipts(effect_id, request_digest, response_json, created_at_ms)` row commit atomically in the same SQLite transaction.
-- **Exact replay** (same `effect_id`, identical `request_digest`): returns the persisted `response_json` (`replayed: true`) with zero side-effect re-execution (no double-debit, no duplicate ledger row).
+- **Exact replay** (same `effect_id`, identical `request_digest`): returns the persisted `response_json` (`replayed: true`) with zero side-effect re-execution (no double-debit, no duplicate ledger or board row).
 - **Conflicting replay** (same `effect_id`, different `request_digest`): rejected atomically with `CONFLICT`.
-- **Idempotency precedence over `if_ledger_seq`**: On idempotent RPCs that also accept `if_ledger_seq` (`turn.settle`, `verify.decide_human`), `idempotency_receipts` MUST be checked **before** `if_ledger_seq` freshness gating so retries of an already-committed `effect_id` succeed even after subsequent ledger events have advanced `MAX(seq)`.
+- **Idempotency precedence over freshness gates**: On idempotent RPCs that also accept `if_ledger_seq` (`turn.settle`, `verify.decide_human`) or `if_channel_seq` (`board.post`), `idempotency_receipts` MUST be checked **before** freshness gating so retries of an already-committed `effect_id` succeed even after subsequent events advance `MAX(seq)`.
 - **`effect_ref` symmetry (`INV-5`)**: `budget.spend` ALWAYS records `effect_ref = effect_id` symmetrically whether the caller supplies `todo_id`, `replan_id`, both, or neither.
 
 ### 3.4 Monotonic Fencing Tokens (`INV-9`)
@@ -95,14 +96,15 @@ Idempotent mutating RPCs (`turn.settle`, `budget.admit` with `reserve: true`, `b
 - `lease.release` MUST verify exact `(owner, fencing_token)` match and clears active ownership while preserving the high-water `fencing_token`.
 - Mutating a leased task (`task.complete`, `task.fail`, `task.supersede`, `task.wait`, `task.requeue`) or settling a turn (`turn.settle` with `fencing_token`) with a stale or mismatched `fencing_token` fails with `LEASE_EXPIRED` or `CONFLICT`.
 
-### 3.5 Optimistic Version CAS and FreshnessGate (`if_ledger_seq`)
+### 3.5 Optimistic Version CAS and FreshnessGates (`if_ledger_seq`, `if_channel_seq`)
 
 - **Optimistic row version**: `goals.version` and `tasks.version` initialize to `1` and increment by `+1` on every committed mutation. Supplying `expected_version` fails atomically with `CONFLICT` if `current_version !== expected_version`.
-- **FreshnessGate (`if_ledger_seq`)**: Optional non-negative integer accepted on `goal.transition`, `task.{add,claim,complete,fail,supersede,wait,requeue}`, `turn.{begin,settle}`, and `verify.{register_gate,record_result,decide_human}`. Checked inside the single-writer SQLite transaction via `SELECT COALESCE(MAX(seq), 0) FROM ledger_events WHERE goal_id = ?`: if `current_seq > if_ledger_seq`, the mutation fails atomically with `CONFLICT` and error details `{"goal_id", "expected_seq", "current_seq"}`. As specified in Section 3.3, `idempotency_receipts` takes precedence before `if_ledger_seq` on idempotent RPCs.
+- **Goal-wide FreshnessGate (`if_ledger_seq`)**: Optional non-negative integer accepted on `goal.transition`, `task.{add,claim,complete,fail,supersede,wait,requeue}`, `turn.{begin,settle}`, and `verify.{register_gate,record_result,decide_human}`. Checked inside the single-writer SQLite transaction via `SELECT COALESCE(MAX(seq), 0) FROM ledger_events WHERE goal_id = ?`: if `current_seq > if_ledger_seq`, the mutation fails atomically with `CONFLICT` and error details `{"goal_id", "expected_seq", "current_seq"}`.
+- **Channel-scoped FreshnessGate (`if_channel_seq`)**: Optional non-negative integer accepted on `board.post`. Checked inside the single-writer SQLite transaction via `SELECT COALESCE(MAX(seq), 0) FROM board_messages WHERE goal_id = ? AND channel = ?`: if `current_seq > if_channel_seq`, the post fails atomically with `CONFLICT` and details `{"goal_id", "channel", "expected_seq", "current_seq", "missed_count"}`, avoiding false conflicts across independent channels. As specified in Section 3.3, `idempotency_receipts` takes precedence before both freshness gates on idempotent RPCs.
 
-### 3.6 Backing SQLite Schema Summary (`Schema v2`, 12 Tables)
+### 3.6 Backing SQLite Schema Summary (`Schema v3`, 14 Tables)
 
-Idempotent `migrateSchema(db)` inspects `PRAGMA table_info(...)` before applying `ALTER TABLE`, creates `budget_reservations` and v2 indexes, and migrates legacy `turns.status = 'active'` rows to canonical `'running'`, allowing both fresh v0.2 databases and existing v0.1 databases to upgrade in place without data loss.
+Idempotent `migrateSchema(db)` inspects `PRAGMA table_info(...)` before applying `ALTER TABLE`, creates `budget_reservations`, `board_members`, `board_messages`, and v2/v3 indexes, and migrates legacy `turns.status = 'active'` rows to canonical `'running'`, allowing fresh v0.3 databases and existing v0.1/v0.2 databases to upgrade in place without data loss.
 
 | Table | Primary Key / Key Columns |
 | --- | --- |
@@ -118,20 +120,22 @@ Idempotent `migrateSchema(db)` inspects `PRAGMA table_info(...)` before applying
 | `verifier_gates` | `id PK, goal_id, name, required, spec_json, created_at_ms, kind ('automated'\|'human'), task_id` |
 | `verifier_results` | `id PK, gate_id, goal_id, turn_id, passed, evidence_json, created_at_ms, decision ('approve'\|'reject'\|'redirect'), actor, note, effect_id UNIQUE` |
 | `idempotency_receipts` | `effect_id PK, request_digest, response_json, created_at_ms` |
+| `board_members` | `(goal_id, agent_id) PK, role (DEFAULT 'worker'), state ('working'\|'waiting'\|'stopped'\|'killed'), channels_json (DEFAULT '["main"]'), parked_since_seq, mentions_only (DEFAULT 1), last_read_seq, last_post_seq, updated_at_ms` |
+| `board_messages` | `seq INTEGER PK AUTOINCREMENT, goal_id, channel (DEFAULT 'main'), sender, mentions_json, kind ('brief'\|'update'\|'review'\|'blocker'\|'handoff'\|'done'\|'decision'), refs_json, artifacts_json, visibility ('public'\|'agent_only'\|'quiet_for_people'), body, effect_id (UNIQUE WHERE NOT NULL), created_at_ms` |
 
 ## 4. Error Codes
 
 | Code | Meaning | Retryable | Primary Triggers |
 | --- | --- | --- | --- |
-| `INVALID_ARGUMENT` | Malformed frame, invalid/missing field, unconditioned `waiting_external`, negative units, frame `> 4 MiB` | No | Any RPC |
-| `NOT_FOUND` | Referenced `goal_id`, `task_id`, `turn_id`, `gate_id`, `resource_key`, or `effect_id` does not exist | No | `*.get`, `transition`, `claim`, `complete`, `fail`, `supersede`, `wait`, `requeue`, `renew`, `release`, `settle`, `void`, `budget.release`, `record_result`, `decide_human` |
-| `CONFLICT` | `expected_version` mismatch, stale `if_ledger_seq`, illegal state transition, `effect_id` digest mismatch, active lease held by peer, unmet upstream deps, `not_before_ms > now`, attempts exhausted, already settled/voided/non-human gate | Re-read first | `goal.transition`, `task.*`, `lease.acquire/release`, `turn.settle`, `budget.admit/spend/void/release`, `verify.decide_human` |
+| `INVALID_ARGUMENT` | Malformed frame, invalid/missing field, invalid/killed `@mention`, `body > 64 KiB`, unconditioned `waiting_external`, negative units, frame `> 4 MiB` | No | Any RPC |
+| `NOT_FOUND` | Referenced `goal_id`, `task_id`, `turn_id`, `gate_id`, `resource_key`, or `effect_id` does not exist | No | `*.get`, `transition`, `claim`, `complete`, `fail`, `supersede`, `wait`, `requeue`, `renew`, `release`, `settle`, `void`, `budget.release`, `record_result`, `decide_human`, `board.*` |
+| `CONFLICT` | `expected_version` mismatch, stale `if_ledger_seq` / `if_channel_seq`, illegal state transition, `effect_id` digest mismatch, active lease held by peer, unmet upstream deps, `not_before_ms > now`, attempts exhausted, already settled/voided/non-human gate | Re-read first | `goal.transition`, `task.*`, `lease.acquire/release`, `turn.settle`, `budget.admit/spend/void/release`, `verify.decide_human`, `board.post` |
 | `LEASE_EXPIRED` | Lease past `expires_at_ms` or supplied `fencing_token` stale/mismatched | Re-acquire | `lease.renew`, `lease.release`, `task.claim/complete/fail/supersede/wait/requeue`, `turn.settle` |
 | `CYCLE_DETECTED` | Dependency edge introduces a cycle (including self-dependency) in `task_deps` | No | `task.add`, `task.supersede`, `verify.decide_human` (`redirect`) |
 | `BUDGET_EXCEEDED` | Requested spend/reservation/limit violates `spent_units + reserved_units + units <= limit_units` | No | `budget.configure`, `budget.admit` (`reserve: true`), `budget.spend` |
 | `GATE_FAILED` | Required verification gate missing or latest result failed (`passed = 0`) | After re-verify | `verify.evaluate` (`strict: true`), guarded `goal.transition` |
 | `METHOD_NOT_FOUND` | Unknown RPC method name | No | Router dispatch |
-| `UNAVAILABLE` | Daemon shutting down or `turn.watch` concurrent watcher cap (`512`) reached | Backoff/reconnect | `turn.watch`, in-flight shutdown abort |
+| `UNAVAILABLE` | Daemon shutting down or `turn.watch`/`board.watch` concurrent watcher cap (`512`) reached | Backoff/reconnect | `turn.watch`, `board.watch`, in-flight shutdown abort |
 | `INTERNAL_ERROR` | Unexpected storage or runtime failure | Inspect logs | Any RPC |
 
 ## 5. RPC Specifications
@@ -147,13 +151,13 @@ Shared v0.2 value shapes:
 
 - **`system.health`** (read)
   - Params: `{}`
-  - Result: `{"status":"ok","pid":12345,"uptime_ms":1042,"socket":"/tmp/loopd.sock","db":"/tmp/loopd.sqlite","protocol_version":"v1","schema_version":2}`
+  - Result: `{"status":"ok","pid":12345,"uptime_ms":1042,"socket":"/tmp/loopd.sock","db":"/tmp/loopd.sqlite","protocol_version":"v1","schema_version":3}`
 - **`system.stats`** (read)
   - Params: `{}`
   - Result: `{"pid":12345,"uptime_ms":1042,"protocol_version":"v1","socket":"/tmp/loopd.sock","db":"/tmp/loopd.sqlite","total_requests":1200,"total_errors":3,"in_flight":2,"active_connections":4,"latency_ms":{"count":1200,"min":0.1,"max":4.2,"mean":0.5,"p50":0.4,"p95":1.2,"p99":2.8},"storage":{"batchesCommitted":42,"opsCommitted":960,"opsFailed":3,"avgBatchSize":22.8,"maxBatchSize":64,"queueDepth":0,"busyErrors":0,"walMode":"wal","synchronous":"normal","readPoolSize":4,"totalReads":240}}` (storage fields are also surfaced at top level for compatibility).
 - **`system.shutdown`** (admin)
   - Params: `{}`
-  - Result: `{"status":"shutting_down","pid":12345}` — aborts parked `turn.watch` waiters immediately with `UNAVAILABLE`, drains regular in-flight requests, flushes pending WAL writes, checkpoints, closes handles, and unlinks socket/PID files.
+  - Result: `{"status":"shutting_down","pid":12345}` — aborts parked `turn.watch` and `board.watch` waiters immediately with `UNAVAILABLE`, drains regular in-flight requests, flushes pending WAL writes, checkpoints, closes handles, and unlinks socket/PID files.
 
 ### 5.2 `goal.*` (4 RPCs)
 
@@ -366,12 +370,75 @@ Result shape: `{"id","gate_id","goal_id","turn_id","passed","evidence","created_
   - Semantics: **Fail-closed**. `passed` is `true` ONLY when every `required = 1` gate in scope (all gates for `goal_id`, or scoped to `task_id` when specified) has a latest result with `passed = 1`. When `strict: true` and `passed === false`, returns `GATE_FAILED`.
   - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `GATE_FAILED`.
 
+### 5.8 `board.*` (5 RPCs — State-Panel-First Agent Board)
+
+Core design philosophy: **90% deterministic State Panel (Goal, Roster, Task DAG, Leases, Budget) + 10% structured `@mention` Doorbell Notes — NOT an unbounded chatroom**. Deterministic SQLite state remains the sole source of truth; `board.*` adds O(1) presence/roster projection, zero-thundering-herd `@mention` wakeups, truncation-safe cursors, and pointer-first handoffs.
+
+Shared v0.3 value shapes:
+- Identifiers (`agent_id`, `sender`, `channel`): `^[a-zA-Z0-9._-]{1,64}$`.
+- `MemberState`: `"working" | "waiting" | "stopped" | "killed"`.
+- `MessageKind`: `"brief" | "update" | "review" | "blocker" | "handoff" | "done" | "decision"`.
+- `Visibility`: `"public" | "agent_only" | "quiet_for_people"`.
+- `BoardMember`: `{"goal_id","agent_id","role","state","channels","parked_since_seq","mentions_only","last_read_seq","last_post_seq","updated_at_ms"}`.
+- `BoardMessage`: `{"seq","goal_id","channel","sender","mentions","kind","refs","artifacts","visibility","body","effect_id","created_at_ms","body_cut?":boolean}`.
+
+- **`board.register`** (write)
+  - Params: `{"goal_id":string,"agent_id":string,"role?":string,"state?":MemberState,"channels?":string[],"mentions_only?":boolean}` (`role` defaults to `"worker"`, `state` to `"working"`, `channels` to `["main"]`, `mentions_only` to `true`)
+  - Result: `{"member":BoardMember}`
+  - Semantics: Verifies `goal_id` exists and validates `agent_id` and every channel name; atomically upserts `board_members`.
+  - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`.
+- **`board.post`** (write)
+  - Params: `{"goal_id":string,"sender":string,"channel?":string,"mentions?":string[],"kind?":MessageKind,"refs?":number[],"artifacts?":string[],"visibility?":Visibility,"body":string,"if_channel_seq?":number,"effect_id?":string,"strict_mentions?":boolean}` (`channel` defaults to `"main"`, `kind` to `"update"`, `visibility` to `"public"`, `strict_mentions` to `true`)
+  - Result: `{"message":BoardMessage,"replayed":boolean}`
+  - Semantics:
+    1. Validates non-empty `body` with UTF-8 byte length `<= 65536` (`64 KiB` hard cap), enums (`kind`, `visibility`), and `sender`/`channel` identifiers.
+    2. If `effect_id` is provided, checks `idempotency_receipts` **first** (before `if_channel_seq`: exact match returns persisted response with `replayed: true`; digest mismatch fails with `CONFLICT`).
+    3. **Channel-scoped FreshnessGate (`if_channel_seq`)**: checks `SELECT COALESCE(MAX(seq), 0) FROM board_messages WHERE goal_id = ? AND channel = ?`; if `current_seq > if_channel_seq`, fails atomically with `CONFLICT` (`{"goal_id","channel","expected_seq","current_seq","missed_count"}`), avoiding sibling-channel false conflicts.
+    4. **Invalid `@mention` fail-fast**: strips optional leading `@` from each mention target; allows `"all"`, `"#<channel>"`, or any registered non-`killed` `agent_id` in `board_members` for `goal_id`. Rejects explicitly `killed` members (and unregistered targets when the goal already has registered members) with `INVALID_ARGUMENT` (`{"invalid_mentions"}`) instead of silently deadlocking.
+    5. Inserts `board_messages`, upserts `sender` in `board_members` (`last_post_seq = seq`, `state = 'working'`), emits a lightweight post-`COMMIT` `BoardCommitNotice` to `LedgerWatchHub` (without duplicating 64 KiB bodies into `ledger_events`), and stores any `effect_id` receipt atomically.
+  - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`.
+- **`board.read`** (read, or write when `advance_cursor: true`)
+  - Params: `{"goal_id":string,"agent_id?":string,"channel?":string,"after_seq?":number,"seqs?":number[],"kinds?":string[],"limit?":number,"max_bytes?":number,"advance_cursor?":boolean}` (`channel` defaults to `"*"`, `after_seq` to `0`, `limit` default `50` / max `200`, `max_bytes` default `32768`, `advance_cursor` default `false`)
+  - Result: `{"messages":BoardMessage[],"head_seq":number,"cursor_seq":number,"has_more":boolean}`
+  - Semantics:
+    - **Point-citation lookup (`seqs`)**: fetches exact `#seq` rows for zero-copy `#seq` referencing without advancing any cursor.
+    - **Incremental tail scan (`after_seq`)**: returns messages ordered by `seq ASC`, filtered by optional `channel` and `kinds`.
+    - **`body_cut` & Raft `shownWholeRows` cursor clamping**: applies the `max_bytes` payload budget across returned rows; any row exceeding remaining budget is UTF-8 truncated and flagged `body_cut: true`. When `advance_cursor: true` with `agent_id` (and not `seqs` mode), advances `board_members.last_read_seq` **strictly up to the highest contiguous non-`body_cut` returned `seq` that does not jump past any earlier unread `@agent_id` or `@all` mention in the goal**.
+  - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`.
+- **`board.watch`** (long-poll with atomic `Park Blocked`)
+  - Params: `{"goal_id":string,"agent_id":string,"channels?":string[],"after_seq?":number,"mentions_only?":boolean,"timeout_ms?":number,"limit?":number}` (`after_seq` defaults from `board_members.last_read_seq`; `channels` defaults from `board_members.channels_json`; `mentions_only` defaults to `true`; `timeout_ms` default `25000`, clamped `0..60000`; `limit` default `50`, max `200`)
+  - Result: `{"messages":BoardMessage[],"head_seq":number,"timed_out":boolean}`
+  - Semantics:
+    - **Atomic `Park Blocked`**: atomically sets `board_members(state='waiting', parked_since_seq=after_seq, mentions_only=...)` and registers the waiter in `LedgerWatchHub` **before** the initial matching read, eliminating post-vs-wait lost wakeups.
+    - **Targeted anti-thundering-herd filter**: on post-`COMMIT` `BoardCommitNotice`, `LedgerWatchHub` wakes ONLY waiters with matching `goal_id`, `msg.seq > lastCheckedSeq`, and either (`msg.mentions` includes `agent_id`, `"all"`, or `"#" + ch` for a subscribed `ch`) OR (`!mentions_only` and channel matches). Unmatched parked agents execute zero SQLite reads and stay asleep.
+    - On wakeup with matching messages, updates `board_members.state = 'working'` and returns `{messages, head_seq, timed_out: false}`. On timeout returns `{messages: [], head_seq, timed_out: true}`. Shares the `512` watcher cap and immediate `UNAVAILABLE` shutdown abort with `turn.watch`.
+  - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`, `UNAVAILABLE`.
+- **`board.snapshot`** (`< 1ms` read-only State-Panel-First perception view)
+  - Params: `{"goal_id":string,"agent_id?":string,"channel?":string,"since_seq?":number,"include_messages?":boolean,"message_limit?":number,"max_bytes?":number}` (`include_messages` default `true`, `message_limit` default `20`, `max_bytes` default `16384`)
+  - Result:
+    - `goal`: `{"id","title","status","version","no_progress_streak","max_no_progress_turns","wait_spec"}`
+    - `board_head_seq`: `MAX(board_messages.seq)` for `goal_id` (or `0`)
+    - `roster`: array of `board_members` joined with active `leases` and `claimed` tasks (`agent_id`, `role`, `state`, `channels`, `parked_since_seq`, `last_read_seq`, `last_post_seq`, `claimed_task_ids`, `active_leases`)
+    - `all_waiting`: boolean — **O(1) 0-Token Stall Detector**: `true` iff at least one live member (`state NOT IN ('stopped','killed')`) exists and every live member has `state === 'waiting'`.
+    - `tasks`: `{"counts_by_status","ready_ids","claimed","waiting_human","waiting_external","failed_ids"}`
+    - `budget`: `BudgetStatus | null`
+    - `unread_messages`: incremental `BoardMessage[]` since `since_seq ?? member.last_read_seq` respecting `message_limit`, `max_bytes`, and `body_cut`.
+  - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`.
+
+#### Client Anti-Spoof Framing Convention (`RaftFrame` / `│ ` Gutter)
+
+External runners and harnesses (such as `loop-runner --board`) MUST NOT splice raw untrusted `board_messages.body` text directly into LLM prompts without boundary framing:
+
+1. **Closed-ASCII header**: Emit a single header line `[board seq=<seq> ch=<channel> from=<sender> kind=<kind>]` after sanitizing any control, whitespace, bracket, or non-ASCII characters from metadata fields.
+2. **All 10 Unicode line-break normalization + `│ ` gutter**: Split untrusted `body` (and any artifact metadata) on CRLF (`\r\n`) and ALL 10 Unicode line breaks — `\n` (`U+000A`), `\r` (`U+000D`), `\v` (`U+000B`), `\f` (`U+000C`), `U+001C`, `U+001D`, `U+001E`, `U+0085` (NEL), `U+2028` (LS), and `U+2029` (PS) — and prefix EVERY content line with the `│ ` (`U+2502` + space) gutter. This guarantees no untrusted message body can forge a `[board ...]` header line.
+3. **Runner-enforced sender identity & `WakeLoopGuard`**: Runners lock `board.post.sender` to the runner-owned agent identity (`--owner`), use deterministic `effect_id` values, and bound consecutive no-progress board-triggered rounds (`--max-hops`, escalating with `kind: "blocker"`) to prevent bot-to-bot `@mention` ping-pong.
+
 ## 6. CLI Client Contract (`loopctl`)
 
 `loopctl` is a thin static Go client translating subcommands to NDJSON RPC frames over `$LOOPD_SOCKET`:
 
 - **Universal escape hatch**: `loopctl rpc <method> [json-params]` invokes any method in Section 5 directly.
-- **Long-poll timeout handling**: Default client dial/read timeout is `5s` (`--timeout`). For `loopctl turn watch`, `loopctl` automatically extends the client read timeout to at least `timeout_ms + 5000ms` (using the `25000ms` server default when `--timeout-ms` is omitted) unless the caller explicitly passes a larger `--timeout`.
+- **Long-poll timeout handling**: Default client dial/read timeout is `5s` (`--timeout`). For `loopctl turn watch` and `loopctl board wait`, `loopctl` automatically extends the client read timeout to at least `timeout_ms + 5000ms` (using the `25000ms` server default when `--timeout-ms` is omitted) unless the caller explicitly passes a larger `--timeout`.
 - **Exit codes**:
   - `0` — RPC returned `ok: true` (JSON `result` printed to stdout).
   - `1` — RPC returned `ok: false` (JSON `error` printed to stderr).
