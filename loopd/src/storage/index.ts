@@ -23,6 +23,7 @@ export {
   type WalCheckpointMode,
   type WalCheckpointResult,
   type WalCommitListener,
+  type WalCommitSubscribeOptions,
   type WalEngineOptions,
   type WalStats,
 } from "./wal_writer.ts";

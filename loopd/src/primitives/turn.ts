@@ -15,7 +15,7 @@ import {
   type Clock, type FailureClass, type LedgerEventRecord, type StorageBackend,
   type TurnRecord, type TurnStatus, type WatchHub, type WatchResult,
 } from "./types.ts";
-import { LedgerWatchHub } from "./watch.ts";
+import { LedgerWatchHub, bindWatchHubToStorage } from "./watch.ts";
 
 const SETTLED_TURN_STATUSES: readonly TurnStatus[] = [
   "completed", "failed", "canceled", "handover", "outcome_unknown",
@@ -66,12 +66,7 @@ export function createTurnHandlers(storage: StorageBackend, clock: Clock, watchH
   let activeWatchHub = watchHub;
   if (!activeWatchHub) {
     const localHub = new LedgerWatchHub();
-    if (typeof storage.subscribeCommit === "function") {
-      storage.subscribeCommit(
-        (maxSeq) => localHub.notifyCommit(maxSeq),
-        () => localHub.abortAll("Storage engine closed"),
-      );
-    }
+    bindWatchHubToStorage(storage, localHub);
     activeWatchHub = localHub;
   }
 

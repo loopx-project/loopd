@@ -41,7 +41,13 @@ export type WalCheckpointResult = {
   checkpointed: number;
 };
 
-export type WalCommitListener = (maxSeq: number) => void;
+export type WalCommitListener = (maxSeq: number, notices?: readonly unknown[]) => void;
+export interface WalCommitSubscribeOptions {
+  shouldNotify?: (notices: readonly unknown[]) => boolean;
+  needsLedgerSeq?: () => boolean;
+}
+interface CommitSubscriber extends WalCommitSubscribeOptions { listener: WalCommitListener; }
+const EMPTY_NOTICES: readonly unknown[] = Object.freeze([]);
 
 interface QueuedWrite {
   fn: (db: DatabaseSync) => unknown;
@@ -93,9 +99,11 @@ export class WalEngine {
   readonly #synchronous: string;
 
   readonly #queue: QueuedWrite[] = [];
-  readonly #commitListeners = new Map<WalCommitListener, (() => boolean) | undefined>();
+  readonly #commitListeners = new Set<CommitSubscriber>();
   readonly #closeListeners = new Set<() => void>();
   #commitSeqStmt: StatementSync | null = null;
+  #inOp = false;
+  #activeOpNotices: unknown[] | null = null;
   #timer: ReturnType<typeof setTimeout> | null = null;
   #immediate: ReturnType<typeof setImmediate> | null = null;
   #draining = false;
@@ -194,16 +202,30 @@ export class WalEngine {
     return this.#closed;
   }
 
-  /** Registers a post-COMMIT listener; skips MAX(seq) SQL when shouldNotify returns false. */
-  subscribeCommit(listener: WalCommitListener, onClose?: () => void, shouldNotify?: () => boolean): () => void {
+  /** Records a post-COMMIT notice for the active write callback (discarded on rollback). */
+  recordCommitNotice(notice: unknown): void {
+    if (!this.#inOp) return;
+    if (this.#activeOpNotices === null) this.#activeOpNotices = [notice];
+    else this.#activeOpNotices.push(notice);
+  }
+
+  /** Registers a post-COMMIT listener; optional gating skips MAX(seq) when no watchers exist. */
+  subscribeCommit(
+    listener: WalCommitListener,
+    onClose?: () => void,
+    options?: (() => boolean) | WalCommitSubscribeOptions,
+  ): () => void {
     if (this.#closing || this.#closed) {
-      if (onClose) { try { onClose(); } catch { /* isolate close callback errors */ } }
+      if (onClose) { try { onClose(); } catch { /* isolate close errors */ } }
       return () => {};
     }
-    this.#commitListeners.set(listener, shouldNotify);
+    const sub: CommitSubscriber = typeof options === "function"
+      ? { listener, shouldNotify: options }
+      : { listener, shouldNotify: options?.shouldNotify, needsLedgerSeq: options?.needsLedgerSeq };
+    this.#commitListeners.add(sub);
     if (onClose) this.#closeListeners.add(onClose);
     return () => {
-      this.#commitListeners.delete(listener);
+      this.#commitListeners.delete(sub);
       if (onClose) this.#closeListeners.delete(onClose);
     };
   }
@@ -428,6 +450,7 @@ export class WalEngine {
     }
 
     const outcomes: OpOutcome[] = new Array(batch.length);
+    let batchNotices: unknown[] | null = null;
     let succeededCount = 0;
     let failedCount = 0;
     let outerAbortError: unknown = null;
@@ -443,6 +466,8 @@ export class WalEngine {
         continue;
       }
 
+      this.#inOp = true;
+      this.#activeOpNotices = null;
       try {
         this.#writer.exec(`SAVEPOINT ${sp};`);
         const value = entry.fn(this.#writer);
@@ -452,6 +477,11 @@ export class WalEngine {
           );
         }
         this.#writer.exec(`RELEASE ${sp};`);
+        const opNotices = this.#activeOpNotices as unknown[] | null;
+        if (opNotices !== null) {
+          if (batchNotices === null) batchNotices = opNotices;
+          else batchNotices.push(...opNotices);
+        }
         outcomes[i] = { ok: true, value };
         succeededCount += 1;
       } catch (opErr) {
@@ -476,6 +506,9 @@ export class WalEngine {
           outerAborted = true;
           outerAbortError = opErr;
         }
+      } finally {
+        this.#inOp = false;
+        this.#activeOpNotices = null;
       }
     }
 
@@ -541,7 +574,7 @@ export class WalEngine {
       this.#maxObservedBatchSize = succeededCount;
     }
 
-    this.#notifyCommitListeners();
+    this.#notifyCommitListeners(batchNotices ?? EMPTY_NOTICES);
 
     for (let i = 0; i < batch.length; i++) {
       const outcome = outcomes[i]!;
@@ -568,16 +601,19 @@ export class WalEngine {
     }
   }
 
-  #notifyCommitListeners(): void {
+  #notifyCommitListeners(notices: readonly unknown[]): void {
     if (this.#commitListeners.size === 0) return;
-    let active: WalCommitListener[] | null = null;
-    for (const [listener, shouldNotify] of this.#commitListeners) {
-      if (!shouldNotify || shouldNotify()) { (active ??= []).push(listener); }
+    let active: CommitSubscriber[] | null = null;
+    for (const sub of this.#commitListeners) {
+      try { if (!sub.shouldNotify || sub.shouldNotify(notices)) (active ??= []).push(sub); } catch { /* isolate */ }
     }
     if (!active) return;
-    const maxSeq = this.#readCommitMaxSeq();
-    for (const listener of active) {
-      try { listener(maxSeq); } catch { /* isolate subscriber errors */ }
+    let maxSeq: number | undefined;
+    for (const sub of active) {
+      try {
+        const seq = !sub.needsLedgerSeq || sub.needsLedgerSeq() ? (maxSeq ??= this.#readCommitMaxSeq()) : 0;
+        sub.listener(seq, notices);
+      } catch { /* isolate subscriber errors */ }
     }
   }
 

@@ -1,3 +1,4 @@
+import { createBoardHandlers } from "./board.ts";
 import { createBudgetHandlers } from "./budget.ts";
 import { LoopdError, toLoopdError } from "./errors.ts";
 import { createGoalHandlers } from "./goal.ts";
@@ -6,7 +7,7 @@ import { createTaskHandlers } from "./task.ts";
 import { createTurnHandlers } from "./turn.ts";
 import type { Clock, StorageBackend, WatchHub } from "./types.ts";
 import { createVerifyHandlers } from "./verify.ts";
-import { LedgerWatchHub } from "./watch.ts";
+import { LedgerWatchHub, bindWatchHubToStorage } from "./watch.ts";
 
 export type RpcHandler = (params: Record<string, unknown>) => Promise<unknown> | unknown;
 
@@ -27,6 +28,7 @@ export const PRIMITIVE_METHODS = [
   "turn.begin", "turn.record_event", "turn.settle", "turn.recover", "turn.ledger", "turn.watch",
   "budget.configure", "budget.admit", "budget.spend", "budget.void", "budget.release", "budget.status",
   "verify.register_gate", "verify.record_result", "verify.decide_human", "verify.evaluate",
+  "board.register", "board.post", "board.read", "board.watch", "board.snapshot",
 ] as const;
 
 export type PrimitiveMethodName = (typeof PRIMITIVE_METHODS)[number];
@@ -39,12 +41,7 @@ export function createPrimitivesRouter(
   let watchHub = options?.watchHub;
   if (!watchHub) {
     const localHub = new LedgerWatchHub();
-    if (typeof storage.subscribeCommit === "function") {
-      storage.subscribeCommit(
-        (maxSeq) => localHub.notifyCommit(maxSeq),
-        () => localHub.abortAll("Storage engine closed"),
-      );
-    }
+    bindWatchHubToStorage(storage, localHub);
     watchHub = localHub;
   }
 
@@ -56,6 +53,7 @@ export function createPrimitivesRouter(
       ...createTurnHandlers(storage, clock, watchHub),
       ...createBudgetHandlers(storage, clock),
       ...createVerifyHandlers(storage, clock),
+      ...createBoardHandlers(storage, clock, watchHub),
     }),
   );
   const methodList: readonly string[] = Object.freeze([...PRIMITIVE_METHODS]);
