@@ -1,0 +1,216 @@
+.TH LOOPX 1 "" "LoopX 2.4.6" "User Commands"
+.SH NAME
+loopx \- control-plane helper for long-running agent work
+.SH SYNOPSIS
+.B loopx
+[\fB\-\-registry\fR \fIPATH\fR]
+[\fB\-\-runtime\-root\fR \fIPATH\fR]
+[\fB\-\-format\fR \fImarkdown|json\fR]
+[\fB\-\-cli\-bin\fR \fIPROGRAM\fR]
+\fICOMMAND\fR
+[\fIARGS\fR]
+.br
+.B loopx
+\fICOMMAND\fR
+\fB\-\-help\fR
+.br
+.B loopx commands
+.SH DESCRIPTION
+LoopX keeps long-running agent work moving by preserving goals, todos, gates,
+quota, and evidence between agent turns.
+.PP
+The command sections below are generated from the same canonical catalog used by
+\fBloopx commands\fR. Command-specific flags remain available through
+\fBloopx COMMAND \-\-help\fR.
+.SH START HERE
+.TP
+\fB/loopx\fR
+Ask the agent to inspect LoopX status, gates, todos, and next action.
+.TP
+\fB/loopx <goal text>\fR
+Start or continue one concrete long\-running goal through the agent.
+.TP
+\fBloopx doctor\fR
+Check install, PATH, release snapshot, skills, and import health.
+.TP
+\fBloopx usage\-ping [status|enable|disable]\fR
+Show or change the default\-on basic usage statistics and its exact payload.
+.TP
+\fBloopx slash\-commands \-\-install\fR
+Refresh host slash\-command prompt and skill files.
+.TP
+\fBloopx start\-goal \-\-guided \-\-project . \-\-goal\-text "<goal>"\fR
+Preview the shell fallback for the same agent\-safe `/loopx <goal>` path.
+.TP
+\fBloopx agent\-onboard \-\-agent\-type codex\-cli \-\-project .\fR
+Generate the exact host\-loop activation packet for one agent runtime.
+.TP
+\fBloopx agent\-onboard \-\-agent\-type codex\-app\-ssh \-\-project .\fR
+Use visible /goal when Codex App runs over SSH without automation tools.
+.TP
+\fBloopx bootstrap\-command\-pack \-\-project .\fR
+Generate the lower\-level host handoff packet.
+.SH DAILY OPERATOR COMMANDS
+.TP
+\fBloopx status\fR
+Show goals, gates, attention queue, and next action.
+.TP
+\fBloopx diagnose \-\-goal\-id <goal\-id>\fR
+Build a compact evidence packet when behavior is surprising.
+.TP
+\fBloopx review\-packet \-\-goal\-id <goal\-id>\fR
+Render a handoff or review packet with host\-projected replan context.
+.TP
+\fBloopx goal\-portfolio \-\-help\fR
+Read bounded, source\-covered evidence across explicitly selected Goals.
+.TP
+\fBloopx goal\-lifecycle \-\-help\fR
+Preview, stop, or resume a Goal without deleting its history, todos, or evidence.
+.TP
+\fBloopx agent\-capabilities \-\-help\fR
+Inspect or correct a registered Agent's observed runtime capabilities.
+.TP
+\fBloopx handoff \-\-help\fR
+Prepare, inspect, or adopt one explicit cross\-agent Todo handoff.
+.TP
+\fBloopx machine\-config \-\-help\fR
+Inspect typed machine policy, preview changes, and apply an exact plan revision.
+.TP
+\fBloopx migrate\-local\-state \-\-help\fR
+Preview an explicit local\-state path migration or receipt\-bound rollback; stop writers before execution.
+.TP
+\fBloopx todo \-\-help\fR
+Show todo lifecycle commands.
+.TP
+\fBloopx remote\-authority inspect \-\-goal\-id <goal\-id> \-\-agent\-id <agent\-id>\fR
+Read a configured remote probe Todo and report safe diagnostics; never admit execution.
+.TP
+\fBloopx coordination\-shadow \-\-help\fR
+Inspect, bootstrap, or revision\-fenced rollback the default\-off Stage 2C file shadow.
+.TP
+\fBloopx quota should\-run\fR
+Decide whether the next agent turn should run.
+.TP
+\fBloopx history \-\-goal\-id <goal\-id>\fR
+Read compact run history.
+.TP
+\fBloopx history trajectory\-hygiene \-\-goal\-id <goal\-id> \-\-limit 100\fR
+Measure controller density and attribution gaps from compact history without reading raw sessions.
+.SH LOOP DRIVER HINTS
+.TP
+\fBCodex App automation\fR
+Use `/loopx <goal>` and let the app create or refresh the heartbeat automation.
+.TP
+\fBCodex CLI visible goal\fR
+Stay in the visible TUI; use `loopx codex\-cli\-bootstrap\-message` for setup when needed.
+.TP
+\fBClaude Code /loop\fR
+Use installed slash skills for `/loopx`; enable the adapter only when native `/loop` should be gated by LoopX.
+.TP
+\fBOpenCode goal bridge\fR
+Opt into `\-\-with\-goal\-bridge`, then use `loopx_goal_activate` to bind the quota\-gated bridge.
+.TP
+\fBKunlunCode native Goal controller\fR
+Run `loopx\-kunluncode connect`, verify the managed MCP entry, then let `loopx\-kunluncode run` create or resume a verifier\-gated native Goal Pro.
+.TP
+\fBOther agent or shell\fR
+Use a CLI, task, automation, heartbeat, or scheduler hook; otherwise drive LoopX manually.
+.TP
+\fBloopx turn plan \-\-goal\-id <goal\-id> \-\-agent\-id <agent\-id>\fR
+Plan one governed external\-host turn from live LoopX state without launching an agent or writing state.
+.TP
+\fBloopx host\-mode\-plan \-\-goal\-id <goal\-id> \-\-intent <intent> \-\-host\-capability <capability>\fR
+Select a safe host mode (visible, isolated headless Turn, gateway, timer, hybrid) and show the matching Turn/quota preview commands.
+.SH SETUP AND AUTOMATION COMMANDS
+.TP
+\fBloopx bootstrap / loopx connect\fR
+Create or connect project\-local state.
+.TP
+\fBloopx project \-\-help\fR
+Register a durable Project and bind, unbind, or resolve its foreground Goal.
+.TP
+\fBloopx new\-project\-prompt\fR
+Generate a copy\-paste project connection prompt for an agent.
+.TP
+\fBloopx bind\-agent\-thread\fR
+Persist one stable host thread binding to an already registered LoopX agent.
+.TP
+\fBloopx resolve\-agent\-thread\fR
+Read one exact host thread binding from an opaque id or copied Codex task deep link without mutating authority.
+.TP
+\fBloopx unbind\-agent\-thread\fR
+Remove one exact host thread binding without unregistering its agent or peer sessions.
+.TP
+\fBloopx codex\-cli\-bootstrap\-message\fR
+Generate the visible Codex CLI TUI setup message.
+.TP
+\fBloopx heartbeat\-prompt\fR
+Generate a guarded heartbeat automation body.
+.TP
+\fBloopx supervisor\-prompt\fR
+Generate the dedicated task body for an opt\-in proposal\-only peer supervisor.
+.TP
+\fBloopx supervisor\-observe\fR
+Read one public\-safe supervisor packet over peer status and evidence.
+.TP
+\fBloopx supervisor\-event\fR
+Preview, append, or read supervisor proposals and host execution receipts.
+.TP
+\fBloopx update check / loopx update plan / loopx update apply / loopx upgrade\fR
+Inspect installation ownership, then explicitly apply archive updates, or run one command that upgrades the CLI and the installed macOS App.
+.TP
+\fBloopx workflow\-skills\fR
+Inspect, install, or remove packaged user\-level LoopX workflow skills.
+.SH MAINTAINER AND ADAPTER COMMANDS
+.TP
+\fBloopx task\-lease \-\-help\fR
+Host/adapter execution ownership protocol; ordinary task work uses todo claim and update.
+.TP
+\fBloopx check\fR
+Run contract and public/private boundary checks.
+.TP
+\fBloopx goal\-acceptance\fR
+Configure, inspect or verify a versioned Goal acceptance basis.
+.TP
+\fBloopx registry\fR
+Inspect registered goals and adapters.
+.TP
+\fBloopx sync\-global\fR
+Merge project state into the shared registry.
+.TP
+\fBloopx retire\-global\-goal\fR
+Safely retire explicitly named orphaned global goal routes.
+.TP
+\fBloopx register\-agent\fR
+Register an automation agent.
+.TP
+\fBloopx agent\-directory\fR
+Produce the local, goal\-scoped peer agent directory this host can hand work to.
+.TP
+\fBloopx resolve\-peer\-route\fR
+Resolve an existing peer to one exact host route before sending work.
+.TP
+\fBloopx extension\fR
+Inspect and manage doctor\-verified subprocess extension activations.
+.TP
+\fBloopx goal\-direction \-\-help\fR
+Inspect or explicitly configure a Goal material basis; writes require \-\-execute.
+.SH MORE
+.TP
+\fBloopx COMMAND \-\-help\fR
+Show flags for one command.
+.TP
+\fBman loopx\fR
+Open this installed manual page.
+.TP
+\fBdocs/guides/getting\-started.md#command\-reference\fR
+Read the longer operator and contributor guide.
+.SH INSTALL NOTES
+The LoopX local installer writes this manual to
+\fI$HOME/.local/share/man/man1/loopx.1.gz\fR by default and adds
+\fI$HOME/.local/share/man\fR to MANPATH in the selected shell profile.
+If the current shell has not reloaded that profile, run:
+.PP
+\fBMANPATH=\"$HOME/.local/share/man:${MANPATH:\-}\" man loopx\fR
+.SH SEE ALSO
+.BR man (1)

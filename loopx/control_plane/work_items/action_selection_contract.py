@@ -1,0 +1,340 @@
+from __future__ import annotations
+
+import json
+import shlex
+from collections.abc import Mapping
+from typing import Any, NamedTuple
+
+from ...command_invocation import candidate_discovery_argv, loopx_cli_argv
+from ...install_contract import render_host_cli_command
+from ..agents.capability_gate import runtime_capabilities_for_cli_projection
+from ..todos.contract import normalize_todo_id
+
+
+def render_cli_command_prefix(
+    *, runtime_root: str | None = None, registry_path: str | None = None, host_shell: bool = False,
+) -> str:
+    argv = loopx_cli_argv()
+    if registry_path:
+        argv.extend(("--registry", str(registry_path)))
+    if runtime_root:
+        argv.extend(("--runtime-root", str(runtime_root)))
+    # Parsed command templates retain their shell-neutral shlex grammar.
+    return render_host_cli_command(argv) if host_shell else shlex.join(argv)
+
+
+def parse_todo_choice(raw: str) -> dict[str, str]:
+    """Decode one proposed identity. Only a subsequent Quota read admits the work."""
+    def single_field(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        # Reject duplicate keys before the decoder can silently select the last one.
+        if len(pairs) != 1:
+            raise ValueError("Expected exactly one Todo choice")
+        return dict(pairs)
+
+    answer = json.loads(raw, object_pairs_hook=single_field)
+    todo_id = answer.get("todo_id") if isinstance(answer, dict) else None
+    if not isinstance(todo_id, str) or not todo_id or normalize_todo_id(todo_id) != todo_id:
+        raise ValueError("Expected one typed Todo choice from the agent")
+    return {"todo_id": todo_id}
+
+
+def action_portfolio_requires_explicit_selection(
+    payload: Mapping[str, Any],
+) -> bool:
+    portfolio = payload.get("action_portfolio")
+    if not isinstance(portfolio, Mapping):
+        return False
+    policy = portfolio.get("selection_policy")
+    return bool(
+        isinstance(policy, Mapping)
+        and policy.get("requires_explicit_turn_binding") is True
+    )
+
+
+def action_portfolio_selection_command_template(
+    payload: Mapping[str, Any],
+    *,
+    scoped_cli_args: str,
+    scheduler_args: str,
+    turn_instance_id: str | None,
+    runtime_root: str | None = None,
+    registry_path: str | None = None,
+) -> str | None:
+    if not action_portfolio_requires_explicit_selection(payload):
+        return None
+    goal_id = str(payload.get("goal_id") or "").strip()
+    if not goal_id:
+        return None
+    turn_arg = (
+        f" --turn-instance-id {shlex.quote(turn_instance_id)}"
+        if turn_instance_id
+        else ""
+    )
+    command_prefix = render_cli_command_prefix(
+        runtime_root=runtime_root, registry_path=registry_path,
+    )
+    return (
+        f"{command_prefix} --format json quota should-run"
+        f" --goal-id {shlex.quote(goal_id)}"
+        " --todo-id {todo_id}"
+        f"{scoped_cli_args}{scheduler_args}{turn_arg}"
+    )
+
+
+def apply_action_selection_agent_gate(
+    channel: dict[str, Any],
+    payload: Mapping[str, Any],
+) -> None:
+    if not action_portfolio_requires_explicit_selection(payload):
+        return
+    portfolio = payload.get("action_portfolio")
+    suggested_actions = (
+        portfolio.get("suggested_actions")
+        if isinstance(portfolio, Mapping)
+        else None
+    )
+    policy = portfolio.get("selection_policy") if isinstance(portfolio, Mapping) else None
+    channel.update(
+        {
+            "selection_required": True,
+            "delivery_allowed": False,
+            "primary_action": (
+                payload["recommended_action"]
+                if isinstance(policy, Mapping) and policy.get("recommendation_role") == "none"
+                else "choose any current eligible Todo; recommendations are non-binding"
+            ),
+            "suggested_action_count": (
+                len(suggested_actions)
+                if isinstance(suggested_actions, list)
+                else 0
+            ),
+        }
+    )
+
+
+def apply_action_selection_cli_gate(
+    channel: dict[str, Any],
+    payload: Mapping[str, Any],
+) -> None:
+    if not action_portfolio_requires_explicit_selection(payload):
+        return
+    actions = channel.get("next_cli_actions")
+    channel["next_cli_actions"] = []
+    error = "explicit action selection requires one typed quota command template"
+    if not isinstance(actions, list) or len(actions) != 1 or not isinstance(actions[0], str):
+        raise RuntimeError(error)
+    try:
+        tokens = shlex.split(actions[0])
+        split = tokens.index("--format") + 2
+    except ValueError as exc:
+        raise RuntimeError(error) from exc
+    if (tokens[0] != loopx_cli_argv()[0] or split < 3
+            or tokens[split - 1:split + 2] != ["json", "quota", "should-run"]):
+        raise RuntimeError(error)
+    goal_id = str(payload.get("goal_id") or "").strip()
+    channel.update({
+        "selection_required": True,
+        "selection_policy_ref": "$.action_portfolio.selection_policy",
+        "spend_policy": (
+            "no delivery or quota spend until one eligible action is "
+            "explicitly bound by rerunning quota in this turn"
+        ),
+        "selection_command": {
+            "schema_version": "action_selection_cli_command_v1",
+            "route_prefix": shlex.join(tokens[:split]),
+            "command_args_template": shlex.join(tokens[split:]),
+            "candidate_discovery_args": shlex.join(candidate_discovery_argv(goal_id)),
+        },
+    })
+
+
+def delivery_spend_allowed(
+    payload: Mapping[str, Any],
+    spend_after_validation: bool,
+) -> bool:
+    return spend_after_validation and not action_portfolio_requires_explicit_selection(
+        payload
+    )
+
+
+def action_selection_context(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Transport bounded current facts; TypeScript owns every admission decision."""
+    fields = ("ok", "should_run", "effective_action", "normal_delivery_allowed", "recovery_delivery_allowed",
+              "self_repair_allowed", "capability_repair_allowed", "workspace_repair_allowed", "safe_bypass_allowed", "safe_bypass_kind",
+              "actionable_by_codex", "spend_allowed_now", "spend_after_validation")
+    result = {key: payload[key] for key in fields if key in payload}
+    for field, keys in (
+        ("selected_todo", ("todo_id", "selection_binding")),
+        ("autonomous_replan_obligation", ("selection_binding",)),
+        ("action_selection_qualification", ("state", "requested_todo_id", "recovery_action", "reason")),
+        ("execution_preparation", ("schema_version", "state", "todo_id", "delivery_allowed")),
+    ):
+        raw = payload.get(field)
+        if isinstance(raw, Mapping):
+            result[field] = {key: raw[key] for key in keys if key in raw}
+            if field == "selected_todo":
+                result[field]["todo_id"] = normalize_todo_id(raw.get("todo_id"))
+            if field == "action_selection_qualification" and isinstance(raw.get("selected_todo"), Mapping):
+                result[field]["selected_todo"] = {"todo_id": normalize_todo_id(raw["selected_todo"].get("todo_id"))}
+    fallback = payload.get("scoped_user_gate_fallback")
+    if isinstance(fallback, Mapping) and isinstance(fallback.get("selected_executable"), Mapping):
+        result["scoped_user_gate_fallback"] = {"selected_executable": {
+            "todo_id": normalize_todo_id(fallback["selected_executable"].get("todo_id")),
+        }}
+    return result
+
+
+def _selection_projection(method: str, payload: Mapping[str, Any], *,
+                          agent_must_attempt: bool, agent_delivery_allowed: bool | None,
+                          requested_todo_id: str | None = None) -> dict[str, Any]:
+    from ..effect_runtime import effect_runtime_result
+
+    request = {"packet": action_selection_context(payload), "agent_must_attempt": agent_must_attempt,
+               "agent_delivery_allowed": agent_delivery_allowed}
+    if requested_todo_id is not None:
+        request["requested_todo_id"] = requested_todo_id
+    result = effect_runtime_result(method, request)
+    if not isinstance(result, dict):
+        raise TypeError("typed action selection returned an invalid projection")
+    return result
+
+
+class SelectionAdmission(NamedTuple):
+    selected_todo_id: str | None
+    admitted: bool
+    must_attempt: bool
+    delivery_allowed: bool | None
+
+
+def decision_selection_admission(
+    payload: Mapping[str, Any], *, requested_todo_id: str,
+) -> SelectionAdmission:
+    """Send the same current agent facts to Quota for every selected-work caller."""
+    interaction = payload.get("interaction_contract")
+    channel = interaction.get("agent_channel") if isinstance(interaction, Mapping) else None
+    agent = channel if isinstance(channel, Mapping) else {}
+    must_attempt = agent.get("must_attempt") is True
+    raw = agent.get("delivery_allowed")
+    delivery = raw if isinstance(raw, bool) else None
+    result = _selection_projection(
+        "work_item.action_selection.admission.project", payload,
+        requested_todo_id=requested_todo_id, agent_must_attempt=must_attempt, agent_delivery_allowed=delivery,
+    )
+    selected, admitted = result.get("selected_todo_id"), result.get("admitted")
+    if (selected is not None and not isinstance(selected, str)) or type(admitted) is not bool:
+        raise TypeError("typed action selection returned invalid admission facts")
+    return SelectionAdmission(selected, admitted, must_attempt, delivery)
+
+
+def action_selection_needs_recovery(
+    payload: Mapping[str, Any], *, agent_must_attempt: bool = False,
+    agent_delivery_allowed: bool | None = None,
+) -> bool:
+    # No selected-request input means there is no recovery projection to read.
+    if not isinstance(payload.get("action_selection_qualification"), Mapping):
+        return False
+    result = _selection_projection("work_item.action_selection.recovery.project", payload,
+        agent_must_attempt=agent_must_attempt, agent_delivery_allowed=agent_delivery_allowed)
+    required = result.get("required")
+    if type(required) is not bool:
+        raise TypeError("typed action selection returned an invalid recovery decision")
+    return required
+
+
+def build_action_selection_recovery_fields(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Project only a closed refusal. The caller already resolved the current binding."""
+    result = _selection_projection(
+        "work_item.action_selection.recovery.project",
+        {"action_selection_qualification": payload.get("action_selection_qualification")},
+        agent_must_attempt=False, agent_delivery_allowed=False,
+    )
+    recovery = result.get("fields")
+    if result.get("required") is not True or not isinstance(recovery, dict):
+        raise RuntimeError("selection recovery requires a deferred or rejected state")
+    recovery["execution_obligation"] = {
+        "must_attempt_work": False, "kind": recovery["effective_action"], "delivery_allowed": False,
+        "notify_is_execution_gate": False, "reason": recovery["recommended_action"],
+        "spend_policy": "no quota spend until an eligible Todo is selected",
+    }
+    return recovery
+
+
+def apply_action_selection_recovery_projection(payload: dict[str, Any]) -> bool:
+    """Replace an unadmitted action with its closed pre-finalization facts."""
+
+    qualification = payload.get("action_selection_qualification")
+    if not isinstance(qualification, Mapping) or qualification.get("state") not in {
+        "deferred",
+        "rejected",
+    }:
+        return False
+    if qualification.get("recovery_action") != "reenter_guard_without_selection":
+        raise RuntimeError("rejected action selection omitted its typed recovery action")
+    payload.update(build_action_selection_recovery_fields(payload))
+    return True
+
+
+def action_selection_recovery_command(
+    *, registry_path: str | None = None, runtime_root: str | None = None,
+    goal_id: str, agent_id: str | None, turn_instance_id: str | None,
+    scheduler_args: str, available_capabilities: Any = None,
+    goal_ref: Mapping[str, object] | None = None,
+) -> str:
+    argv = loopx_cli_argv()
+    if registry_path:
+        argv.extend(["--registry", registry_path])
+    if runtime_root:
+        argv.extend(["--runtime-root", runtime_root])
+    argv.extend(["--format", "json", "quota", "should-run", "--goal-id", goal_id])
+    if agent_id:
+        argv.extend(["--agent-id", agent_id])
+    if turn_instance_id:
+        argv.extend(["--turn-instance-id", turn_instance_id])
+    if goal_ref is not None:
+        from ..goals.source_session_registry_state import exact_goal_ref
+
+        normalized_goal_ref = exact_goal_ref(
+            str(goal_ref.get("goal_id") or ""),
+            str(goal_ref.get("goal_instance_id") or ""),
+        )
+        if normalized_goal_ref["goal_id"] != goal_id:
+            raise ValueError("action selection GoalRef does not match goal_id")
+        argv.extend(
+            ["--goal-instance-id", normalized_goal_ref["goal_instance_id"]]
+        )
+    for capability in runtime_capabilities_for_cli_projection(available_capabilities):
+        argv.extend(["--available-capability", capability])
+    return shlex.join(argv) + scheduler_args
+
+
+def action_selection_recovery_cli_channel(command: str) -> dict[str, Any]:
+    return {
+        "next_cli_actions": [command], "selection_required": False,
+        "spend_allowed_now": False, "spend_after_validation": False,
+        "spend_policy": "rerun this turn's guard before delivery or settlement",
+    }
+
+
+def bind_action_selection_recovery_command(
+    payload: dict[str, Any], *, registry_path: str, runtime_root: str,
+    goal_id: str, agent_id: str | None, turn_instance_id: str | None,
+    scheduler_args: str, available_capabilities: Any = None,
+    goal_ref: Mapping[str, object] | None = None,
+    caller_guidance: dict[str, Any] | None = None,
+) -> None:
+    """Bind the existing recovery projection to the invoking CLI's exact argv."""
+    if not action_selection_needs_recovery(payload):
+        raise RuntimeError("selection recovery binding requires a typed recovery result")
+    command = action_selection_recovery_command(
+        registry_path=registry_path, runtime_root=runtime_root, goal_id=goal_id,
+        agent_id=agent_id, turn_instance_id=turn_instance_id,
+        scheduler_args=scheduler_args, available_capabilities=available_capabilities,
+        goal_ref=goal_ref,
+    )
+    if caller_guidance:
+        from ..heartbeat.agent import heartbeat_guidance_argument
+
+        command += " " + shlex.quote(heartbeat_guidance_argument(caller_guidance))
+    interaction = payload["interaction_contract"]
+    interaction["agent_channel"]["primary_action"] = command
+    interaction["cli_channel"]["next_cli_actions"] = [command]

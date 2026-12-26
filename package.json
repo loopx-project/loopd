@@ -1,0 +1,35 @@
+{
+  "name": "loopx-repository",
+  "private": true,
+  "version": "0.0.0",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24.21.0"
+  },
+  "overrides": {
+    "cross-spawn": "^7.1.2",
+    "minimatch": "^11.0.10",
+    "@botiverse/bottega": {
+      "undici": "^7.30.2"
+    }
+  },
+  "scripts": {
+    "test:control-plane": "node scripts/run_control_plane_ts_tests.mjs",
+    "test:remote-authority": "node --no-warnings --experimental-sqlite --experimental-strip-types --test tests/control_plane_ts/remote_authority_client.test.ts",
+    "test:control-plane:coverage": "c8 --all --include=loopx/control_plane/**/*.ts --exclude=loopx/control_plane/**/*.generated.ts --reporter=lcov --reporter=text --reports-dir=coverage/control-plane node scripts/run_control_plane_ts_tests.mjs",
+    "typecheck:control-plane": "tsc --project tsconfig.control-plane.json --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^24.3.0",
+    "c8": "^11.0.0",
+    "istanbul-lib-coverage": "^3.2.2",
+    "istanbul-lib-report": "^3.0.1",
+    "istanbul-reports": "^3.2.0",
+    "typescript": "^6.0.3",
+    "v8-to-istanbul": "^9.3.0"
+  },
+  "dependencies": {
+    "@botiverse/oar": "0.145.0"
+  }
+}
