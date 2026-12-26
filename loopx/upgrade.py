@@ -24,9 +24,7 @@ from .control_plane.todos.contract import normalize_required_capabilities
 from .execution_profile import execution_profile_turn_granularity
 from .history import load_registry
 from .paths import global_registry_path, resolve_runtime_root, select_default_runtime_root
-from .presentation.renderers.upgrade_plan_markdown import (
-    render_upgrade_plan_markdown as render_upgrade_plan_markdown,
-)
+from .cli_runtime import render_compact_markdown as render_upgrade_plan_markdown
 from .registry import registry_goals, resolve_state_file
 
 Payload = dict[str, object]

@@ -4,10 +4,81 @@ import argparse
 import json
 import os
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, NoReturn
+
+
+class _MarkdownCell(str):
+    pass
+
+
+def as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def as_list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def markdown_scalar(value: Any) -> str:
+    return str(value or "").replace("\r", " ").replace("\n", " ").replace("|", "\\|").strip()
+
+
+def markdown_code(value: Any) -> str:
+    return _MarkdownCell(f"`{markdown_scalar(value)}`")
+
+
+def markdown_table_row(cells: Iterable[Any]) -> str:
+    rendered = (
+        str(cell) if isinstance(cell, _MarkdownCell) else markdown_scalar(cell)
+        for cell in cells
+    )
+    return "| " + " | ".join(rendered) + " |"
+
+
+def markdown_table_separator(column_count: int) -> str:
+    if column_count < 1:
+        raise ValueError("markdown table must have at least one column")
+    return markdown_table_row(["---"] * column_count)
+
+
+def render_json_object_block(payload: dict[str, Any]) -> str:
+    fields = ",\n".join(
+        json.dumps(key, ensure_ascii=False)
+        + ":"
+        + json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        for key, value in payload.items()
+    )
+    return "```json\n{\n" + fields + "\n}\n```"
+
+
+def render_compact_markdown(payload: dict[str, Any], *, title: str = "LoopX") -> str:
+    return f"# {title}\n\n" + render_json_object_block(payload)
+
+
+def append_operator_action_markdown(
+    lines: list[str],
+    payload: dict[str, Any],
+) -> None:
+    action = as_dict(payload.get("operator_action"))
+    if not action:
+        return
+    if payload.get("error_code"):
+        lines.append(f"- error_code: `{markdown_scalar(payload.get('error_code'))}`")
+    if payload.get("incident_channel"):
+        lines.append(
+            f"- incident_channel: `{markdown_scalar(payload.get('incident_channel'))}`"
+        )
+    lines.append(
+        "- operator_action: "
+        f"action={markdown_scalar(action.get('action'))} "
+        f"holder_pid={markdown_scalar(action.get('holder_pid')) or 'unknown'} "
+        f"retry_mode={markdown_scalar(action.get('retry_mode'))}"
+    )
+    for step in as_list(action.get("steps")):
+        lines.append(f"  - {markdown_scalar(step)}")
 
 from . import __version__
 from .cli_commands.summary_all_registration import GLOBAL_READ_COMMANDS
@@ -34,15 +105,12 @@ _REGISTRY_OPTIONAL_COMMANDS = frozenset(
         "doctor",
         "dsh-launch",
         "first-run-report",
-        "usage-ping",
         "performance-diagnosis",
         "integration-branch",
         "new-project-prompt",
         "resolve-agent-thread",
         "resolve-peer-route",
         "start-goal",
-        "slash-commands",
-        "workflow-skills",
         "heartbeat-prompt",
         "supervisor-event",
         "supervisor-observe",
@@ -67,7 +135,7 @@ _SELECTED_COMMANDS = _STATUS_COMMANDS | GLOBAL_READ_COMMANDS | PROJECT_LIFECYCLE
     "todo", "quota", "task-lease", "delegation", "turn", "doctor", "commands", "version",
     "bootstrap", "connect", "configure-goal", "start-goal", "bootstrap-command-pack", "agent-onboard",
     "register-agent", "bind-agent-thread",
-    "authority-archive", "remote-authority", "coordination-shadow", "extension", "slash-commands", "workflow-skills",
+    "authority-archive", "remote-authority", "coordination-shadow", "extension",
     "agent-context", "agent-directory", "agent-capabilities",
     "handoff", "handoff-mode", "automation-cadence",
     "heartbeat-prompt",
@@ -83,7 +151,6 @@ _WORKSPACE_COMMANDS: frozenset[str] = frozenset()
 _FULL_INSTALL_SELECTED_COMMANDS: frozenset[str] = frozenset()
 # Existing CLI vocabulary; this set chooses loading, not operation authority.
 _CAPABILITY_DISCOVERY_COMMANDS = frozenset({"list", "show"})
-_CORE_UPDATE_COMMANDS = frozenset({"update", "upgrade"})
 _CORE_BACKUP_COMMANDS = frozenset({"backup-state", "configuration-backup"})
 
 
@@ -202,8 +269,6 @@ def print_payload(
     fmt: str,
     markdown_renderer: Callable[[dict[str, object]], str],
 ) -> None:
-    from .usage_ping import capture_result
-    capture_result(payload)
     if fmt == "json":
         # JSON is the machine contract; retain every value and remove only
         # presentation whitespace. Human-readable output remains Markdown.
@@ -570,13 +635,8 @@ def _handle_registry_inspection_command(
 
 
 def _build_selected_parser(command: str) -> LoopXArgumentParser:
-    parser_class = LoopXArgumentParser if command in _CORE_UPDATE_COMMANDS else _SelectedArgumentParser
-    parser, subparsers = build_cli_parser(parser_class=parser_class)
-    if command in _CORE_UPDATE_COMMANDS:
-        from .cli_commands.support_control_update import register_update_command
-
-        register_update_command(subparsers, add_subcommand_format, standalone_core=True)
-    elif command == "start-goal":
+    parser, subparsers = build_cli_parser(parser_class=_SelectedArgumentParser)
+    if command == "start-goal":
         from .cli_commands.start_goal import register_start_goal_command
 
         register_start_goal_command(subparsers)
@@ -670,14 +730,6 @@ def _build_selected_parser(command: str) -> LoopXArgumentParser:
         from .cli_commands.extension import register_extension_commands
 
         register_extension_commands(subparsers, add_subcommand_format)
-    elif command == "slash-commands":
-        from .cli_commands.slash_commands import register_slash_commands_command
-
-        register_slash_commands_command(subparsers, add_subcommand_format)
-    elif command == "workflow-skills":
-        from .cli_commands.workflow_skills import register_workflow_skills_command
-
-        register_workflow_skills_command(subparsers, add_subcommand_format)
     elif command == "doctor":
         from .cli_commands.doctor import register_doctor_command
 
@@ -843,8 +895,6 @@ def _dispatch_common_command(
                     registry_path, args.runtime_root, args.goal_id, registry=lifecycle_registry,
                 )
             except (OSError, RuntimeError, ValueError) as exc:
-                from .presentation.renderers.state_refresh_markdown import render_state_refresh_markdown
-
                 print_payload(
                     {
                         "ok": False, "registry": str(registry_path), "runtime_root": args.runtime_root,
@@ -853,7 +903,7 @@ def _dispatch_common_command(
                         "external_sink_delivery_authorized": False,
                     },
                     output_format(args),
-                    render_state_refresh_markdown,
+                    render_compact_markdown,
                 )
                 return 1
         return handle_project_lifecycle_command(
@@ -902,16 +952,6 @@ def _dispatch_common_command(
         return handle_extension_command(
             args, registry_path=registry_path, runtime_root_arg=args.runtime_root,
             output_format=output_format, print_payload=print_payload,
-        )
-    if args.command == "slash-commands":
-        from .cli_commands.slash_commands import handle_slash_commands_command
-
-        return handle_slash_commands_command(
-            args,
-            output_format=output_format,
-            print_payload=print_payload,
-            registry_path=registry_path,
-            registry_was_configured=registry_was_configured,
         )
     if args.command == "doctor":
         from .cli_commands.doctor import handle_doctor_command
@@ -1094,19 +1134,13 @@ def _dispatch_selected(args: argparse.Namespace, raw_argv: list[str]) -> int:
 
 
 def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> int:
-    from .usage_ping import select_operation
-    select_operation(args)
     args.format = resolve_global_output_format(args)
     guard_result = enforce_native_controller_guard(args)
     if guard_result is not None:
         return guard_result
     registry_path, registry_was_configured = resolve_cli_registry(args, raw_argv)
     result: int | None
-    if args.command == "workflow-skills":
-        from .cli_commands.workflow_skills import handle_workflow_skills_command
-
-        result = handle_workflow_skills_command(args, print_payload=print_payload, output_format=output_format)
-    elif args.command in _REGISTRY_INSPECTION_COMMANDS:
+    if args.command in _REGISTRY_INSPECTION_COMMANDS:
         from .registry import (
             inspect_registry, inspect_registry_boundary,
             render_registry_markdown, render_registry_boundary_markdown,
@@ -1131,15 +1165,6 @@ def _dispatch_selected_body(args: argparse.Namespace, raw_argv: list[str]) -> in
             args, registry_path=registry_path, runtime_root_arg=args.runtime_root,
             registry_was_configured=registry_was_configured,
             output_format=output_format, print_payload=print_payload,
-        )
-    elif args.command in _CORE_UPDATE_COMMANDS:
-        from .cli_commands.support_control_update import handle_update_command
-
-        result = handle_update_command(
-            args, registry_path=registry_path,
-            registry_was_supplied=user_supplied_registry(raw_argv),
-            output_format=output_format, print_payload=print_payload,
-            standalone_core=True,
         )
     elif args.command == "automation-cadence":
         from .cli_commands.automation_cadence import handle_automation_cadence_command
@@ -1308,22 +1333,8 @@ def main(argv: list[str] | None = None) -> int:
         except _SelectedParseRejected as exc:
             return _run_full_cli(raw_argv, rejection=exc)
         return 0
-    from .usage_ping import begin, finish
-
-    ticket = begin(command or "")
-    code = 1
-    error = None
-    try:
-        with cli_invocation_route(raw_argv):
-            code = _run_command(command, raw_argv)
-        return code
-    except BaseException as exc:
-        error = exc
-        if isinstance(exc, SystemExit):
-            code = exc.code if isinstance(exc.code, int) else (0 if exc.code is None else 1)
-        raise
-    finally:
-        finish(ticket, command or "", code, error)
+    with cli_invocation_route(raw_argv):
+        return _run_command(command, raw_argv)
 
 
 def _run_command(command: str | None, raw_argv: list[str]) -> int:
@@ -1360,9 +1371,6 @@ def _run_command(command: str | None, raw_argv: list[str]) -> int:
     if command == "history" and "loopx.cli" in sys.modules:
         # An explicitly loaded facade keeps its existing handler/renderer bindings.
         return _run_full_cli(raw_argv)
-    if command in _CORE_UPDATE_COMMANDS and _standalone_core():
-        args = parse_cli_args(_build_selected_parser(command), raw_argv)
-        return _dispatch_selected(args, raw_argv)
     if command in _SELECTED_COMMANDS or _select_full_install_command(command):
         parser = _build_selected_parser(command)
         try:

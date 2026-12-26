@@ -40,7 +40,7 @@ from ..control_plane.work_items.progress_observation import normalize_progress_o
 from ..control_plane.work_items.progress_result import normalize_progress_identifier
 from ..control_plane.work_items.replan_settlement import project_todo_lifecycle_settlement_reentry
 from ..control_plane.work_items.semantic_replan_writeback import ReplanWritebackRejected
-from ..presentation.public_safety import redact_public_text
+from ..public_safe_text import redact_public_text
 
 
 def resolve_codex_completion_lease(

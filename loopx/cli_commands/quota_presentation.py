@@ -164,41 +164,9 @@ def _quota_renderer(
     *,
     failure: bool = False,
 ) -> Callable[[dict[str, object]], str]:
-    # Renderers and compaction load only when a route prints a quota view;
-    # native context delivery owns its own presentation.
-    from ..presentation.renderers.quota_event_markdown import (
-        render_quota_guard_diagnostic_markdown,
-        render_quota_monitor_poll_markdown,
-        render_quota_slot_preview_markdown,
-    )
-    from ..presentation.renderers.quota_markdown import (
-        render_quota_markdown,
-        render_quota_scheduler_ack_markdown,
-        render_quota_scheduler_failure_markdown,
-    )
-    from ..presentation.renderers.turn_envelope_markdown import (
-        render_turn_context_markdown,
-    )
+    from ..cli_runtime import render_compact_markdown
 
-    command = args.quota_command
-    if command == "should-run":
-        if not failure:
-            return render_turn_context_markdown
-
-        def render_failed_guard(payload: dict[str, object]) -> str:
-            if payload.get("schema_version") == COMPLETE_TURN_DECISION_VERSION:
-                return render_turn_context_markdown(payload)
-            return render_quota_guard_diagnostic_markdown(payload)
-
-        return render_failed_guard
-    return {
-        "monitor-poll": render_quota_monitor_poll_markdown,
-        "scheduler-ack": render_quota_scheduler_ack_markdown,
-        "scheduler-ack-current": render_quota_scheduler_ack_markdown,
-        "scheduler-fail-current": render_quota_scheduler_failure_markdown,
-        "spend-slot": render_quota_slot_preview_markdown,
-        "void-slot": render_quota_slot_preview_markdown,
-    }.get(command, render_quota_markdown)
+    return render_compact_markdown
 
 
 def _project_quota_cli_payload(

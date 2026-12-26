@@ -20,9 +20,9 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
         "render_projection_envelope_markdown",
     ),
     "now_utc_iso": (".control_plane.runtime.time", "now_utc_iso"),
-    "public_safe_boundary": (".presentation.public_safety", "public_safe_boundary"),
+    "public_safe_boundary": (".public_safe_text", "public_safe_boundary"),
     "load_registry": (".history", "load_registry"),
-    "redact_public_text": (".presentation.public_safety", "redact_public_text"),
+    "redact_public_text": (".public_safe_text", "redact_public_text"),
     "collect_status": (".status", "collect_status"),
     "resolve_goal_local_path": (
         ".control_plane.goals.path_resolution",

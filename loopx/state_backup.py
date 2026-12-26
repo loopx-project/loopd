@@ -17,7 +17,7 @@ from typing import Any, Protocol
 from . import __version__
 from .control_plane.collaboration.operation_delivery_journal import OperationDeliveryJournal
 from .paths import _is_redirected_path, select_default_runtime_root
-from .presentation.markdown import markdown_scalar
+from .cli_runtime import markdown_scalar
 from .registry import registry_goals
 from .materials import resolve_review_material_path
 from .control_plane.goals.source_session_registry_state import (

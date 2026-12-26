@@ -27,7 +27,6 @@ from loopx.python_install_owner import (
     PythonInstallOwner,
     python_distribution_upgrade_command,
 )
-from loopx.self_update import build_update_plan
 
 PLAIN_WINDOWS_INTERPRETER = r"C:\Python311\python.exe"
 SPACED_WINDOWS_INTERPRETER = r"C:\Program Files\Python311\python.exe"
@@ -146,21 +145,6 @@ def test_windows_freshness_upgrade_command_uses_the_call_operator(
     )
 
 
-def test_windows_rollback_command_uses_the_call_operator(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    pretend_windows_host(monkeypatch, SPACED_WINDOWS_INTERPRETER)
-
-    payload = build_update_plan(action="apply", doctor_payload=pip_doctor_payload())
-
-    assert payload["plan"]["backup"]["rollback_command"].splitlines() == [
-        f"& {powershell_literal(SPACED_WINDOWS_INTERPRETER)} -m pip install loopx==1.4.0",
-        "loopx workflow-skills --install",
-        "loopx slash-commands --install",
-        "loopx doctor",
-    ]
-
-
 def test_posix_pip_upgrade_command_keeps_shell_quoting(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -251,18 +235,13 @@ def test_native_host_prints_a_runnable_interpreter_line() -> None:
 
 
 @pytest.mark.skipif(PWSH is None, reason="requires pwsh to run the printed command")
-@pytest.mark.parametrize("surface", ("upgrade", "rollback"))
 def test_windows_interpreter_line_runs_a_real_executable(
-    monkeypatch: pytest.MonkeyPatch, surface: str
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     pwsh = PWSH
     assert pwsh is not None
     pretend_windows_host(monkeypatch)
-    if surface == "rollback":
-        payload = build_update_plan(action="apply", doctor_payload=pip_doctor_payload())
-        rendered = str(payload["plan"]["backup"]["rollback_command"])
-    else:
-        rendered = pip_owner_upgrade_command()
+    rendered = pip_owner_upgrade_command()
 
     completed = subprocess.run(
         [pwsh, "-NoLogo", "-NoProfile", "-Command", interpreter_line_witness(rendered)],

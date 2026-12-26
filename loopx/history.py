@@ -71,11 +71,11 @@ from .paths import (
     resolve_runtime_root,
     validate_goal_id_path_segment as validate_goal_id_path_segment,
 )
-from .presentation.renderers.run_history import (
-    render_history_markdown as render_history_markdown,
-    render_index_collision_rebuild_markdown as render_index_collision_rebuild_markdown,
-    render_index_duplicate_inspection_markdown as render_index_duplicate_inspection_markdown,
-    render_index_duplicate_repair_markdown as render_index_duplicate_repair_markdown,
+from .cli_runtime import (
+    render_compact_markdown as render_history_markdown,
+    render_compact_markdown as render_index_collision_rebuild_markdown,
+    render_compact_markdown as render_index_duplicate_inspection_markdown,
+    render_compact_markdown as render_index_duplicate_repair_markdown,
 )
 from .registry import registry_goals
 

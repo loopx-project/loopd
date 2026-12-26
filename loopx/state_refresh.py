@@ -87,9 +87,7 @@ from .history import (
     unique_run_paths,
 )
 from .paths import resolve_runtime_root
-from .presentation.renderers.state_refresh_markdown import (
-    render_state_refresh_markdown as render_state_refresh_markdown,
-)
+from .cli_runtime import render_compact_markdown as render_state_refresh_markdown
 from .refresh_state.admission import (
     admit_or_recover_turn_settlement,
     load_and_validate_goal_context,

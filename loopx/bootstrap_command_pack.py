@@ -32,12 +32,21 @@ from .host_loop_activation import (
     scheduler_command_binding_for_agent_type,
 )
 from .history import load_registry
-from .presentation.renderers.start_goal_markdown import (
-    CANONICAL_SLASH_COMMAND as CANONICAL_SLASH_COMMAND,
-    render_loopx_bootstrap_command_pack_markdown as render_loopx_bootstrap_command_pack_markdown,
-    render_loopx_bootstrap_command_pack_message as render_loopx_bootstrap_command_pack_message,
-    render_start_goal_guided_markdown as render_start_goal_guided_markdown,
-)
+from .cli_runtime import render_compact_markdown
+
+CANONICAL_SLASH_COMMAND = "/loopx"
+
+
+def render_loopx_bootstrap_command_pack_markdown(payload: dict[str, Any]) -> str:
+    return render_compact_markdown(payload, title="LoopX Bootstrap Command Pack")
+
+
+def render_loopx_bootstrap_command_pack_message(payload: dict[str, Any]) -> str:
+    return render_compact_markdown(payload, title="LoopX Bootstrap Command Pack")
+
+
+def render_start_goal_guided_markdown(payload: dict[str, Any]) -> str:
+    return render_compact_markdown(payload, title="LoopX Start Goal")
 from .project_alias import resolve_canonical_project_alias
 from .project_prompt import (
     DEFAULT_HANDOFF_ADAPTER_KIND,

@@ -24,7 +24,6 @@ from typing import Any
 import pytest
 
 import loopx.entrypoint as entrypoint_module
-import loopx.usage_ping as usage_ping
 from loopx import registry as registry_module
 from loopx.control_plane import effect_runtime as effect_runtime_module
 from loopx.control_plane import state_recovery_io as state_recovery_module
@@ -122,63 +121,6 @@ def test_node_probe_passes_no_console_creationflags(
         emulate_windows_spawn(patched)
         assert node_probe_module.probe_node().ready
         assert captured.kwargs["creationflags"] == WINDOWS_CREATE_NO_WINDOW
-
-
-def test_usage_ping_control_passes_no_console_creationflags(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured = Captured()
-    monkeypatch.setattr(usage_ping.shutil, "which", lambda _name: sys.executable)
-    monkeypatch.setattr(usage_ping.subprocess, "run", captured.record)
-    assert usage_ping.control("status", tmp_path / "usage-ping.json") == {"ok": True}
-    assert captured.kwargs is not None
-    assert captured.kwargs["creationflags"] == no_console_creationflags()
-
-
-def test_usage_ping_detached_child_keeps_windows_detachment_flags(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured = Captured()
-    monkeypatch.setattr(usage_ping, "_environment_suppressed", lambda *_a, **_k: False)
-    monkeypatch.setattr(usage_ping.shutil, "which", lambda _name: sys.executable)
-    emulate_windows_spawn(monkeypatch, usage_ping)
-
-    class Child:
-        def __init__(self, *_args: object, **kwargs: object) -> None:
-            captured.record(*_args, **kwargs)
-            self.stdin = io.BytesIO()
-
-    monkeypatch.setattr(usage_ping.subprocess, "Popen", Child)
-    usage_ping._detach({"action": "observe", "path": str(tmp_path)})
-    assert captured.kwargs is not None
-    assert captured.kwargs["creationflags"] == (
-        WINDOWS_DETACHED_PROCESS | WINDOWS_CREATE_NEW_PROCESS_GROUP
-    )
-    assert "start_new_session" not in captured.kwargs
-
-
-def test_usage_ping_detached_child_closing_its_pipe_stays_best_effort(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A child that exits first closes the pipe; that race is not a launch error."""
-    monkeypatch.setattr(usage_ping, "_environment_suppressed", lambda *_a, **_k: False)
-    monkeypatch.setattr(usage_ping.shutil, "which", lambda _name: sys.executable)
-
-    class ClosingStdin:
-        def write(self, _data: bytes) -> int:
-            raise OSError(232, "The pipe is being closed")
-
-        def close(self) -> None:
-            raise BrokenPipeError
-
-    class Child:
-        stdin = ClosingStdin()
-
-        def __init__(self, *_args: object, **_kwargs: object) -> None:
-            pass
-
-    monkeypatch.setattr(usage_ping.subprocess, "Popen", Child)
-    usage_ping._detach({"action": "observe", "path": str(tmp_path)})
 
 
 def test_effect_runtime_host_popen_passes_no_console_creationflags(
@@ -616,21 +558,6 @@ def test_entrypoint_windows_native_followup_is_suppressed_on_a_consoleless_host(
     assert _run_entrypoint_native_followup(monkeypatch, captured) == 0
     assert captured.kwargs is not None
     assert captured.kwargs["creationflags"] == WINDOWS_CREATE_NO_WINDOW
-
-
-def test_consoleless_host_receipt_arrives_through_a_redirected_pipe(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A redirected child keeps its receipt: the pipe, not a console, carries it."""
-    captured = Captured()
-    monkeypatch.setattr(usage_ping, "_environment_suppressed", lambda *_a, **_k: False)
-    monkeypatch.setattr(usage_ping.shutil, "which", lambda _name: sys.executable)
-    emulate_windows_spawn(monkeypatch, usage_ping, console_attached=False)
-    monkeypatch.setattr(usage_ping.subprocess, "run", captured.record)
-    assert usage_ping.control("status", tmp_path / "usage-ping.json") == {"ok": True}
-    assert captured.kwargs is not None
-    assert captured.kwargs["creationflags"] == WINDOWS_CREATE_NO_WINDOW
-    assert captured.kwargs["capture_output"] is True
 
 
 def test_run_host_process_bridge_windows_branch_assigns_job_and_passes_flag(

@@ -920,9 +920,6 @@ def handle_todo_command(
         if goal_ref is not None:
             payload["goal_ref"] = dict(goal_ref)
     except Exception as exc:
-        from ..usage_ping import capture_failure
-
-        capture_failure(exc)
         payload = _lazy("todo_error_payload")(
             args, exc, registry_path=registry_path, runtime_root_arg=runtime_root_arg
         )

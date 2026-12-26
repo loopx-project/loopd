@@ -20,7 +20,6 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
             [
                 "loopx.history",
                 "loopx.control_plane.runtime.trajectory_hygiene",
-                "loopx.presentation.renderers.trajectory_hygiene_markdown",
             ],
         ),
         (

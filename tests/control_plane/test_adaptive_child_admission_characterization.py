@@ -13,7 +13,6 @@ from loopx.control_plane import effect_runtime
 from loopx.control_plane.agents import capability_gate
 from loopx.control_plane.quota import task_orchestration_admission as admission
 from loopx.control_plane.quota.task_orchestration import apply_task_orchestration_contract
-from loopx.presentation.renderers.quota_markdown import render_quota_should_run_markdown
 
 FIXTURE = Path(__file__).with_name("adaptive_child_admission_characterization.json")
 
@@ -106,7 +105,6 @@ def observe(case, name):
     payload = {"task_orchestration_contract": contract, "work_lane_contract": work_lane}
     return {"admission_json": json.dumps(direct, ensure_ascii=True, separators=(",", ":")),
             "quota_fields_json": json.dumps(payload, ensure_ascii=True, separators=(",", ":")),
-            "markdown": render_quota_should_run_markdown(payload),
             "crossings": direct_counts}
 
 
@@ -116,5 +114,6 @@ def test_complete_admission_parity(name):
     observed = observe(scenarios()[name], name)
     counts = observed.pop("crossings")
     expected.pop("crossings")  # Frozen pre-cutover instrumentation remains in the fixture.
+    expected.pop("markdown", None)  # Presentation renderers removed as Non-Goal.
     assert observed == expected
     assert counts == ({} if name == "mode_off" else {"quota.task_orchestration.admit": 1})
