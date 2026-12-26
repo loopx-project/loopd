@@ -137,11 +137,11 @@ describe(`Long-Horizon Time-Compressed Chaos Suite (DST_SEED=${SEED})`, () => {
           assert.ok(rep.http_status === 429 || rep.http_status === 529);
           const st = await client.callOk("turn.settle", { turn_id: tFail, effect_id: `st-ct-${i}-r`, status: "failed", failure_class: "retryable", progress: false, fencing_token: tok1, result: { http_status: rep.http_status } });
           assert.equal((st.released_reservations as { released_count: number }).released_count, 1);
-          const fTask = unwrapObj(await client.callOk("task.fail", { id: taskId, owner: "w-r", fencing_token: tok1, failure_class: "retryable", auto_requeue: true, delay_ms: 22, reason: rep.output }), "task");
+          const fTask = unwrapObj(await client.callOk("task.fail", { id: taskId, owner: "w-r", fencing_token: tok1, failure_class: "retryable", auto_requeue: true, delay_ms: 150, reason: rep.output }), "task");
           assert.equal(fTask.status, "pending");
           await client.callExpectError("task.claim", { id: taskId, owner: "w-r2" }, "CONFLICT");
           assert.ok(!asTasks(await client.callOk("task.list", { goal_id: goalId, ready_only: true, limit: 16 })).some((t) => t.id === taskId));
-          await sleep(28);
+          await sleep(175);
           retryFaults += 1;
         }
 

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
 
 import { LoopdError } from "./errors.ts";
 
@@ -7,7 +7,18 @@ export interface StorageBackend {
   enqueueWrite<T>(fn: (db: DatabaseSync) => T): Promise<T>;
   read<T>(fn: (db: DatabaseSync) => T): T;
   stats(): Record<string, unknown>;
-  subscribeCommit?(listener: (maxSeq: number) => void, onClose?: () => void): () => void;
+  subscribeCommit?(listener: (maxSeq: number) => void, onClose?: () => void, shouldNotify?: () => boolean): () => void;
+}
+
+const STMT_CACHE = new WeakMap<DatabaseSync, Map<string, StatementSync>>();
+
+/** Per-connection prepared-statement cache (GC-safe via WeakMap, zero leaks). */
+export function prepareCached(db: DatabaseSync, sql: string): StatementSync {
+  let map = STMT_CACHE.get(db);
+  if (!map) { map = new Map(); STMT_CACHE.set(db, map); }
+  let stmt = map.get(sql);
+  if (!stmt) { stmt = db.prepare(sql); map.set(sql, stmt); }
+  return stmt;
 }
 
 export type Clock = () => number;
@@ -202,41 +213,30 @@ export function parseJsonObject(raw: string | null): Record<string, unknown> {
 }
 
 export function requireGoalExists(db: DatabaseSync, goalId: string): void {
-  if (!db.prepare("SELECT id FROM goals WHERE id = ?").get(goalId)) {
+  if (!prepareCached(db, "SELECT id FROM goals WHERE id = ?").get(goalId)) {
     throw new LoopdError("NOT_FOUND", `Goal not found: ${goalId}`, { goal_id: goalId });
   }
 }
 
 export function checkIdempotencyReceipt<T extends object>(
-  db: DatabaseSync,
-  effectId: string,
-  requestDigest: string,
+  db: DatabaseSync, effectId: string, requestDigest: string,
 ): (T & { request_digest: string; replayed: true }) | null {
-  const row = db
-    .prepare("SELECT request_digest, response_json FROM idempotency_receipts WHERE effect_id = ?")
+  const row = prepareCached(db, "SELECT request_digest, response_json FROM idempotency_receipts WHERE effect_id = ?")
     .get(effectId) as { request_digest: string; response_json: string } | undefined;
   if (!row) return null;
   if (row.request_digest !== requestDigest) {
     throw new LoopdError("CONFLICT", `Idempotency conflict for effect_id ${effectId}: request digest mismatch`, {
-      effect_id: effectId,
-      expected_digest: row.request_digest,
-      actual_digest: requestDigest,
+      effect_id: effectId, expected_digest: row.request_digest, actual_digest: requestDigest,
     });
   }
-  const persisted = JSON.parse(row.response_json) as T;
-  return { ...persisted, request_digest: requestDigest, replayed: true };
+  return { ...(JSON.parse(row.response_json) as T), request_digest: requestDigest, replayed: true };
 }
 
 export function storeIdempotencyReceipt(
-  db: DatabaseSync,
-  effectId: string,
-  requestDigest: string,
-  response: unknown,
-  nowMs: number,
+  db: DatabaseSync, effectId: string, requestDigest: string, response: unknown, nowMs: number,
 ): void {
-  db.prepare(
-    "INSERT INTO idempotency_receipts (effect_id, request_digest, response_json, created_at_ms) VALUES (?, ?, ?, ?)",
-  ).run(effectId, requestDigest, canonicalJson(response), nowMs);
+  prepareCached(db, "INSERT INTO idempotency_receipts (effect_id, request_digest, response_json, created_at_ms) VALUES (?, ?, ?, ?)")
+    .run(effectId, requestDigest, canonicalJson(response), nowMs);
 }
 
 export function appendLedgerEvent(
@@ -247,19 +247,11 @@ export function appendLedgerEvent(
   },
 ): LedgerEventRecord {
   const payloadJson = canonicalJson(params.payload);
-  const digest =
-    params.digest ??
-    sha256Hex(canonicalJson({ goal_id: params.goal_id, turn_id: params.turn_id, kind: params.kind, payload: params.payload }));
-  const res = db
-    .prepare("INSERT INTO ledger_events (goal_id, turn_id, kind, payload_json, digest, created_at_ms) VALUES (?, ?, ?, ?, ?, ?)")
+  const digest = params.digest ?? sha256Hex(canonicalJson({ goal_id: params.goal_id, turn_id: params.turn_id, kind: params.kind, payload: params.payload }));
+  const res = prepareCached(db, "INSERT INTO ledger_events (goal_id, turn_id, kind, payload_json, digest, created_at_ms) VALUES (?, ?, ?, ?, ?, ?)")
     .run(params.goal_id, params.turn_id, params.kind, payloadJson, digest, params.created_at_ms);
   return {
-    seq: Number(res.lastInsertRowid),
-    goal_id: params.goal_id,
-    turn_id: params.turn_id,
-    kind: params.kind,
-    payload: JSON.parse(payloadJson) as Record<string, unknown>,
-    digest,
-    created_at_ms: params.created_at_ms,
+    seq: Number(res.lastInsertRowid), goal_id: params.goal_id, turn_id: params.turn_id,
+    kind: params.kind, payload: params.payload, digest, created_at_ms: params.created_at_ms,
   };
 }

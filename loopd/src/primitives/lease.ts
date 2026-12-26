@@ -2,7 +2,7 @@ import type { DatabaseSync } from "node:sqlite";
 
 import { LoopdError, optionalNonNegativeInt, requireNonEmptyString, requirePositiveInt } from "./errors.ts";
 import { parseStoredWaitSpec, recordTurnProgress, releaseTurnReservations } from "./tx_helpers.ts";
-import { appendLedgerEvent, type Clock, type LeaseRecord, type StorageBackend, type TaskStatus } from "./types.ts";
+import { appendLedgerEvent, prepareCached, type Clock, type LeaseRecord, type StorageBackend, type TaskStatus } from "./types.ts";
 
 interface LeaseRow {
   resource_key: string; owner: string | null; fencing_token: number;
@@ -23,9 +23,10 @@ export interface SweepExpiredResult {
   resumed_goals: string[];
 }
 
+const UPSERT_LEASE_SQL = `INSERT INTO leases (resource_key, owner, fencing_token, expires_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?) ON CONFLICT(resource_key) DO UPDATE SET owner = excluded.owner, fencing_token = excluded.fencing_token, expires_at_ms = excluded.expires_at_ms, updated_at_ms = excluded.updated_at_ms`;
+
 function loadLease(db: DatabaseSync, resourceKey: string): LeaseRow | undefined {
-  return db
-    .prepare("SELECT resource_key, owner, fencing_token, expires_at_ms, updated_at_ms FROM leases WHERE resource_key = ?")
+  return prepareCached(db, "SELECT resource_key, owner, fencing_token, expires_at_ms, updated_at_ms FROM leases WHERE resource_key = ?")
     .get(resourceKey) as LeaseRow | undefined;
 }
 
@@ -59,12 +60,7 @@ export function createLeaseHandlers(storage: StorageBackend, clock: Clock) {
 
         const nextToken = (existing ? existing.fencing_token : 0) + 1;
         const expiresAt = now + ttlMs;
-        db.prepare(
-          `INSERT INTO leases (resource_key, owner, fencing_token, expires_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?)
-           ON CONFLICT(resource_key) DO UPDATE SET
-             owner = excluded.owner, fencing_token = excluded.fencing_token,
-             expires_at_ms = excluded.expires_at_ms, updated_at_ms = excluded.updated_at_ms`,
-        ).run(resourceKey, owner, nextToken, expiresAt, now);
+        prepareCached(db, UPSERT_LEASE_SQL).run(resourceKey, owner, nextToken, expiresAt, now);
 
         return { resource_key: resourceKey, owner, fencing_token: nextToken, expires_at_ms: expiresAt, updated_at_ms: now };
       });

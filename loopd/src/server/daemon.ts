@@ -193,6 +193,7 @@ export async function startDaemon(config: DaemonConfig): Promise<RunningDaemon> 
   const unsubscribeCommit = wal.subscribeCommit(
     (maxSeq) => watchHub.notifyCommit(maxSeq),
     () => watchHub.abortAll("Storage engine closed"),
+    () => watchHub.activeCount > 0,
   );
 
   const router = createPrimitivesRouter(wal, Date.now, { watchHub });

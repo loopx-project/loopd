@@ -9,7 +9,7 @@ import {
   assertFreshLedger, assertNoCycleInTx, parseStoredWaitSpec, parseWaitSpec, supersedeTaskInTx,
 } from "./tx_helpers.ts";
 import {
-  FAILURE_CLASSES, appendLedgerEvent, canonicalJson, codePointCompare, parseJsonObject, requireGoalExists,
+  FAILURE_CLASSES, appendLedgerEvent, canonicalJson, codePointCompare, parseJsonObject, prepareCached, requireGoalExists,
   type Clock, type FailureClass, type StorageBackend, type TaskRecord, type TaskStatus,
 } from "./types.ts";
 
@@ -35,7 +35,7 @@ function computeRetryBackoffMs(attemptCount: number, baseMs = 5_000): number {
 }
 
 function getTaskDeps(db: DatabaseSync, taskId: string): string[] {
-  const rows = db.prepare("SELECT depends_on_id FROM task_deps WHERE task_id = ?").all(taskId) as unknown as Array<{ depends_on_id: string }>;
+  const rows = prepareCached(db, "SELECT depends_on_id FROM task_deps WHERE task_id = ?").all(taskId) as unknown as Array<{ depends_on_id: string }>;
   return rows.map((r) => r.depends_on_id).sort(codePointCompare);
 }
 
@@ -52,7 +52,7 @@ function rowToTask(db: DatabaseSync, row: TaskRow): TaskRecord {
 }
 
 function loadTaskOrThrow(db: DatabaseSync, id: string, expectedVersion?: number): TaskRow {
-  const row = db.prepare("SELECT * FROM tasks WHERE id = ?").get(id) as unknown as TaskRow | undefined;
+  const row = prepareCached(db, "SELECT * FROM tasks WHERE id = ?").get(id) as unknown as TaskRow | undefined;
   if (!row) throw new LoopdError("NOT_FOUND", `Task not found: ${id}`, { id });
   if (expectedVersion !== undefined && row.version !== expectedVersion) {
     throw new LoopdError("CONFLICT", `Task version mismatch for ${id}: expected ${expectedVersion}, actual ${row.version}`, {
@@ -63,23 +63,21 @@ function loadTaskOrThrow(db: DatabaseSync, id: string, expectedVersion?: number)
 }
 
 function getIncompleteDeps(db: DatabaseSync, taskId: string): string[] {
-  const rows = db
-    .prepare(
-      "SELECT d.depends_on_id AS id FROM task_deps d JOIN tasks t ON t.id = d.depends_on_id WHERE d.task_id = ? AND t.status != 'completed' ORDER BY d.depends_on_id ASC",
-    )
-    .all(taskId) as unknown as Array<{ id: string }>;
+  const rows = prepareCached(
+    db,
+    "SELECT d.depends_on_id AS id FROM task_deps d JOIN tasks t ON t.id = d.depends_on_id WHERE d.task_id = ? AND t.status != 'completed' ORDER BY d.depends_on_id ASC",
+  ).all(taskId) as unknown as Array<{ id: string }>;
   return rows.map((r) => r.id);
 }
 
 function getLeaseRow(db: DatabaseSync, resourceKey: string): LeaseRow | undefined {
-  return db.prepare("SELECT resource_key, owner, fencing_token, expires_at_ms FROM leases WHERE resource_key = ?").get(resourceKey) as
-    | LeaseRow | undefined;
+  return prepareCached(db, "SELECT resource_key, owner, fencing_token, expires_at_ms FROM leases WHERE resource_key = ?")
+    .get(resourceKey) as LeaseRow | undefined;
 }
 
 function deactivateTaskLease(db: DatabaseSync, resourceKey: string, now: number): void {
-  db.prepare(
-    "UPDATE leases SET owner = NULL, expires_at_ms = 0, updated_at_ms = ? WHERE resource_key = ? AND owner IS NOT NULL",
-  ).run(now, resourceKey);
+  prepareCached(db, "UPDATE leases SET owner = NULL, expires_at_ms = 0, updated_at_ms = ? WHERE resource_key = ? AND owner IS NOT NULL")
+    .run(now, resourceKey);
 }
 
 function verifyLeasedMutation(
@@ -146,8 +144,10 @@ function assertClaimedOwner(row: TaskRow, owner: string | null): void {
 }
 
 function reloadTask(db: DatabaseSync, id: string): TaskRecord {
-  return rowToTask(db, db.prepare("SELECT * FROM tasks WHERE id = ?").get(id) as unknown as TaskRow);
+  return rowToTask(db, prepareCached(db, "SELECT * FROM tasks WHERE id = ?").get(id) as unknown as TaskRow);
 }
+
+const INSERT_TASK_SQL = `INSERT INTO tasks (id, goal_id, title, payload_json, status, owner, lease_fencing_token, superseded_by, version, created_at_ms, updated_at_ms, wait_spec_json, attempt_count, max_attempts, not_before_ms, last_failure_class) VALUES (?, ?, ?, ?, 'pending', NULL, NULL, NULL, 1, ?, ?, NULL, 0, ?, ?, NULL)`;
 
 export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
   return {
@@ -155,17 +155,19 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
       const goalId = requireNonEmptyString(params.goal_id, "goal_id");
       const title = requireNonEmptyString(params.title, "title");
       const id = optionalString(params.id, "id") ?? `task_${randomUUID()}`;
-      const payloadJson = canonicalJson(optionalObject(params.payload, "payload"));
+      const payloadObj = optionalObject(params.payload, "payload");
+      const payloadJson = canonicalJson(payloadObj);
       const deps = optionalStringArray(params.depends_on ?? params.deps, "depends_on");
       const blocks = optionalStringArray(params.blocks, "blocks");
       const maxAttempts = optionalPositiveInt(params.max_attempts, "max_attempts") ?? 3;
       const notBeforeMs = optionalNonNegativeInt(params.not_before_ms, "not_before_ms") ?? 0;
       const ifLedgerSeq = optionalNonNegativeInt(params.if_ledger_seq, "if_ledger_seq");
+      const sortedDeps = deps.length > 0 ? [...deps].sort(codePointCompare) : [];
 
       const task = await storage.enqueueWrite((db) => {
         requireGoalExists(db, goalId);
         assertFreshLedger(db, goalId, ifLedgerSeq);
-        if (db.prepare("SELECT id FROM tasks WHERE id = ?").get(id)) {
+        if (prepareCached(db, "SELECT id FROM tasks WHERE id = ?").get(id)) {
           throw new LoopdError("CONFLICT", `Task already exists: ${id}`, { id });
         }
 
@@ -178,31 +180,33 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
           if (blkId === id) throw new LoopdError("CYCLE_DETECTED", `Task ${id} cannot block itself`, { task_id: blkId, cycle: [id, id] });
           proposedEdges.push([blkId, id]);
         }
-
-        const checkStmt = db.prepare("SELECT id, goal_id FROM tasks WHERE id = ?");
-        for (const refId of [...deps, ...blocks]) {
-          const ref = checkStmt.get(refId) as { id: string; goal_id: string } | undefined;
-          if (!ref) throw new LoopdError("NOT_FOUND", `Dependency task not found: ${refId}`, { task_id: refId });
-          if (ref.goal_id !== goalId) {
-            throw new LoopdError("INVALID_ARGUMENT", `Dependency task ${refId} belongs to goal ${ref.goal_id}, not ${goalId}`, { task_id: refId });
+        if (proposedEdges.length > 0) {
+          const checkStmt = prepareCached(db, "SELECT id, goal_id FROM tasks WHERE id = ?");
+          for (const refId of [...deps, ...blocks]) {
+            const ref = checkStmt.get(refId) as { id: string; goal_id: string } | undefined;
+            if (!ref) throw new LoopdError("NOT_FOUND", `Dependency task not found: ${refId}`, { task_id: refId });
+            if (ref.goal_id !== goalId) throw new LoopdError("INVALID_ARGUMENT", `Dependency task ${refId} belongs to goal ${ref.goal_id}, not ${goalId}`, { task_id: refId });
           }
+          assertNoCycleInTx(db, proposedEdges);
         }
-        assertNoCycleInTx(db, proposedEdges);
 
         const now = clock();
-        db.prepare(
-          `INSERT INTO tasks (id, goal_id, title, payload_json, status, owner, lease_fencing_token, superseded_by, version, created_at_ms, updated_at_ms, wait_spec_json, attempt_count, max_attempts, not_before_ms, last_failure_class)
-           VALUES (?, ?, ?, ?, 'pending', NULL, NULL, NULL, 1, ?, ?, NULL, 0, ?, ?, NULL)`,
-        ).run(id, goalId, title, payloadJson, now, now, maxAttempts, notBeforeMs);
-        const insertDep = db.prepare("INSERT OR IGNORE INTO task_deps (task_id, depends_on_id) VALUES (?, ?)");
-        for (const [from, to] of proposedEdges) insertDep.run(from, to);
-
+        prepareCached(db, INSERT_TASK_SQL).run(id, goalId, title, payloadJson, now, now, maxAttempts, notBeforeMs);
+        if (proposedEdges.length > 0) {
+          const insertDep = prepareCached(db, "INSERT OR IGNORE INTO task_deps (task_id, depends_on_id) VALUES (?, ?)");
+          for (const [from, to] of proposedEdges) insertDep.run(from, to);
+        }
         appendLedgerEvent(db, {
           goal_id: goalId, turn_id: null, kind: "task.added",
-          payload: { task_id: id, title, depends_on: [...deps].sort(codePointCompare), max_attempts: maxAttempts, not_before_ms: notBeforeMs },
+          payload: { task_id: id, title, depends_on: sortedDeps, max_attempts: maxAttempts, not_before_ms: notBeforeMs },
           created_at_ms: now,
         });
-        return reloadTask(db, id);
+        return {
+          id, goal_id: goalId, title, payload: payloadObj, status: "pending" as const,
+          owner: null, lease_fencing_token: null, superseded_by: null, depends_on: sortedDeps,
+          version: 1, created_at_ms: now, updated_at_ms: now, wait_spec: null,
+          attempt_count: 0, max_attempts: maxAttempts, not_before_ms: notBeforeMs, last_failure_class: null,
+        };
       });
       return { task };
     },
