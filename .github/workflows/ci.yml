@@ -75,6 +75,8 @@ jobs:
           dst_tests=(tests/dst/*.test.ts)
           test "${#dst_tests[@]}" -gt 0 || { echo "::error::No DST tests found" >&2; exit 1; }
           node --no-warnings --experimental-sqlite --experimental-strip-types --test "${dst_tests[@]}"
+      - name: Run ABBA perf report self-test
+        run: node scripts/perf/report.mjs --self-test
 
   loopctl-go:
     name: loopctl Go CLI
@@ -84,9 +86,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@v5
         with:
-          go-version-file: cmd/loopctl/go.mod
+          go-version-file: cmd/loop-runner/go.mod
           cache: false
-      - name: Vet, test (-race), and build static loopctl
+      - name: Vet, test (-race), and build static loopctl & loop-runner
         shell: bash
         run: |
           set -euo pipefail
@@ -97,7 +99,14 @@ jobs:
             go test -race -count=1 ./...
             CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o ../../bin/loopctl .
           )
+          (
+            cd cmd/loop-runner
+            go vet ./...
+            go test -race -count=1 ./...
+          )
+          make build-runner
           test -x bin/loopctl
+          test -x bin/loop-runner
 
   latency-gate:
     name: UDS Latency & WAL Gate
