@@ -230,6 +230,7 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
           where.push("status = 'pending'");
           where.push("not_before_ms <= ?");
           args.push(clock());
+          where.push("attempt_count < max_attempts");
           where.push("NOT EXISTS (SELECT 1 FROM task_deps d JOIN tasks u ON u.id = d.depends_on_id WHERE d.task_id = tasks.id AND u.status != 'completed')");
         }
         const whereSql = where.length > 0 ? `WHERE ${where.join(" AND ")}` : "";
@@ -472,14 +473,15 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
         const nextNotBefore = waitSpec?.resume_at_ms ?? row.not_before_ms;
         const nextOwner = releaseLease ? null : row.owner;
         const nextToken = releaseLease ? null : row.lease_fencing_token;
+        const nextAttempt = row.status === "claimed" ? Math.max(0, row.attempt_count - 1) : row.attempt_count;
         const nextVersion = row.version + 1;
         const res = db
           .prepare(
             `UPDATE tasks
-             SET status = ?, wait_spec_json = ?, not_before_ms = ?, owner = ?, lease_fencing_token = ?, version = ?, updated_at_ms = ?
+             SET status = ?, wait_spec_json = ?, not_before_ms = ?, owner = ?, lease_fencing_token = ?, attempt_count = ?, version = ?, updated_at_ms = ?
              WHERE id = ? AND version = ?`,
           )
-          .run(targetStatus, waitSpecJson, nextNotBefore, nextOwner, nextToken, nextVersion, now, id, row.version);
+          .run(targetStatus, waitSpecJson, nextNotBefore, nextOwner, nextToken, nextAttempt, nextVersion, now, id, row.version);
         if (Number(res.changes) !== 1) throw new LoopdError("CONFLICT", `Concurrent modification on task ${id}`, { id });
 
         if (releaseLease) deactivateTaskLease(db, leaseResourceKey ?? `task:${id}`, now);
@@ -487,7 +489,8 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
           goal_id: row.goal_id, turn_id: null, kind: "task.waiting",
           payload: {
             task_id: id, from_status: row.status, status: targetStatus, wait_spec: waitSpec,
-            not_before_ms: nextNotBefore, released_lease: releaseLease, owner: owner ?? row.owner, version: nextVersion,
+            not_before_ms: nextNotBefore, released_lease: releaseLease, attempt_count: nextAttempt,
+            owner: owner ?? row.owner, version: nextVersion,
           },
           created_at_ms: now,
         });
@@ -524,7 +527,13 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
           }
         }
 
-        const nextAttempt = resetAttempts ? 0 : handover ? Math.max(0, row.attempt_count - 1) : row.attempt_count;
+        const nextAttempt = resetAttempts
+          ? 0
+          : handover
+            ? Math.max(0, row.attempt_count - 1)
+            : force && row.attempt_count >= row.max_attempts
+              ? Math.max(0, row.max_attempts - 1)
+              : row.attempt_count;
         const nextNotBefore = explicitNotBefore ?? (delayMs !== undefined ? now + delayMs : 0);
         const nextVersion = row.version + 1;
         const res = db

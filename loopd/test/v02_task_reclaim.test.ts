@@ -846,3 +846,111 @@ test("lease.sweep_expired: exponential backoff scaling, backoff_ms=0, explicit n
     db.close();
   }
 });
+
+test("review-v02 regressions: ready_only excludes exhausted tasks, cooperative wait & force requeue avoid deadlock, timer-wake clears kept lease", async () => {
+  const { router, db, setClock, advanceClock } = createTestEnv(50_000);
+  try {
+    await router.dispatch("goal.create", { id: "g1", title: "Regression goal" });
+
+    // 1a. ready_only excludes any pending task whose attempt_count >= max_attempts (prevents runner spin-loop)
+    await router.dispatch("task.add", { id: "t-exh-ready", goal_id: "g1", title: "Exhausted pending", max_attempts: 1 });
+    await router.dispatch("task.add", { id: "t-ok-ready", goal_id: "g1", title: "Runnable", max_attempts: 1 });
+    db.prepare("UPDATE tasks SET attempt_count = 1 WHERE id = 't-exh-ready'").run();
+    const readyList = (await router.dispatch("task.list", { goal_id: "g1", ready_only: true })) as { tasks: TaskRecord[] };
+    assert.deepEqual(readyList.tasks.map((t) => t.id), ["t-ok-ready"]);
+    await expectLoopdError(router.dispatch("task.claim", { id: "t-exh-ready", owner: "w1" }), "CONFLICT");
+
+    // 1b. Cooperative task.wait from claimed decrements attempt_count so max_attempts=1 resumes cleanly; pending wait preserves attempt_count
+    await router.dispatch("task.add", { id: "t-coop-wait", goal_id: "g1", title: "Final attempt wait", max_attempts: 1 });
+    const c1 = (await router.dispatch("task.claim", { id: "t-coop-wait", owner: "w1" })) as { task: TaskRecord };
+    assert.equal(c1.task.attempt_count, 1);
+    const w1 = (await router.dispatch("task.wait", {
+      id: "t-coop-wait",
+      status: "waiting_human",
+      wait_spec: { reason: "review" },
+      owner: "w1",
+    })) as { task: TaskRecord };
+    assert.equal(w1.task.attempt_count, 0);
+    await router.dispatch("task.requeue", { id: "t-coop-wait" });
+    const readyAfterWait = (await router.dispatch("task.list", { goal_id: "g1", ready_only: true })) as { tasks: TaskRecord[] };
+    assert.ok(readyAfterWait.tasks.some((t) => t.id === "t-coop-wait"));
+    const c2 = (await router.dispatch("task.claim", { id: "t-coop-wait", owner: "w2" })) as { task: TaskRecord };
+    assert.equal(c2.task.status, "claimed");
+    assert.equal(c2.task.attempt_count, 1);
+
+    // Waiting from pending leaves attempt_count unchanged (does not underflow or decrement)
+    await router.dispatch("task.add", { id: "t-pend-wait", goal_id: "g1", title: "Pending wait", max_attempts: 3 });
+    db.prepare("UPDATE tasks SET attempt_count = 1 WHERE id = 't-pend-wait'").run();
+    const pw = (await router.dispatch("task.wait", {
+      id: "t-pend-wait",
+      status: "waiting_external",
+      wait_spec: { resume_at_ms: 900_000 },
+    })) as { task: TaskRecord };
+    assert.equal(pw.task.attempt_count, 1);
+
+    // 1c. force=true requeue on exhausted failed task sets attempt_count = max_attempts - 1 so it is immediately ready & claimable
+    await router.dispatch("task.add", { id: "t-force-exh", goal_id: "g1", title: "Force exhausted", max_attempts: 1 });
+    await router.dispatch("task.claim", { id: "t-force-exh", owner: "w1" });
+    await router.dispatch("task.fail", { id: "t-force-exh", owner: "w1", failure_class: "retryable" });
+    const forcedExh = (await router.dispatch("task.requeue", { id: "t-force-exh", force: true })) as { task: TaskRecord };
+    assert.equal(forcedExh.task.status, "pending");
+    assert.equal(forcedExh.task.attempt_count, 0);
+    const readyForced = (await router.dispatch("task.list", { goal_id: "g1", ready_only: true })) as { tasks: TaskRecord[] };
+    assert.ok(readyForced.tasks.some((t) => t.id === "t-force-exh"));
+    const claimedForced = (await router.dispatch("task.claim", { id: "t-force-exh", owner: "w2" })) as { task: TaskRecord };
+    assert.equal(claimedForced.task.attempt_count, 1);
+
+    // 2. lease.sweep_expired timer-wake clears stale owner, lease_fencing_token, and active kept lease (preserving monotonic token)
+    setClock(100_000);
+    await router.dispatch("task.add", { id: "tb", goal_id: "g1", title: "Keep lease wait", max_attempts: 1 });
+    const lKeep = (await router.dispatch("lease.acquire", { resource_key: "task:tb", owner: "w-keep", ttl_ms: 60_000 })) as {
+      lease: { fencing_token: number };
+    };
+    assert.equal(lKeep.lease.fencing_token, 1);
+    await router.dispatch("task.claim", { id: "tb", owner: "w-keep", fencing_token: 1 });
+    const waitingTb = (await router.dispatch("task.wait", {
+      id: "tb",
+      status: "waiting_external",
+      wait_spec: { resume_at_ms: 100_050, reason: "short_cooldown" },
+      owner: "w-keep",
+      fencing_token: 1,
+      release_lease: false,
+    })) as { task: TaskRecord };
+    assert.equal(waitingTb.task.owner, "w-keep");
+    assert.equal(waitingTb.task.lease_fencing_token, 1);
+    assert.equal(waitingTb.task.attempt_count, 0);
+
+    // Wake at +50ms (while 60s lease is still live!): owner/token/lease MUST all be cleared while preserving fencing_token=1!
+    advanceClock(50);
+    const sw = (await router.dispatch("lease.sweep_expired", {})) as SweepExpiredResult;
+    assert.equal(sw.swept, 0);
+    assert.deepEqual(sw.resumed_tasks, ["tb"]);
+
+    const tbAfter = (await router.dispatch("task.get", { id: "tb" })) as { task: TaskRecord };
+    assert.equal(tbAfter.task.status, "pending");
+    assert.equal(tbAfter.task.owner, null);
+    assert.equal(tbAfter.task.lease_fencing_token, null);
+    assert.equal(tbAfter.task.wait_spec, null);
+    assert.equal(tbAfter.task.not_before_ms, 0);
+
+    const tbLease = db
+      .prepare("SELECT owner, fencing_token, expires_at_ms FROM leases WHERE resource_key = 'task:tb'")
+      .get() as { owner: string | null; fencing_token: number; expires_at_ms: number };
+    assert.deepEqual({ ...tbLease }, { owner: null, fencing_token: 1, expires_at_ms: 0 });
+
+    // A fresh worker acquires monotonic token=2 and claims tb cleanly!
+    const lNext = (await router.dispatch("lease.acquire", { resource_key: "task:tb", owner: "w-next", ttl_ms: 10_000 })) as {
+      lease: { fencing_token: number };
+    };
+    assert.equal(lNext.lease.fencing_token, 2);
+    const tbClaimed = (await router.dispatch("task.claim", { id: "tb", owner: "w-next", fencing_token: 2 })) as {
+      task: TaskRecord;
+    };
+    assert.equal(tbClaimed.task.status, "claimed");
+    assert.equal(tbClaimed.task.owner, "w-next");
+    assert.equal(tbClaimed.task.lease_fencing_token, 2);
+    assert.equal(tbClaimed.task.attempt_count, 1);
+  } finally {
+    db.close();
+  }
+});

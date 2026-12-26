@@ -192,12 +192,18 @@ export function createLeaseHandlers(storage: StorageBackend, clock: Clock) {
         }
 
         const resumedTasks: string[] = [];
-        const resumeTaskStmt = db.prepare("UPDATE tasks SET status = 'pending', wait_spec_json = NULL, not_before_ms = 0, version = ?, updated_at_ms = ? WHERE id = ? AND version = ?");
+        const resumeTaskStmt = db.prepare(
+          "UPDATE tasks SET status = 'pending', owner = NULL, lease_fencing_token = NULL, wait_spec_json = NULL, not_before_ms = 0, version = ?, updated_at_ms = ? WHERE id = ? AND version = ?",
+        );
+        const deactivateLeaseStmt = db.prepare(
+          "UPDATE leases SET owner = NULL, expires_at_ms = 0, updated_at_ms = ? WHERE resource_key = ? AND owner IS NOT NULL",
+        );
         for (const task of db.prepare("SELECT id, goal_id, version, wait_spec_json FROM tasks WHERE status = 'waiting_external' ORDER BY id ASC").all() as unknown as Array<{ id: string; goal_id: string; version: number; wait_spec_json: string | null }>) {
           const resumeAt = timerOnlyResumeAt(task.wait_spec_json, cutoff);
           if (resumeAt === null) continue;
           const nextVersion = task.version + 1;
           resumeTaskStmt.run(nextVersion, cutoff, task.id, task.version);
+          deactivateLeaseStmt.run(cutoff, `task:${task.id}`);
           appendLedgerEvent(db, {
             goal_id: task.goal_id, turn_id: null, kind: "task.resumed",
             payload: { task_id: task.id, from_status: "waiting_external", status: "pending", resume_at_ms: resumeAt, version: nextVersion },
