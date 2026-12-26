@@ -404,6 +404,10 @@ func TestClassifyOutcomeAndRetryAfter(t *testing.T) {
 	if err != nil || strings.Join(codexArgv, " ") != "codex exec --sandbox workspace-write -C /tmp/w --json --ephemeral -" || prompt != "Fix\n\ndo it" {
 		t.Fatalf("unexpected codex cmd=%v prompt=%q err=%v", codexArgv, prompt, err)
 	}
+	t.Setenv("LOOP_CODEX_SANDBOX", "danger-full-access")
+	if ov, _, err := BuildAdapterCmd("codex", "/tmp/w", "", Task{Title: "Fix"}); err != nil || strings.Join(ov, " ") != "codex exec --sandbox danger-full-access -C /tmp/w --json --ephemeral -" {
+		t.Fatalf("unexpected overridden codex cmd=%v err=%v", ov, err)
+	}
 	claudeArgv, _, err := BuildAdapterCmd("claude", "/tmp/w", "", Task{Title: "Fix"})
 	if err != nil || strings.Join(claudeArgv, " ") != "claude -p --output-format json --no-session-persistence --permission-mode acceptEdits" {
 		t.Fatalf("unexpected claude cmd=%v err=%v", claudeArgv, err)

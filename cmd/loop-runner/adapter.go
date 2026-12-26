@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -46,7 +47,7 @@ func BuildAdapterCmd(adapter, dir, cmdTpl string, task Task) ([]string, string, 
 	prompt := strings.TrimSpace(task.Title + "\n\n" + p)
 	switch adapter {
 	case "codex":
-		return []string{"codex", "exec", "--sandbox", "workspace-write", "-C", dir, "--json", "--ephemeral", "-"}, prompt, nil
+		return []string{"codex", "exec", "--sandbox", cmp.Or(os.Getenv("LOOP_CODEX_SANDBOX"), "workspace-write"), "-C", dir, "--json", "--ephemeral", "-"}, prompt, nil
 	case "claude":
 		return []string{"claude", "-p", "--output-format", "json", "--no-session-persistence", "--permission-mode", "acceptEdits"}, prompt, nil
 	case "cmd":
