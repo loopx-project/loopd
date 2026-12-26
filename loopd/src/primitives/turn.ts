@@ -8,6 +8,7 @@ import {
   appendLedgerEvent, canonicalJson, checkIdempotencyReceipt, parseJsonObject,
   requireGoalExists, sha256Hex, storeIdempotencyReceipt,
   type Clock, type LedgerEventRecord, type StorageBackend, type TurnRecord, type TurnStatus,
+  type WatchHub, type WatchResult,
 } from "./types.ts";
 
 const SETTLED_TURN_STATUSES: readonly TurnStatus[] = ["completed", "failed", "canceled", "settled", "aborted"];
@@ -41,7 +42,7 @@ function rowToEvent(row: LedgerRow): LedgerEventRecord {
   };
 }
 
-export function createTurnHandlers(storage: StorageBackend, clock: Clock) {
+export function createTurnHandlers(storage: StorageBackend, clock: Clock, _watchHub?: WatchHub) {
   return {
     "turn.begin": async (params: Record<string, unknown>): Promise<{ turn: TurnRecord }> => {
       const goalId = requireNonEmptyString(params.goal_id, "goal_id");
@@ -193,6 +194,10 @@ export function createTurnHandlers(storage: StorageBackend, clock: Clock) {
         ).map(rowToEvent);
       });
       return { events, next_seq: events.length > 0 ? events[events.length - 1]!.seq : null };
+    },
+
+    "turn.watch": async (_params: Record<string, unknown>): Promise<WatchResult> => {
+      throw new LoopdError("INTERNAL_ERROR", "turn.watch not yet implemented in Wave 1");
     },
   };
 }

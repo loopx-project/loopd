@@ -18,6 +18,8 @@ export const GOAL_TRANSITIONS: Readonly<Record<GoalStatus, readonly GoalStatus[]
   draft: ["active", "canceled"],
   active: ["paused", "verifying", "failed", "canceled"],
   paused: ["active", "canceled"],
+  waiting_external: ["active", "waiting_human", "paused", "failed", "canceled"],
+  waiting_human: ["active", "waiting_external", "paused", "failed", "canceled"],
   verifying: ["completed", "active", "failed", "canceled"],
   completed: [],
   failed: [],

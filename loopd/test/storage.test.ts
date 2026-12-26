@@ -19,7 +19,7 @@ function makeTempDir(prefix = "loopd-storage-test-"): string {
 }
 
 describe("loopd/storage WAL Group Commit Engine", () => {
-  it("activates SQLite WAL + required PRAGMAs and initializes all 11 primitive tables", async () => {
+  it("activates SQLite WAL + required PRAGMAs and initializes all 12 primitive tables", async () => {
     const dir = makeTempDir();
     const dbPath = join(dir, "nested", "loopd.sqlite");
     const engine = new WalEngine(dbPath, { readPoolSize: 4 });
@@ -77,7 +77,7 @@ describe("loopd/storage WAL Group Commit Engine", () => {
         foreignKeys: 1,
       });
 
-      // Verify all 11 tables exist and check expected column names.
+      // Verify all 12 tables exist and check expected column names.
       const expectedColumns: Record<string, string[]> = {
         goals: [
           "id",
@@ -87,6 +87,9 @@ describe("loopd/storage WAL Group Commit Engine", () => {
           "version",
           "created_at_ms",
           "updated_at_ms",
+          "wait_spec_json",
+          "max_no_progress_turns",
+          "no_progress_streak",
         ],
         tasks: [
           "id",
@@ -100,6 +103,11 @@ describe("loopd/storage WAL Group Commit Engine", () => {
           "version",
           "created_at_ms",
           "updated_at_ms",
+          "wait_spec_json",
+          "attempt_count",
+          "max_attempts",
+          "not_before_ms",
+          "last_failure_class",
         ],
         task_deps: ["task_id", "depends_on_id"],
         leases: [
@@ -119,6 +127,8 @@ describe("loopd/storage WAL Group Commit Engine", () => {
           "result_json",
           "started_at_ms",
           "settled_at_ms",
+          "failure_class",
+          "progress_made",
         ],
         ledger_events: [
           "seq",
@@ -149,6 +159,16 @@ describe("loopd/storage WAL Group Commit Engine", () => {
           "voided",
           "created_at_ms",
         ],
+        budget_reservations: [
+          "effect_id",
+          "goal_id",
+          "turn_id",
+          "units",
+          "status",
+          "request_digest",
+          "created_at_ms",
+          "resolved_at_ms",
+        ],
         verifier_gates: [
           "id",
           "goal_id",
@@ -156,6 +176,8 @@ describe("loopd/storage WAL Group Commit Engine", () => {
           "required",
           "spec_json",
           "created_at_ms",
+          "kind",
+          "task_id",
         ],
         verifier_results: [
           "id",
@@ -165,6 +187,10 @@ describe("loopd/storage WAL Group Commit Engine", () => {
           "passed",
           "evidence_json",
           "created_at_ms",
+          "decision",
+          "actor",
+          "note",
+          "effect_id",
         ],
         idempotency_receipts: [
           "effect_id",
@@ -522,6 +548,9 @@ describe("loopd/storage WAL Group Commit Engine", () => {
           "INSERT INTO budget_entries (effect_id, goal_id, turn_id, todo_id, replan_id, effect_ref, units, kind, request_digest, voided, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         ).run("eff-b1", "g1", "turn-1", "t1", null, "eff-b1", 100, "spend", sha256Hex("b1"), 0, now);
         db.prepare(
+          "INSERT INTO budget_reservations (effect_id, goal_id, turn_id, units, status, request_digest, created_at_ms, resolved_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ).run("eff-r1", "g1", "turn-1", 50, "active", sha256Hex("r1"), now, null);
+        db.prepare(
           "INSERT INTO verifier_gates (id, goal_id, name, required, spec_json, created_at_ms) VALUES (?, ?, ?, ?, ?, ?)",
         ).run("gate-1", "g1", "tests", 1, "{}", now);
         db.prepare(
@@ -530,14 +559,14 @@ describe("loopd/storage WAL Group Commit Engine", () => {
         db.prepare(
           "INSERT INTO idempotency_receipts (effect_id, request_digest, response_json, created_at_ms) VALUES (?, ?, ?, ?)",
         ).run("eff-turn-1", sha256Hex("turn-1"), '{"ok":true}', now);
-        return "all-11-tables";
+        return "all-12-tables";
       }),
     ];
 
     // Close immediately without awaiting timer; close() must flush and checkpoint cleanly.
     await Promise.all([engine1.close(), engine1.close()]);
     const results = await Promise.all(pendingWrites);
-    assert.deepEqual(results, ["all-11-tables"]);
+    assert.deepEqual(results, ["all-12-tables"]);
     assert.equal(engine1.isClosed, true);
 
     // Closed engine rejects new writes and throws on reads.

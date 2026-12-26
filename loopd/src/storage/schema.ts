@@ -1,24 +1,29 @@
 import type { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 1 as const;
+export const SCHEMA_VERSION = 2 as const;
 
 export const SCHEMA_TABLES = [
-  "goals",
-  "tasks",
-  "task_deps",
-  "leases",
-  "turns",
-  "ledger_events",
-  "budgets",
-  "budget_entries",
-  "verifier_gates",
-  "verifier_results",
-  "idempotency_receipts",
+  "goals", "tasks", "task_deps", "leases", "turns", "ledger_events",
+  "budgets", "budget_entries", "budget_reservations",
+  "verifier_gates", "verifier_results", "idempotency_receipts",
 ] as const;
 
 export type SchemaTableName = (typeof SCHEMA_TABLES)[number];
 
-export const SCHEMA_DDL = `
+const BUDGET_RESERVATIONS_DDL = `
+CREATE TABLE IF NOT EXISTS budget_reservations (
+  effect_id TEXT PRIMARY KEY,
+  goal_id TEXT NOT NULL REFERENCES budgets(goal_id) ON DELETE CASCADE,
+  turn_id TEXT,
+  units INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  request_digest TEXT NOT NULL,
+  created_at_ms INTEGER NOT NULL,
+  resolved_at_ms INTEGER
+);
+`;
+
+const SCHEMA_TABLES_DDL = `
 CREATE TABLE IF NOT EXISTS goals (
   id TEXT PRIMARY KEY,
   title TEXT NOT NULL,
@@ -26,7 +31,10 @@ CREATE TABLE IF NOT EXISTS goals (
   status TEXT NOT NULL DEFAULT 'draft',
   version INTEGER NOT NULL DEFAULT 1,
   created_at_ms INTEGER NOT NULL,
-  updated_at_ms INTEGER NOT NULL
+  updated_at_ms INTEGER NOT NULL,
+  wait_spec_json TEXT,
+  max_no_progress_turns INTEGER NOT NULL DEFAULT 0,
+  no_progress_streak INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS tasks (
@@ -40,7 +48,12 @@ CREATE TABLE IF NOT EXISTS tasks (
   superseded_by TEXT,
   version INTEGER NOT NULL DEFAULT 1,
   created_at_ms INTEGER NOT NULL,
-  updated_at_ms INTEGER NOT NULL
+  updated_at_ms INTEGER NOT NULL,
+  wait_spec_json TEXT,
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 3,
+  not_before_ms INTEGER NOT NULL DEFAULT 0,
+  last_failure_class TEXT
 );
 
 CREATE TABLE IF NOT EXISTS task_deps (
@@ -62,11 +75,13 @@ CREATE TABLE IF NOT EXISTS turns (
   goal_id TEXT NOT NULL,
   task_id TEXT,
   agent_id TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'active',
+  status TEXT NOT NULL DEFAULT 'running',
   effect_id TEXT UNIQUE,
   result_json TEXT,
   started_at_ms INTEGER NOT NULL,
-  settled_at_ms INTEGER
+  settled_at_ms INTEGER,
+  failure_class TEXT,
+  progress_made INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE TABLE IF NOT EXISTS ledger_events (
@@ -100,14 +115,16 @@ CREATE TABLE IF NOT EXISTS budget_entries (
   voided INTEGER NOT NULL DEFAULT 0,
   created_at_ms INTEGER NOT NULL
 );
-
+${BUDGET_RESERVATIONS_DDL}
 CREATE TABLE IF NOT EXISTS verifier_gates (
   id TEXT PRIMARY KEY,
   goal_id TEXT NOT NULL,
   name TEXT NOT NULL,
   required INTEGER NOT NULL DEFAULT 1,
   spec_json TEXT NOT NULL DEFAULT '{}',
-  created_at_ms INTEGER NOT NULL
+  created_at_ms INTEGER NOT NULL,
+  kind TEXT NOT NULL DEFAULT 'automated',
+  task_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS verifier_results (
@@ -117,7 +134,11 @@ CREATE TABLE IF NOT EXISTS verifier_results (
   turn_id TEXT,
   passed INTEGER NOT NULL,
   evidence_json TEXT NOT NULL DEFAULT '{}',
-  created_at_ms INTEGER NOT NULL
+  created_at_ms INTEGER NOT NULL,
+  decision TEXT,
+  actor TEXT,
+  note TEXT,
+  effect_id TEXT
 );
 
 CREATE TABLE IF NOT EXISTS idempotency_receipts (
@@ -126,57 +147,85 @@ CREATE TABLE IF NOT EXISTS idempotency_receipts (
   response_json TEXT NOT NULL,
   created_at_ms INTEGER NOT NULL
 );
-
-CREATE INDEX IF NOT EXISTS idx_goals_status
-  ON goals (status, updated_at_ms);
-
-CREATE INDEX IF NOT EXISTS idx_tasks_goal_status
-  ON tasks (goal_id, status, created_at_ms);
-
-CREATE INDEX IF NOT EXISTS idx_tasks_owner
-  ON tasks (owner);
-
-CREATE INDEX IF NOT EXISTS idx_task_deps_depends_on
-  ON task_deps (depends_on_id);
-
-CREATE INDEX IF NOT EXISTS idx_leases_expires_at
-  ON leases (expires_at_ms);
-
-CREATE INDEX IF NOT EXISTS idx_turns_goal_status
-  ON turns (goal_id, status);
-
-CREATE INDEX IF NOT EXISTS idx_turns_task_id
-  ON turns (task_id);
-
-CREATE INDEX IF NOT EXISTS idx_ledger_events_goal_seq
-  ON ledger_events (goal_id, seq);
-
-CREATE INDEX IF NOT EXISTS idx_ledger_events_turn_seq
-  ON ledger_events (turn_id, seq);
-
-CREATE INDEX IF NOT EXISTS idx_budget_entries_goal
-  ON budget_entries (goal_id, created_at_ms);
-
-CREATE INDEX IF NOT EXISTS idx_budget_entries_todo
-  ON budget_entries (todo_id);
-
-CREATE INDEX IF NOT EXISTS idx_budget_entries_replan
-  ON budget_entries (replan_id);
-
-CREATE INDEX IF NOT EXISTS idx_verifier_gates_goal
-  ON verifier_gates (goal_id, required);
-
-CREATE INDEX IF NOT EXISTS idx_verifier_results_gate_created
-  ON verifier_results (gate_id, created_at_ms DESC);
-
-CREATE INDEX IF NOT EXISTS idx_verifier_results_goal_created
-  ON verifier_results (goal_id, created_at_ms DESC);
 `;
 
-/**
- * Idempotently initializes all 11 tables and secondary indexes for the
- * 6 orthogonal loopd kernel primitives.
- */
+const V2_INDEXES_DDL = `
+CREATE UNIQUE INDEX IF NOT EXISTS idx_verifier_results_effect_id ON verifier_results (effect_id) WHERE effect_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_budget_reservations_turn_status ON budget_reservations (turn_id, status);
+CREATE INDEX IF NOT EXISTS idx_budget_reservations_goal_status ON budget_reservations (goal_id, status);
+CREATE INDEX IF NOT EXISTS idx_tasks_goal_ready ON tasks (goal_id, status, not_before_ms);
+CREATE INDEX IF NOT EXISTS idx_verifier_gates_task ON verifier_gates (task_id);
+`;
+
+const SCHEMA_INDEXES_DDL = `
+CREATE INDEX IF NOT EXISTS idx_goals_status ON goals (status, updated_at_ms);
+CREATE INDEX IF NOT EXISTS idx_tasks_goal_status ON tasks (goal_id, status, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks (owner);
+CREATE INDEX IF NOT EXISTS idx_task_deps_depends_on ON task_deps (depends_on_id);
+CREATE INDEX IF NOT EXISTS idx_leases_expires_at ON leases (expires_at_ms);
+CREATE INDEX IF NOT EXISTS idx_turns_goal_status ON turns (goal_id, status);
+CREATE INDEX IF NOT EXISTS idx_turns_task_id ON turns (task_id);
+CREATE INDEX IF NOT EXISTS idx_ledger_events_goal_seq ON ledger_events (goal_id, seq);
+CREATE INDEX IF NOT EXISTS idx_ledger_events_turn_seq ON ledger_events (turn_id, seq);
+CREATE INDEX IF NOT EXISTS idx_budget_entries_goal ON budget_entries (goal_id, created_at_ms);
+CREATE INDEX IF NOT EXISTS idx_budget_entries_todo ON budget_entries (todo_id);
+CREATE INDEX IF NOT EXISTS idx_budget_entries_replan ON budget_entries (replan_id);
+CREATE INDEX IF NOT EXISTS idx_verifier_gates_goal ON verifier_gates (goal_id, required);
+CREATE INDEX IF NOT EXISTS idx_verifier_results_gate_created ON verifier_results (gate_id, created_at_ms DESC);
+CREATE INDEX IF NOT EXISTS idx_verifier_results_goal_created ON verifier_results (goal_id, created_at_ms DESC);
+${V2_INDEXES_DDL}`;
+
+export const SCHEMA_DDL = `${SCHEMA_TABLES_DDL}${SCHEMA_INDEXES_DDL}`;
+
+const V2_COLUMN_MIGRATIONS: ReadonlyArray<readonly [string, ReadonlyArray<readonly [string, string]>]> = [
+  ["goals", [
+    ["wait_spec_json", "ALTER TABLE goals ADD COLUMN wait_spec_json TEXT"],
+    ["max_no_progress_turns", "ALTER TABLE goals ADD COLUMN max_no_progress_turns INTEGER NOT NULL DEFAULT 0"],
+    ["no_progress_streak", "ALTER TABLE goals ADD COLUMN no_progress_streak INTEGER NOT NULL DEFAULT 0"],
+  ]],
+  ["tasks", [
+    ["wait_spec_json", "ALTER TABLE tasks ADD COLUMN wait_spec_json TEXT"],
+    ["attempt_count", "ALTER TABLE tasks ADD COLUMN attempt_count INTEGER NOT NULL DEFAULT 0"],
+    ["max_attempts", "ALTER TABLE tasks ADD COLUMN max_attempts INTEGER NOT NULL DEFAULT 3"],
+    ["not_before_ms", "ALTER TABLE tasks ADD COLUMN not_before_ms INTEGER NOT NULL DEFAULT 0"],
+    ["last_failure_class", "ALTER TABLE tasks ADD COLUMN last_failure_class TEXT"],
+  ]],
+  ["turns", [
+    ["failure_class", "ALTER TABLE turns ADD COLUMN failure_class TEXT"],
+    ["progress_made", "ALTER TABLE turns ADD COLUMN progress_made INTEGER NOT NULL DEFAULT 1"],
+  ]],
+  ["verifier_gates", [
+    ["kind", "ALTER TABLE verifier_gates ADD COLUMN kind TEXT NOT NULL DEFAULT 'automated'"],
+    ["task_id", "ALTER TABLE verifier_gates ADD COLUMN task_id TEXT"],
+  ]],
+  ["verifier_results", [
+    ["decision", "ALTER TABLE verifier_results ADD COLUMN decision TEXT"],
+    ["actor", "ALTER TABLE verifier_results ADD COLUMN actor TEXT"],
+    ["note", "ALTER TABLE verifier_results ADD COLUMN note TEXT"],
+    ["effect_id", "ALTER TABLE verifier_results ADD COLUMN effect_id TEXT"],
+  ]],
+];
+
+/** Idempotently upgrades a v0.1 database in-place to Schema v2 without data loss. */
+export function migrateSchema(db: DatabaseSync): void {
+  db.exec(BUDGET_RESERVATIONS_DDL);
+  for (const [table, columns] of V2_COLUMN_MIGRATIONS) {
+    const infoRows = db.prepare(`PRAGMA table_info(${table})`).all() as unknown as Array<{ name: string }>;
+    if (infoRows.length === 0) continue;
+    const existing = new Set(infoRows.map((r) => r.name));
+    for (const [colName, alterSql] of columns) {
+      if (!existing.has(colName)) db.exec(alterSql);
+    }
+  }
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'turns'").get()) {
+    db.exec("UPDATE turns SET status = 'running' WHERE status = 'active';");
+  }
+  db.exec(V2_INDEXES_DDL);
+}
+
+/** Idempotently initializes all 12 tables, v1->v2 migrations, and secondary indexes. */
 export function initSchema(db: DatabaseSync): void {
-  db.exec(SCHEMA_DDL);
+  db.exec(SCHEMA_TABLES_DDL);
+  migrateSchema(db);
+  db.exec(SCHEMA_INDEXES_DDL);
 }

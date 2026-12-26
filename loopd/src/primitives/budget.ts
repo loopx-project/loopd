@@ -204,5 +204,11 @@ export function createBudgetHandlers(storage: StorageBackend, clock: Clock) {
       const goalId = requireNonEmptyString(params.goal_id, "goal_id");
       return { budget: storage.read((db) => rowToBudget(loadBudgetOrThrow(db, goalId))) };
     },
+
+    "budget.release": async (
+      _params: Record<string, unknown>,
+    ): Promise<{ released_count: number; released_units: number; budget: BudgetStatusRecord | null }> => {
+      throw new LoopdError("INTERNAL_ERROR", "budget.release not yet implemented in Wave 1");
+    },
   };
 }

@@ -15,112 +15,12 @@ import {
   sha256Hex,
   type StorageBackend,
 } from "../src/primitives/index.ts";
-
-/** Exact 11-table SQLite schema contract matching loopd/src/storage/schema.ts. */
-const TEST_SCHEMA_DDL = `
-CREATE TABLE IF NOT EXISTS goals (
-  id TEXT PRIMARY KEY,
-  title TEXT NOT NULL,
-  spec_json TEXT NOT NULL DEFAULT '{}',
-  status TEXT NOT NULL DEFAULT 'draft',
-  version INTEGER NOT NULL DEFAULT 1,
-  created_at_ms INTEGER NOT NULL,
-  updated_at_ms INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS tasks (
-  id TEXT PRIMARY KEY,
-  goal_id TEXT NOT NULL,
-  title TEXT NOT NULL,
-  payload_json TEXT NOT NULL DEFAULT '{}',
-  status TEXT NOT NULL DEFAULT 'pending',
-  owner TEXT,
-  lease_fencing_token INTEGER,
-  superseded_by TEXT,
-  version INTEGER NOT NULL DEFAULT 1,
-  created_at_ms INTEGER NOT NULL,
-  updated_at_ms INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS task_deps (
-  task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-  depends_on_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-  PRIMARY KEY (task_id, depends_on_id)
-);
-CREATE TABLE IF NOT EXISTS leases (
-  resource_key TEXT PRIMARY KEY,
-  owner TEXT,
-  fencing_token INTEGER NOT NULL DEFAULT 0,
-  expires_at_ms INTEGER NOT NULL DEFAULT 0,
-  updated_at_ms INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS turns (
-  id TEXT PRIMARY KEY,
-  goal_id TEXT NOT NULL,
-  task_id TEXT,
-  agent_id TEXT NOT NULL,
-  status TEXT NOT NULL DEFAULT 'active',
-  effect_id TEXT UNIQUE,
-  result_json TEXT,
-  started_at_ms INTEGER NOT NULL,
-  settled_at_ms INTEGER
-);
-CREATE TABLE IF NOT EXISTS ledger_events (
-  seq INTEGER PRIMARY KEY AUTOINCREMENT,
-  goal_id TEXT NOT NULL,
-  turn_id TEXT,
-  kind TEXT NOT NULL,
-  payload_json TEXT NOT NULL DEFAULT '{}',
-  digest TEXT NOT NULL,
-  created_at_ms INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS budgets (
-  goal_id TEXT PRIMARY KEY,
-  limit_units INTEGER NOT NULL,
-  spent_units INTEGER NOT NULL DEFAULT 0,
-  reserved_units INTEGER NOT NULL DEFAULT 0,
-  updated_at_ms INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS budget_entries (
-  effect_id TEXT PRIMARY KEY,
-  goal_id TEXT NOT NULL REFERENCES budgets(goal_id) ON DELETE CASCADE,
-  turn_id TEXT,
-  todo_id TEXT,
-  replan_id TEXT,
-  effect_ref TEXT,
-  units INTEGER NOT NULL,
-  kind TEXT NOT NULL,
-  request_digest TEXT NOT NULL,
-  voided INTEGER NOT NULL DEFAULT 0,
-  created_at_ms INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS verifier_gates (
-  id TEXT PRIMARY KEY,
-  goal_id TEXT NOT NULL,
-  name TEXT NOT NULL,
-  required INTEGER NOT NULL DEFAULT 1,
-  spec_json TEXT NOT NULL DEFAULT '{}',
-  created_at_ms INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS verifier_results (
-  id TEXT PRIMARY KEY,
-  gate_id TEXT NOT NULL REFERENCES verifier_gates(id) ON DELETE CASCADE,
-  goal_id TEXT NOT NULL,
-  turn_id TEXT,
-  passed INTEGER NOT NULL,
-  evidence_json TEXT NOT NULL DEFAULT '{}',
-  created_at_ms INTEGER NOT NULL
-);
-CREATE TABLE IF NOT EXISTS idempotency_receipts (
-  effect_id TEXT PRIMARY KEY,
-  request_digest TEXT NOT NULL,
-  response_json TEXT NOT NULL,
-  created_at_ms INTEGER NOT NULL
-);
-`;
+import { initSchema } from "../src/storage/index.ts";
 
 function createTestEnv(initialTimeMs = 1_000_000) {
   const db = new DatabaseSync(":memory:");
   db.exec("PRAGMA foreign_keys = ON;");
-  db.exec(TEST_SCHEMA_DDL);
+  initSchema(db);
 
   let nowMs = initialTimeMs;
   let writes = 0;
@@ -175,11 +75,11 @@ async function expectLoopdError(
   }
 }
 
-test("router registers all 28 core methods, validates args, and maps errors cleanly", async () => {
+test("router registers all 33 core methods, validates args, and maps errors cleanly", async () => {
   const { router, db } = createTestEnv();
   try {
-    assert.equal(PRIMITIVE_METHODS.length, 28);
-    assert.equal(router.methods.length, 28);
+    assert.equal(PRIMITIVE_METHODS.length, 33);
+    assert.equal(router.methods.length, 33);
     for (const m of PRIMITIVE_METHODS) {
       assert.equal(router.has(m), true, `missing method ${m}`);
     }
@@ -198,7 +98,7 @@ test("router registers all 28 core methods, validates args, and maps errors clea
 test("static hygiene: zero forbidden external lock or locale-collation tokens in loopd/src/primitives", () => {
   const primDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../src/primitives");
   const files = fs.readdirSync(primDir).filter((f) => f.endsWith(".ts"));
-  assert.equal(files.length, 10);
+  assert.equal(files.length, 12);
   const banned = [
     "withFileMutation" + "Lock",
     "fl" + "ock",

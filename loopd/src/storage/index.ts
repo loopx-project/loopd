@@ -9,6 +9,7 @@ export {
   SCHEMA_TABLES,
   SCHEMA_VERSION,
   initSchema,
+  migrateSchema,
   type SchemaTableName,
 } from "./schema.ts";
 export {
@@ -21,6 +22,7 @@ export {
   WalEngine,
   type WalCheckpointMode,
   type WalCheckpointResult,
+  type WalCommitListener,
   type WalEngineOptions,
   type WalStats,
 } from "./wal_writer.ts";

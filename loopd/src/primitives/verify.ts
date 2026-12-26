@@ -129,5 +129,11 @@ export function createVerifyHandlers(storage: StorageBackend, clock: Clock) {
       }
       return evaluation;
     },
+
+    "verify.decide_human": async (
+      _params: Record<string, unknown>,
+    ): Promise<Record<string, unknown>> => {
+      throw new LoopdError("INTERNAL_ERROR", "verify.decide_human not yet implemented in Wave 1");
+    },
   };
 }

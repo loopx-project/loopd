@@ -451,5 +451,13 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
         };
       });
     },
+
+    "task.wait": async (_params: Record<string, unknown>): Promise<{ task: TaskRecord }> => {
+      throw new LoopdError("INTERNAL_ERROR", "task.wait not yet implemented in Wave 1");
+    },
+
+    "task.requeue": async (_params: Record<string, unknown>): Promise<{ task: TaskRecord }> => {
+      throw new LoopdError("INTERNAL_ERROR", "task.requeue not yet implemented in Wave 1");
+    },
   };
 }

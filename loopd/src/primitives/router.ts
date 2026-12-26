@@ -4,8 +4,9 @@ import { createGoalHandlers } from "./goal.ts";
 import { createLeaseHandlers } from "./lease.ts";
 import { createTaskHandlers } from "./task.ts";
 import { createTurnHandlers } from "./turn.ts";
-import type { Clock, StorageBackend } from "./types.ts";
+import type { Clock, StorageBackend, WatchHub } from "./types.ts";
 import { createVerifyHandlers } from "./verify.ts";
+import { LedgerWatchHub } from "./watch.ts";
 
 export type RpcHandler = (params: Record<string, unknown>) => Promise<unknown> | unknown;
 
@@ -15,24 +16,44 @@ export interface RpcRouter {
   dispatch(method: string, params?: unknown): Promise<unknown>;
 }
 
+export interface PrimitivesRouterOptions {
+  watchHub?: WatchHub;
+}
+
 export const PRIMITIVE_METHODS = [
   "goal.create", "goal.get", "goal.list", "goal.transition",
-  "task.add", "task.get", "task.list", "task.claim", "task.complete", "task.fail", "task.supersede",
+  "task.add", "task.get", "task.list", "task.claim", "task.complete", "task.fail", "task.supersede", "task.wait", "task.requeue",
   "lease.acquire", "lease.renew", "lease.release", "lease.sweep_expired",
-  "turn.begin", "turn.record_event", "turn.settle", "turn.recover", "turn.ledger",
-  "budget.configure", "budget.admit", "budget.spend", "budget.void", "budget.status",
-  "verify.register_gate", "verify.record_result", "verify.evaluate",
+  "turn.begin", "turn.record_event", "turn.settle", "turn.recover", "turn.ledger", "turn.watch",
+  "budget.configure", "budget.admit", "budget.spend", "budget.void", "budget.release", "budget.status",
+  "verify.register_gate", "verify.record_result", "verify.decide_human", "verify.evaluate",
 ] as const;
 
 export type PrimitiveMethodName = (typeof PRIMITIVE_METHODS)[number];
 
-export function createPrimitivesRouter(storage: StorageBackend, clock: Clock = Date.now): RpcRouter {
+export function createPrimitivesRouter(
+  storage: StorageBackend,
+  clock: Clock = Date.now,
+  options?: PrimitivesRouterOptions,
+): RpcRouter {
+  let watchHub = options?.watchHub;
+  if (!watchHub) {
+    const localHub = new LedgerWatchHub();
+    if (typeof storage.subscribeCommit === "function") {
+      storage.subscribeCommit(
+        (maxSeq) => localHub.notifyCommit(maxSeq),
+        () => localHub.abortAll("Storage engine closed"),
+      );
+    }
+    watchHub = localHub;
+  }
+
   const handlers = new Map<string, RpcHandler>(
     Object.entries({
       ...createGoalHandlers(storage, clock),
       ...createTaskHandlers(storage, clock),
       ...createLeaseHandlers(storage, clock),
-      ...createTurnHandlers(storage, clock),
+      ...createTurnHandlers(storage, clock, watchHub),
       ...createBudgetHandlers(storage, clock),
       ...createVerifyHandlers(storage, clock),
     }),

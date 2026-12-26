@@ -3,6 +3,7 @@ import net from "node:net";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 
+import { SCHEMA_VERSION } from "../storage/schema.ts";
 import {
   MAX_LINE_BYTES,
   NdjsonLineParser,
@@ -35,8 +36,10 @@ export interface UdsServerOptions {
   socketPath: string;
   dbPath?: string;
   pidPath?: string;
+  schemaVersion?: number;
   dispatch: RpcDispatcher;
   getStorageStats?: () => Record<string, unknown>;
+  onShuttingDown?: () => void;
   onFlush?: () => Promise<void> | void;
   onShutdown?: () => Promise<void> | void;
   maxLineBytes?: number;
@@ -210,8 +213,10 @@ export class UdsServer {
 
   private readonly dispatch: RpcDispatcher;
   private readonly getStorageStats: (() => Record<string, unknown>) | undefined;
+  private readonly onShuttingDown: (() => void) | undefined;
   private readonly onFlush: (() => Promise<void> | void) | undefined;
   private readonly onShutdown: (() => Promise<void> | void) | undefined;
+  private readonly schemaVersion: number;
   private readonly maxLineBytes: number;
   private readonly maxInFlightPerConnection: number;
   private readonly shutdownDrainTimeoutMs: number;
@@ -226,6 +231,7 @@ export class UdsServer {
   private ownsSocket = false;
   private ownsPidFile = false;
   private shuttingDown = false;
+  private shuttingDownNotified = false;
   private closed = false;
   private serverClosePromise: Promise<void> | null = null;
   private flushPromise: Promise<void> | null = null;
@@ -246,8 +252,10 @@ export class UdsServer {
     this.pidPath = options.pidPath ? path.resolve(options.pidPath) : undefined;
     this.dispatch = options.dispatch;
     this.getStorageStats = options.getStorageStats;
+    this.onShuttingDown = options.onShuttingDown;
     this.onFlush = options.onFlush;
     this.onShutdown = options.onShutdown;
+    this.schemaVersion = options.schemaVersion ?? SCHEMA_VERSION;
     this.maxLineBytes = options.maxLineBytes ?? MAX_LINE_BYTES;
     this.maxInFlightPerConnection = options.maxInFlightPerConnection ?? 1024;
     this.shutdownDrainTimeoutMs = options.shutdownDrainTimeoutMs ?? 5000;
@@ -360,6 +368,7 @@ export class UdsServer {
       socket: this.socketPath,
       db: this.dbPath,
       protocol_version: PROTOCOL_VERSION,
+      schema_version: this.schemaVersion,
     };
   }
 
@@ -386,6 +395,7 @@ export class UdsServer {
       return this.closePromise;
     }
     this.shuttingDown = true;
+    this.notifyShuttingDown();
     this.closePromise = (async () => {
       const serverClosed = this.ensureServerClosing();
       await this.waitForRegularInFlightZero(this.shutdownDrainTimeoutMs);
@@ -393,6 +403,16 @@ export class UdsServer {
       await this.ensureTeardown(serverClosed);
     })();
     return this.closePromise;
+  }
+
+  private notifyShuttingDown(): void {
+    if (this.shuttingDownNotified) return;
+    this.shuttingDownNotified = true;
+    try {
+      this.onShuttingDown?.();
+    } catch {
+      // Best-effort abort of parked watchers/long-polls before draining.
+    }
   }
 
   private ensureServerClosing(): Promise<void> {
@@ -643,6 +663,7 @@ export class UdsServer {
     startMs: number,
   ): Promise<void> {
     this.shuttingDown = true;
+    this.notifyShuttingDown();
     this.pendingShutdownResponses += 1;
     const serverClosed = this.ensureServerClosing();
 
