@@ -1,0 +1,263 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { createPrimitivesRouter } from "../primitives/index.ts";
+import { WalEngine } from "../storage/index.ts";
+import { defaultSocketPath } from "./cli_fallback.ts";
+import { UdsServer, type RpcDispatcher } from "./uds_server.ts";
+
+export interface DaemonConfig {
+  socketPath: string;
+  dbPath: string;
+  flushDelayMs: number;
+  maxBatchSize: number;
+  readPoolSize: number;
+  pidPath: string | undefined;
+  help: boolean;
+}
+
+export function defaultDbPath(env: NodeJS.ProcessEnv = process.env): string {
+  const fromEnv = env["LOOPD_DB"];
+  if (fromEnv && fromEnv.trim().length > 0) {
+    const trimmed = fromEnv.trim();
+    return trimmed === ":memory:" ? trimmed : path.resolve(trimmed);
+  }
+  return path.join(os.homedir(), ".loopd", "loopd.sqlite");
+}
+
+function parseNonNegativeNumber(name: string, raw: string): number {
+  const val = Number(raw);
+  if (!Number.isFinite(val) || val < 0) {
+    throw new Error(`${name} must be a non-negative number (got '${raw}')`);
+  }
+  return val;
+}
+
+function parsePositiveInt(name: string, raw: string): number {
+  const val = Number(raw);
+  if (!Number.isInteger(val) || val <= 0) {
+    throw new Error(`${name} must be a positive integer (got '${raw}')`);
+  }
+  return val;
+}
+
+export function parseDaemonArgs(
+  argv: string[] = process.argv.slice(2),
+  env: NodeJS.ProcessEnv = process.env,
+): DaemonConfig {
+  let socketPath = defaultSocketPath(env);
+  let dbPath = defaultDbPath(env);
+  let flushDelayMs = env["LOOPD_FLUSH_MS"]
+    ? parseNonNegativeNumber("LOOPD_FLUSH_MS", env["LOOPD_FLUSH_MS"])
+    : 2;
+  let maxBatchSize = env["LOOPD_MAX_BATCH"]
+    ? parsePositiveInt("LOOPD_MAX_BATCH", env["LOOPD_MAX_BATCH"])
+    : 64;
+  let readPoolSize = env["LOOPD_READ_POOL"]
+    ? parsePositiveInt("LOOPD_READ_POOL", env["LOOPD_READ_POOL"])
+    : 4;
+  let pidPathExplicit: string | undefined;
+  let disablePidFile = false;
+  let help = false;
+
+  const takeValue = (flag: string, idx: number): [string, number] => {
+    const eq = flag.indexOf("=");
+    if (eq !== -1) {
+      const val = flag.slice(eq + 1);
+      if (!val) throw new Error(`${flag.slice(0, eq)} requires a value`);
+      return [val, idx];
+    }
+    const next = argv[idx + 1];
+    if (!next) throw new Error(`${flag} requires a value`);
+    return [next, idx + 1];
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    if (arg === "-h" || arg === "--help") {
+      help = true;
+      continue;
+    }
+    if (arg === "--socket" || arg.startsWith("--socket=")) {
+      const [val, nextIdx] = takeValue(arg, i);
+      socketPath = path.resolve(val);
+      i = nextIdx;
+      continue;
+    }
+    if (arg === "--db" || arg.startsWith("--db=")) {
+      const [val, nextIdx] = takeValue(arg, i);
+      dbPath = val === ":memory:" ? val : path.resolve(val);
+      i = nextIdx;
+      continue;
+    }
+    if (arg === "--flush-ms" || arg.startsWith("--flush-ms=")) {
+      const [val, nextIdx] = takeValue(arg, i);
+      flushDelayMs = parseNonNegativeNumber("--flush-ms", val);
+      i = nextIdx;
+      continue;
+    }
+    if (arg === "--max-batch" || arg.startsWith("--max-batch=")) {
+      const [val, nextIdx] = takeValue(arg, i);
+      maxBatchSize = parsePositiveInt("--max-batch", val);
+      i = nextIdx;
+      continue;
+    }
+    if (arg === "--read-pool" || arg.startsWith("--read-pool=")) {
+      const [val, nextIdx] = takeValue(arg, i);
+      readPoolSize = parsePositiveInt("--read-pool", val);
+      i = nextIdx;
+      continue;
+    }
+    if (arg === "--pid-file" || arg.startsWith("--pid-file=")) {
+      const [val, nextIdx] = takeValue(arg, i);
+      pidPathExplicit = path.resolve(val);
+      disablePidFile = false;
+      i = nextIdx;
+      continue;
+    }
+    if (arg === "--no-pid-file") {
+      disablePidFile = true;
+      pidPathExplicit = undefined;
+      continue;
+    }
+    throw new Error(`Unknown argument: ${arg}`);
+  }
+
+  return {
+    socketPath,
+    dbPath,
+    flushDelayMs,
+    maxBatchSize,
+    readPoolSize,
+    pidPath: disablePidFile ? undefined : (pidPathExplicit ?? `${socketPath}.pid`),
+    help,
+  };
+}
+
+export function daemonUsage(): string {
+  return [
+    "Usage: loopd [options]",
+    "",
+    "Options:",
+    "  --socket <path>     Unix domain socket path (env: LOOPD_SOCKET, default: $HOME/.loopd/loopd.sock)",
+    "  --db <path>         SQLite WAL database path (env: LOOPD_DB, default: $HOME/.loopd/loopd.sqlite)",
+    "  --flush-ms <n>      Group-commit flush delay in ms (default: 2)",
+    "  --max-batch <n>     Max writes per group-commit batch (default: 64)",
+    "  --read-pool <n>     Read-only SQLite connection pool size (default: 4)",
+    "  --pid-file <path>   PID file path (default: <socket>.pid)",
+    "  --no-pid-file       Disable writing PID file",
+    "  -h, --help          Show this help message",
+  ].join("\n");
+}
+
+function adaptRouterDispatcher(router: unknown): RpcDispatcher {
+  if (typeof router === "function") {
+    return router as RpcDispatcher;
+  }
+  if (typeof router === "object" && router !== null) {
+    const obj = router as Record<string, unknown>;
+    if (typeof obj["dispatch"] === "function") {
+      const dispatchFn = obj["dispatch"] as RpcDispatcher;
+      return (method, params) => dispatchFn.call(router, method, params);
+    }
+    if (typeof obj["handle"] === "function") {
+      const handleFn = obj["handle"] as RpcDispatcher;
+      return (method, params) => handleFn.call(router, method, params);
+    }
+  }
+  throw new Error("createPrimitivesRouter did not return a callable dispatcher");
+}
+
+export interface RunningDaemon {
+  config: DaemonConfig;
+  wal: WalEngine;
+  server: UdsServer;
+  close: () => Promise<void>;
+}
+
+export async function startDaemon(config: DaemonConfig): Promise<RunningDaemon> {
+  if (config.dbPath !== ":memory:") {
+    fs.mkdirSync(path.dirname(config.dbPath), { recursive: true, mode: 0o700 });
+  }
+
+  const wal = new WalEngine(config.dbPath, {
+    flushDelayMs: config.flushDelayMs,
+    maxBatchSize: config.maxBatchSize,
+    readPoolSize: config.readPoolSize,
+  });
+
+  const router = createPrimitivesRouter(wal);
+  const dispatch = adaptRouterDispatcher(router);
+
+  const server = new UdsServer({
+    socketPath: config.socketPath,
+    dbPath: config.dbPath,
+    pidPath: config.pidPath,
+    dispatch,
+    getStorageStats: () => ({ ...wal.stats() }),
+    onFlush: () => wal.flush(),
+    onShutdown: () => wal.close(),
+  });
+
+  try {
+    await server.start();
+  } catch (err) {
+    await wal.close();
+    throw err;
+  }
+
+  return {
+    config,
+    wal,
+    server,
+    close: () => server.close(),
+  };
+}
+
+async function main(): Promise<void> {
+  let config: DaemonConfig;
+  try {
+    config = parseDaemonArgs(process.argv.slice(2), process.env);
+  } catch (err) {
+    process.stderr.write(`loopd: ${err instanceof Error ? err.message : String(err)}\n`);
+    process.exitCode = 2;
+    return;
+  }
+
+  if (config.help) {
+    process.stdout.write(`${daemonUsage()}\n`);
+    return;
+  }
+
+  let daemon: RunningDaemon;
+  try {
+    daemon = await startDaemon(config);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    const msg = err instanceof Error ? err.message : String(err);
+    process.stderr.write(`loopd: failed to start${code ? ` (${code})` : ""}: ${msg}\n`);
+    process.exitCode = 1;
+    return;
+  }
+
+  const uninstallSignals = daemon.server.installSignalHandlers();
+  await daemon.server.waitUntilClosed();
+  uninstallSignals();
+}
+
+function isMainModule(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    const current = fileURLToPath(import.meta.url);
+    return fs.realpathSync(entry) === fs.realpathSync(current);
+  } catch {
+    return path.resolve(entry) === path.resolve(fileURLToPath(import.meta.url));
+  }
+}
+
+if (isMainModule()) {
+  void main();
+}
