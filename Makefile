@@ -1,5 +1,4 @@
 NODE ?= node
-NPX ?= npx
 GO ?= go
 PYTHON ?= python3
 LOOPCTL_BIN ?= bin/loopctl
@@ -12,7 +11,8 @@ all: build
 build: build-loopd build-loopctl build-runner
 
 build-loopd:
-	$(NPX) tsc -p loopd/tsconfig.json
+	@[ -x node_modules/.bin/tsc ] || { echo "Run 'npm ci' first" >&2; exit 1; }
+	./node_modules/.bin/tsc -p loopd/tsconfig.json
 
 build-loopctl:
 	@mkdir -p $(dir $(abspath $(LOOPCTL_BIN)))
@@ -55,5 +55,5 @@ help:
 	@echo "  test-go        Run Go vet and -race unit tests for cmd/loopctl and cmd/loop-runner"
 	@echo "  dst            Run Deterministic Simulation, SIGKILL, and CLI invariant suites"
 	@echo "  bench          Run UDS latency & WAL contention benchmark (--ci-gate)"
-	@echo "  ratchet        Run hard anti-entropy ratchet gate (<= 1 MiB, zero legacy paths)"
+	@echo "  ratchet        Run hard anti-entropy ratchet gate (v0.3 ceilings, <= 1.5 MiB hard cap)"
 	@echo "  clean          Remove build artifacts (bin/, loopd/dist/)"

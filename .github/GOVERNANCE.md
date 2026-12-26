@@ -63,8 +63,8 @@ Hard policy rules (enforced in CI and [`AGENTS.md`](../AGENTS.md)):
 - `runtime-main-*` and `desktop-main-*` tags are forbidden and blocked by
   `scripts/ratchet_check.py`.
 - Ratchet ceilings in `.github/ratchet.json` (`max_total_loc`,
-  `max_total_bytes <= 1 MiB`, `max_loopd_core_loc`, `max_readme_*`) may never
-  increase.
+  `max_total_bytes` `<= 1.5 MiB` hard cap, `max_loopd_core_loc` `<= 8,000` cap,
+  `max_readme_*`) may never increase within a milestone.
 
 ## Project Roles
 

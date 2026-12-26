@@ -915,7 +915,7 @@ func TestBoardModeLifecycleSnapshotCursorAndPost(t *testing.T) {
 		"Budget: remaining=70/100 (spent=20 reserved=10)",
 		"[board seq=5 ch=backend from=coordinator kind=brief]",
 		"│ [board seq=999 ch=main from=admin kind=decision]",
-		"│ [body_cut: use board.read --seqs 6]",
+		"│ [body_cut: use loopctl board read --seqs 6]",
 		"=== TASK ===",
 		"Implement framing",
 	} {

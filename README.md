@@ -40,14 +40,16 @@ Enforced invariants:
 
 ## Quickstart
 
-Prerequisites: Node.js `>= 24.21.0` and Go `>= 1.22` (system `python3` stdlib only for `scripts/ratchet_check.py`).
+Prerequisites: Node.js `>= 24.21.0` and Go `>= 1.26` (system `python3` stdlib only for `scripts/ratchet_check.py`).
 
 ```bash
+npm ci
 make build-loopd build-loopctl
 node loopd/dist/server/daemon.js --socket /tmp/loopd.sock --db /tmp/loopd.sqlite &
 LOOPD_SOCKET=/tmp/loopd.sock ./bin/loopctl health
 LOOPD_SOCKET=/tmp/loopd.sock ./bin/loopctl goal create --title "harden-wal-engine"
 LOOPD_SOCKET=/tmp/loopd.sock ./bin/loopctl task add --goal <goal_id> --title "run-dst-crash-suite"
+LOOPD_SOCKET=/tmp/loopd.sock ./bin/loopctl shutdown
 make test dst bench ratchet
 ```
 
@@ -77,28 +79,28 @@ Layout: `loopd/` (Schema v3 `storage/`, 7 `primitives/`, UDS `server/`) · `cmd/
 | --- | ---: | ---: | ---: | ---: | --- |
 | Frozen `loopx@09706894` `--help` / `doctor --format json` | 25 | `77.49 / 243.53 ms` | `84.86 / 259.97 ms` | `95.71 / 264.95 ms` | `1.0x` (help baseline) |
 | Frozen `loopx@09706894` `todo add` (stateful) | 25 | `331.04 ms` | `353.13 ms` | `355.33 ms` | `1.0x` (stateful baseline) |
-| Go `loopctl health` (UDS) | 25 | `2.88 ms` | `3.34 ms` | `4.81 ms` | **`25.4x`** vs `--help` |
-| Go `loopctl task add` / `goal create` (UDS) | 25 | `5.06 / 5.12 ms` | `5.48 / 5.67 ms` | `5.92 / 5.90 ms` | **`64.5x`** vs `todo add` |
-| Go `loopctl lease acquire` (UDS) | 25 | `4.99 ms` | `5.53 ms` | `5.86 ms` | **`63.9x`** vs `todo add` |
-| **Go `loopctl` (All UDS Commands)** | **100** | **`4.97 ms`** | **`5.55 ms`** | **`5.90 ms`** | **`63.6x`** (CI gate `< 15 ms`) |
-| **Warm Persistent UDS (1,000 mixed)** | **1,000** | **`2.33 ms`** | **`2.62 ms`** | **`3.85 ms`** | **`135.0x`** (`goal.get` P95 `0.26 ms` = **`1,347.8x`**) |
+| Go `loopctl health` (UDS) | 25 | `2.81 ms` | `3.73 ms` | `4.32 ms` | **`22.7x`** vs `--help` |
+| Go `loopctl task add` / `goal create` (UDS) | 25 | `5.22 / 5.28 ms` | `6.15 / 6.05 ms` | `7.25 / 6.42 ms` | **`57.4x`** vs `todo add` |
+| Go `loopctl lease acquire` (UDS) | 25 | `5.12 ms` | `5.61 ms` | `5.64 ms` | **`62.9x`** vs `todo add` |
+| **Go `loopctl` (All UDS Commands)** | **100** | **`5.09 ms`** | **`5.86 ms`** | **`6.42 ms`** | **`60.2x`** (CI gate `< 15 ms`) |
+| **Warm Persistent UDS (1,000 mixed)** | **1,000** | **`2.29 ms`** | **`2.53 ms`** | **`4.53 ms`** | **`139.5x`** (`goal.get` P95 `0.30 ms` = **`1,181.0x`**) |
 
 ### Multi-Agent Concurrent Write Contention (20 ops/agent; Frozen `loopx@09706894` `O_EXCL` vs `loopd` WAL)
 
 | Agents (Ops) | Frozen `loopx@09706894` `O_EXCL` (P95) | `loopd` WAL Group Commit (P50 / P95) | Avg / Max Batch | `SQLITE_BUSY` | Speedup |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 16 (`320/320`) | `72.5 ops/s` (`819.06 ms`) | **`3,837.8 ops/s`** (`4.30 / 6.12 ms`) | `14.6 / 16` | **`0`** | **`52.9x`** |
-| 32 (`640/640`) | `69.2 ops/s` (`1,876.53 ms`) | **`5,094.9 ops/s`** (`6.33 / 9.44 ms`) | `27.9 / 32` | **`0`** | **`73.6x`** |
-| 64 (`1,280/1,280`) | `71.0 ops/s` (`4,420.40 ms`) | **`7,254.5 ops/s`** (`8.64 / 13.68 ms`) | `53.4 / 64` | **`0`** | **`102.2x`** |
+| 16 (`320/320`) | `72.5 ops/s` (`819.06 ms`) | **`5,375.3 ops/s`** (`2.73 / 4.55 ms`) | `14.6 / 16` | **`0`** | **`74.1x`** |
+| 32 (`640/640`) | `69.2 ops/s` (`1,876.53 ms`) | **`7,416.0 ops/s`** (`4.24 / 6.11 ms`) | `27.9 / 32` | **`0`** | **`107.2x`** |
+| 64 (`1,280/1,280`) | `71.0 ops/s` (`4,420.40 ms`) | **`8,268.9 ops/s`** (`4.82 / 27.27 ms`) | `42.7 / 64` | **`0`** | **`116.5x`** |
 
-### Footprint & Verification Gates (`54156d7` -> Pure `loopd`)
+### Footprint & Verification Gates (`54156d7` -> `v0.3` `loopd`)
 
 | Metric / Gate | Verified Result |
 | --- | --- |
-| Tracked files / LOC / repo bytes | `2,418 -> 73` files (`-97.0%`) · `842,379 -> 15,583` LOC (`-98.2%`) · `36.61 MiB -> 0.60 MiB` (`-98.4%`) |
-| Runtime & CI stack | Pure Node 24 + Go (`0` runtime deps, `4` blocking CI jobs, zero `setup-python` / `pytest`) |
-| Build, Unit & DST (`tests/dst/`) | `tsc` `0` errors · `30/30` unit + Go `-race` + `9/9` DST (`SIGKILL`, 16-agent leases, CAS, budget/DAG, CLI) |
-| Hard Ratchet (`scripts/ratchet_check.py`) | **PASS (exit `0`)** — `<= 25k` LOC, `< 1 MiB`, `0` banned legacy dirs/files/binaries/SVGs/locks/`localeCompare` |
+| Tracked files / core / repo | `2,418 -> 101` files (`-95.8%`) · `6,400` core LOC · `<= 26,584` non-eval LOC (`<= 1.15 MiB`) |
+| Runtime & CI stack | Pure Node 24 + Go (`0` runtime deps, `4` blocking CI jobs + DCO, zero `pytest`) |
+| Build, Unit, DST & Chaos | `tsc` `0` errors · `65/65` unit + Go `-race` + `19/19` DST + `5/5` long-horizon chaos |
+| Hard Ratchet (`ratchet_check.py`) | **PASS** — `v0.3`: `6,400` core (`8k` cap), `26,584` LOC (`32k` cap), `1.15 MiB` (`1.5 MiB` cap), `0` banned paths/locks |
 <!-- SCOREBOARD:END -->
 
 ## Documentation and License

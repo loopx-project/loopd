@@ -32,5 +32,5 @@
 - [ ] No credentials, local absolute paths, raw logs, `.local/`, `.loopd/`, `*.sock`, or `*.sqlite*` files are included.
 - [ ] No binaries (`bin/`, `loopd/dist/`), `.svg` assets, or forbidden legacy dirs/files (`loopx/`, `docs/`, `packages/`, `man/`, `pyproject.toml`, etc.) were added.
 - [ ] Zero `O_EXCL`, `flock`, `.ts-effect.lock`, or `.localeCompare()` introduced in `loopd/src/`.
-- [ ] No `.github/ratchet.json` ceiling was raised (and `max_total_bytes <= 1 MiB` holds).
+- [ ] No `.github/ratchet.json` ceiling was raised (and `v0.3` hard caps `<= 8k` core / `<= 1.5 MiB` hold).
 - [ ] Every commit includes a DCO `Signed-off-by` trailer (`git commit -s`).

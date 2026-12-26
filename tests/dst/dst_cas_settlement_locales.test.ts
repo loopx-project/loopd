@@ -47,16 +47,18 @@ function deepPermuteKeys(value: JsonVal, rng: DstRng): JsonVal {
 }
 
 class LocaleDigestWorker {
+  private readonly dir: string;
   private readonly proc: ChildProcessWithoutNullStreams;
   private readonly pending: Array<{ resolve: (v: Record<string, string>) => void; reject: (e: Error) => void }> = [];
 
   constructor(locale: string, storageUrl: string, primitivesUrl: string) {
+    this.dir = mkdtempSync(path.join(os.tmpdir(), "ldst-loc-"));
     const script = [
       `import { createInterface } from "node:readline";`,
-      `import { mkdtempSync, rmSync } from "node:fs"; import os from "node:os"; import path from "node:path";`,
+      `import { rmSync } from "node:fs"; import path from "node:path";`,
       `const storage = await import(${JSON.stringify(storageUrl)});`,
       `const primitives = await import(${JSON.stringify(primitivesUrl)});`,
-      `const dir = mkdtempSync(path.join(os.tmpdir(), "ldst-loc-"));`,
+      `const dir = ${JSON.stringify(this.dir)};`,
       `const engine = new storage.WalEngine(path.join(dir, "loc.sqlite"), { flushDelayMs: 0, maxBatchSize: 16 });`,
       `let now = 1700000000000;`,
       `const router = primitives.createPrimitivesRouter(engine, () => ++now);`,
@@ -81,6 +83,7 @@ class LocaleDigestWorker {
       ? ["--no-warnings", "--experimental-strip-types", "--input-type=module", "-e", script]
       : ["--no-warnings", "--input-type=module", "-e", script];
     this.proc = spawn(process.execPath, args, { env: { ...process.env, LC_ALL: locale, LANG: locale }, stdio: ["pipe", "pipe", "pipe"] });
+    this.proc.stdin.on("error", () => {});
     let stderr = "";
     this.proc.stderr.setEncoding("utf8");
     this.proc.stderr.on("data", (c: string) => { stderr += c; });
@@ -98,7 +101,18 @@ class LocaleDigestWorker {
     });
   }
 
-  close(): void { this.proc.stdin.end(); this.proc.kill(); }
+  async close(): Promise<void> {
+    try {
+      if (this.proc.exitCode === null && this.proc.signalCode === null) {
+        const exited = new Promise<void>((r) => this.proc.once("exit", () => r()));
+        const t = setTimeout(() => { try { this.proc.kill("SIGKILL"); } catch {} }, 2000);
+        t.unref();
+        try { this.proc.stdin.end(); } catch {}
+        await exited;
+        clearTimeout(t);
+      }
+    } finally { rmSync(this.dir, { recursive: true, force: true }); }
+  }
 }
 
 test("DST CAS settlement & locales: 120 trials proving INV-4, INV-5 symmetry, and strict CONFLICT", async () => {
@@ -196,7 +210,7 @@ test("DST CAS settlement & locales: 120 trials proving INV-4, INV-5 symmetry, an
 
     assert.equal(res.traces, 120);
   } finally {
-    for (const w of workers) w.close();
+    await Promise.all(workers.map((w) => w.close()));
     await engine.close();
     rmSync(tmpDir, { recursive: true, force: true });
   }
