@@ -76,28 +76,44 @@ Full wire framing, request/response schemas, and error codes are specified in [P
 ## Scoreboard
 
 <!-- SCOREBOARD:START -->
-> Pending live integration run (`node scripts/bench_loopd.mjs --markdown --ci-gate` and full verification gates on `feat/loopd-v0.1`).
+> Live verified on `feat/loopd-v0.1` (`2026-12-26T16:01:58Z`, Linux x64, 4 vCPU AMD EPYC 7K62, Node `v24.23.0`, Go `1.26.6`, Python `3.12.3`) via `node scripts/bench_loopd.mjs --markdown --ci-gate` (`PASS`, exit `0`).
 
-### CLI Latency and Multi-Agent Contention
+### CLI Cold-Start & Warm UDS Latency (1 warmup + 25 cold runs/cmd; 1,000 sequential warm UDS RPCs)
 
-| Benchmark | Baseline | `loopd` / `loopctl` | Speedup / Result |
-| --- | --- | --- | --- |
-| CLI cold start (P50 / P95 / P99, 25 runs) | `TBD` (`legacy loopx`) | `TBD` (`Go loopctl`, target `< 10 ms`) | `TBD` |
-| Warm persistent UDS RPC (1,000 sequential) | `TBD` | `TBD` | `TBD` |
-| 16-agent concurrent writes (WAL Group Commit vs `O_EXCL`) | `TBD` ops/s | `TBD` ops/s (`0` `SQLITE_BUSY`) | `TBD` |
-| 32-agent concurrent writes (WAL Group Commit vs `O_EXCL`) | `TBD` ops/s | `TBD` ops/s (`0` `SQLITE_BUSY`) | `TBD` |
-| 64-agent concurrent writes (WAL Group Commit vs `O_EXCL`) | `TBD` ops/s | `TBD` ops/s (`0` `SQLITE_BUSY`) | `TBD` |
+| Surface / Command | Runs | P50 | P95 | P99 | P95 Speedup vs Legacy |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Legacy `loopx --help` | 25 | `77.49 ms` | `84.86 ms` | `95.71 ms` | `1.0x` (help baseline) |
+| Legacy `loopx doctor --format json` | 25 | `243.53 ms` | `259.97 ms` | `264.95 ms` | — |
+| Legacy `loopx todo add` (stateful) | 25 | `331.04 ms` | `353.13 ms` | `355.33 ms` | `1.0x` (stateful baseline) |
+| Go `loopctl health` (UDS) | 25 | `2.73 ms` | `3.62 ms` | `4.15 ms` | **`23.4x`** vs `loopx --help` |
+| Go `loopctl goal create` (UDS) | 25 | `5.43 ms` | `5.76 ms` | `5.76 ms` | **`61.3x`** vs `loopx todo add` |
+| Go `loopctl task add` (UDS) | 25 | `5.42 ms` | `5.76 ms` | `5.84 ms` | **`61.3x`** vs `loopx todo add` |
+| Go `loopctl lease acquire` (UDS) | 25 | `5.33 ms` | `6.34 ms` | `6.87 ms` | **`55.7x`** vs `loopx todo add` |
+| **Go `loopctl` (All UDS Commands)** | **100** | **`5.30 ms`** | **`5.76 ms`** | **`6.34 ms`** | **`61.3x`** (CI gate `< 15 ms`) |
+| Node `cli_fallback.js system.health` | 25 | `36.78 ms` | `41.18 ms` | `45.29 ms` | `2.1x` vs `loopx --help` |
+| **Warm Persistent UDS (1,000 mixed)** | **1000** | **`2.35 ms`** | **`2.67 ms`** | **`3.64 ms`** | **`132.3x`** (`goal.get` P95 `0.31 ms` = **`1128.2x`**) |
 
-### Codebase Footprint and Verification Gates
+### Multi-Agent Concurrent Write Contention (20 ops/agent, mixed task/budget/lease)
 
-| Metric / Gate | Result |
+Legacy baseline: real `withFileMutationLock` (`O_EXCL` 25 ms poll) + SQLite `journal_mode=DELETE, synchronous=FULL`. New engine: `loopd` Single-Writer SQLite WAL Group Commit (`synchronous=NORMAL`, zero external locks).
+
+| Agents (Ops) | Legacy `O_EXCL` Throughput (P95) | `loopd` WAL Group Commit (P50 / P95) | Avg / Max Batch | `SQLITE_BUSY` | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 16 (`320/320`) | `72.5 ops/s` (`819.06 ms`) | **`3576.7 ops/s`** (`4.81 / 5.92 ms`) | `14.6 / 16` | **`0`** | **`49.3x`** |
+| 32 (`640/640`) | `69.2 ops/s` (`1876.53 ms`) | **`5041.7 ops/s`** (`6.38 / 9.49 ms`) | `26.8 / 32` | **`0`** | **`72.9x`** |
+| 64 (`1280/1280`) | `71.0 ops/s` (`4420.40 ms`) | **`5641.0 ops/s`** (`9.06 / 17.56 ms`) | `42.7 / 64` | **`0`** | **`79.5x`** |
+
+### Codebase Footprint & Live Verification Gates (`47e733b` -> `feat/loopd-v0.1`)
+
+| Metric / Gate | Measured Result |
 | --- | --- |
-| Total repository LOC / `loopd` core LOC | `TBD` / `TBD` (final target `< 50,000` total) |
-| Legacy `.py`/`.ts` twins / `README.md` size | `TBD` / `TBD` bytes (`<= 10 KB` ratchet) |
-| Engine unit tests + Go `go test -race ./...` | `TBD` |
-| DST fault-injection (`tests/dst/`, incl. `SIGKILL`) | `TBD` |
-| Property-based core (`tests/property_core/`, TS + Py) | `TBD` |
-| Hard ratchet gate (`scripts/ratchet_check.py`) | `TBD` |
+| Total repo LOC / tracked files | `869,968 -> 842,386` (`-27,582` LOC) / `2,572 -> 2,418` (`-154` files) |
+| Legacy `loopx/` LOC / `.py`/`.ts` twins / RPCs | `493,086 -> 470,951` (`-22,135`) / `31 -> 20` (`-11`) / `394 -> 300` (`-94`) |
+| `loopd/src/` core LOC / Go `cmd/loopctl/` LOC | `4,561` (`storage 1,033` + `primitives 1,647` + `server 1,881`) / `2,565` (0 ext mods) |
+| Compile + Unit Tests (`tsc` + Node 24 + Go `-race`) | `0` TS errors, `30/30` `loopd` tests (`812 ms`), `4/4` Go suites (`45/45`, `1.72 s`) |
+| DST Fault-Injection (`tests/dst/`, incl. `SIGKILL`) | **`5/5` PASS** (`3.59 s`, 5 `SIGKILL` cycles, 16-agent virtual-clock leases, multi-locale CAS) |
+| Legacy Core (`tsc` + `property_core` + `architecture`) | `0` TS errors, **`17/17`** PBT (`10` TS + `7` Py), **`174/174`** arch tests |
+| Hard Ratchet Gate (`scripts/ratchet_check.py`) | **PASS (exit `0`)** — `0` binaries/SVGs/non-goals/file-locks/`localeCompare`, `README <= 10 KB` |
 <!-- SCOREBOARD:END -->
 
 ## Documentation and License
