@@ -1,20 +1,20 @@
-# loopd Protocol Specification (`v1`)
+# loopd Protocol Specification (`v1`, Schema `v2`)
 
-This document specifies the wire framing, concurrency and durability semantics, error model, and RPC methods exposed by `loopd` over a local Unix Domain Socket.
+This document specifies the wire framing, concurrency and durability semantics, error model, SQLite Schema v2 tables, and RPC methods exposed by `loopd` over a local Unix Domain Socket. Wire framing remains backward-compatible (`protocol_version: "v1"`), while storage and kernel semantics target Schema v2 (`schema_version: 2` surfaced by `system.health`).
 
 ## 1. Method Inventory
 
-`loopd` exposes **6 orthogonal kernel primitives** plus `system` daemon administration (**31 RPCs total**: `3` system + `28` core):
+`loopd` exposes **6 unchanged orthogonal kernel primitives** plus `system` daemon administration (**36 RPCs total**: `3` system + `33` core):
 
 | Namespace | Count | Methods |
 | --- | --- | --- |
 | `system` | 3 | `health`, `stats`, `shutdown` |
 | `goal` | 4 | `create`, `get`, `list`, `transition` |
-| `task` | 7 | `add`, `get`, `list`, `claim`, `complete`, `fail`, `supersede` |
+| `task` | 9 | `add`, `get`, `list`, `claim`, `complete`, `fail`, `supersede`, `wait`, `requeue` |
 | `lease` | 4 | `acquire`, `renew`, `release`, `sweep_expired` |
-| `turn` | 5 | `begin`, `record_event`, `settle`, `recover`, `ledger` |
-| `budget` | 5 | `configure`, `admit`, `spend`, `void`, `status` |
-| `verify` | 3 | `register_gate`, `record_result`, `evaluate` |
+| `turn` | 6 | `begin`, `record_event`, `settle`, `recover`, `ledger`, `watch` |
+| `budget` | 6 | `configure`, `admit`, `spend`, `void`, `release`, `status` |
+| `verify` | 4 | `register_gate`, `record_result`, `decide_human`, `evaluate` |
 
 ## 2. Transport and Wire Framing
 
@@ -27,7 +27,7 @@ This document specifies the wire framing, concurrency and durability semantics, 
 - **Safe stale-socket recovery**: If `socketPath` already exists on startup, `loopd` probes it with `connect()`.
   - If a live daemon accepts the connection, startup MUST fail fast with `EADDRINUSE` and NEVER unlink the live socket.
   - If the probe fails with `ECONNREFUSED`, `loopd` unlinks the stale socket file and binds cleanly.
-- **Graceful shutdown**: On `system.shutdown`, `SIGTERM`, or `SIGINT`, `loopd` stops accepting new connections, flushes queued writes, runs `PRAGMA wal_checkpoint(PASSIVE)`, closes SQLite handles, and unlinks the socket and PID files.
+- **Graceful shutdown**: On `system.shutdown`, `SIGTERM`, or `SIGINT`, `loopd` stops accepting new connections, immediately aborts all parked `turn.watch` long-poll waiters with `UNAVAILABLE` *before* draining regular in-flight requests (preventing shutdown stalls), flushes queued writes, runs `PRAGMA wal_checkpoint(PASSIVE)`, closes SQLite handles, and unlinks the socket and PID files.
 
 ### 2.2 NDJSON Envelopes
 
@@ -63,8 +63,9 @@ Framing rules:
 - **Writer handle** (1 dedicated read-write handle):
   `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = NORMAL`, `PRAGMA journal_size_limit = 67108864`, `PRAGMA temp_store = MEMORY`, `PRAGMA busy_timeout = 5000`, `PRAGMA foreign_keys = ON`.
 - **Group commit batching**: Concurrent mutating RPCs enqueue into an in-process single-writer actor and flush together inside a single `BEGIN IMMEDIATE ... COMMIT` transaction (default `--max-batch 64`, `--flush-ms 2`; flushes immediately when queue length reaches `maxBatchSize`).
+- **Post-commit watch hook**: Immediately after `COMMIT` succeeds (never on rollback), the writer notifies `LedgerWatchHub` with the current `MAX(ledger_events.seq)` so parked `turn.watch` calls wake with sub-millisecond latency, zero polling, and zero per-watcher event buffering.
 - **Per-operation savepoint isolation**: Each operation `i` inside a batch executes inside `SAVEPOINT sp_i`. On success `RELEASE sp_i`; on business error `ROLLBACK TO sp_i; RELEASE sp_i`. A rejected write never aborts valid sibling writes in the same batch.
-- **Read-only pool**: Read-only RPCs (`system.health`, `system.stats`, `goal.get`, `goal.list`, `task.get`, `task.list`, `turn.recover`, `turn.ledger`, `budget.status`, `verify.evaluate`) execute on a pool of `readOnly: true` handles with `PRAGMA query_only = ON`, `PRAGMA busy_timeout = 5000`, and `PRAGMA temp_store = MEMORY` without blocking behind write flushes.
+- **Read-only pool**: Read-only RPCs (`system.health`, `system.stats`, `goal.get`, `goal.list`, `task.get`, `task.list`, `turn.recover`, `turn.ledger`, `turn.watch`, `budget.admit` when `!reserve`, `budget.status`, `verify.evaluate`) execute on a pool of `readOnly: true` handles with `PRAGMA query_only = ON`, `PRAGMA busy_timeout = 5000`, and `PRAGMA temp_store = MEMORY` without blocking behind write flushes.
 
 ### 3.2 Locale-Invariant SHA-256 Canonicalization (`INV-4`)
 
@@ -79,84 +80,98 @@ All digests (`request_digest`, `ledger_events.digest`) are computed as lowercase
 
 ### 3.3 Idempotent `effect_id` CAS Semantics (`INV-4`, `INV-5`)
 
-Mutating settlement and accounting calls (`turn.settle`, `budget.spend`) require a caller-supplied `effect_id` and compute `request_digest = sha256(canonicalJson(normalized_params))`:
+Idempotent mutating RPCs (`turn.settle`, `budget.admit` with `reserve: true`, `budget.spend`, `verify.decide_human`) require a caller-supplied `effect_id` and compute `request_digest = sha256(canonicalJson(normalized_params))`:
 
 - The mutation and its `idempotency_receipts(effect_id, request_digest, response_json, created_at_ms)` row commit atomically in the same SQLite transaction.
-- **Exact replay** (same `effect_id`, identical `request_digest`): returns the persisted `response_json` with zero side-effect re-execution (no double-debit, no duplicate ledger row).
+- **Exact replay** (same `effect_id`, identical `request_digest`): returns the persisted `response_json` (`replayed: true`) with zero side-effect re-execution (no double-debit, no duplicate ledger row).
 - **Conflicting replay** (same `effect_id`, different `request_digest`): rejected atomically with `CONFLICT`.
+- **Idempotency precedence over `if_ledger_seq`**: On idempotent RPCs that also accept `if_ledger_seq` (`turn.settle`, `verify.decide_human`), `idempotency_receipts` MUST be checked **before** `if_ledger_seq` freshness gating so retries of an already-committed `effect_id` succeed even after subsequent ledger events have advanced `MAX(seq)`.
 - **`effect_ref` symmetry (`INV-5`)**: `budget.spend` ALWAYS records `effect_ref = effect_id` symmetrically whether the caller supplies `todo_id`, `replan_id`, both, or neither.
 
 ### 3.4 Monotonic Fencing Tokens (`INV-9`)
 
 - Every `lease.acquire` that grants a lease strictly increments `fencing_token` (`new_token = previous_token + 1`, starting at `1`) per `resource_key`.
 - `lease.renew` MUST verify exact `(owner, fencing_token)` match AND `expires_at_ms > now_ms`; it updates `expires_at_ms` in place without allocating a second lease or leaking active ownership (`INV-9`).
-- `lease.release` MUST verify exact `(owner, fencing_token)` match.
-- Mutating a leased task (`task.complete`, `task.fail`, `task.supersede`) with a stale or mismatched `fencing_token` fails with `LEASE_EXPIRED` or `CONFLICT`.
+- `lease.release` MUST verify exact `(owner, fencing_token)` match and clears active ownership while preserving the high-water `fencing_token`.
+- Mutating a leased task (`task.complete`, `task.fail`, `task.supersede`, `task.wait`, `task.requeue`) or settling a turn (`turn.settle` with `fencing_token`) with a stale or mismatched `fencing_token` fails with `LEASE_EXPIRED` or `CONFLICT`.
 
-### 3.5 Optimistic Version CAS
+### 3.5 Optimistic Version CAS and FreshnessGate (`if_ledger_seq`)
 
-`goals.version` and `tasks.version` initialize to `1` and increment by `+1` on every committed mutation. Supplying `expected_version` fails atomically with `CONFLICT` if `current_version !== expected_version`.
+- **Optimistic row version**: `goals.version` and `tasks.version` initialize to `1` and increment by `+1` on every committed mutation. Supplying `expected_version` fails atomically with `CONFLICT` if `current_version !== expected_version`.
+- **FreshnessGate (`if_ledger_seq`)**: Optional non-negative integer accepted on `goal.transition`, `task.{add,claim,complete,fail,supersede,wait,requeue}`, `turn.{begin,settle}`, and `verify.{register_gate,record_result,decide_human}`. Checked inside the single-writer SQLite transaction via `SELECT COALESCE(MAX(seq), 0) FROM ledger_events WHERE goal_id = ?`: if `current_seq > if_ledger_seq`, the mutation fails atomically with `CONFLICT` and error details `{"goal_id", "expected_seq", "current_seq"}`. As specified in Section 3.3, `idempotency_receipts` takes precedence before `if_ledger_seq` on idempotent RPCs.
 
-### 3.6 Backing SQLite Schema Summary
+### 3.6 Backing SQLite Schema Summary (`Schema v2`, 12 Tables)
+
+Idempotent `migrateSchema(db)` inspects `PRAGMA table_info(...)` before applying `ALTER TABLE`, creates `budget_reservations` and v2 indexes, and migrates legacy `turns.status = 'active'` rows to canonical `'running'`, allowing both fresh v0.2 databases and existing v0.1 databases to upgrade in place without data loss.
 
 | Table | Primary Key / Key Columns |
 | --- | --- |
-| `goals` | `id PK, title, spec_json, status, version, created_at_ms, updated_at_ms` |
-| `tasks` | `id PK, goal_id, title, payload_json, status, owner, lease_fencing_token, superseded_by, version, created_at_ms, updated_at_ms` |
+| `goals` | `id PK, title, spec_json, status, version, created_at_ms, updated_at_ms, wait_spec_json, max_no_progress_turns, no_progress_streak` |
+| `tasks` | `id PK, goal_id, title, payload_json, status, owner, lease_fencing_token, superseded_by, version, created_at_ms, updated_at_ms, wait_spec_json, attempt_count, max_attempts, not_before_ms, last_failure_class` |
 | `task_deps` | `(task_id, depends_on_id) PK` |
 | `leases` | `resource_key PK, owner, fencing_token, expires_at_ms, updated_at_ms` |
-| `turns` | `id PK, goal_id, task_id, agent_id, status, effect_id UNIQUE, result_json, started_at_ms, settled_at_ms` |
+| `turns` | `id PK, goal_id, task_id, agent_id, status (DEFAULT 'running'), effect_id UNIQUE, result_json, started_at_ms, settled_at_ms, failure_class, progress_made` |
 | `ledger_events` | `seq INTEGER PK AUTOINCREMENT, goal_id, turn_id, kind, payload_json, digest, created_at_ms` |
 | `budgets` | `goal_id PK, limit_units, spent_units, reserved_units, updated_at_ms` |
 | `budget_entries` | `effect_id PK, goal_id, turn_id, todo_id, replan_id, effect_ref, units, kind, request_digest, voided, created_at_ms` |
-| `verifier_gates` | `id PK, goal_id, name, required, spec_json, created_at_ms` |
-| `verifier_results` | `id PK, gate_id, goal_id, turn_id, passed, evidence_json, created_at_ms` |
+| `budget_reservations` | `effect_id PK, goal_id, turn_id, units, status ('active'\|'settled'\|'released'), request_digest, created_at_ms, resolved_at_ms` |
+| `verifier_gates` | `id PK, goal_id, name, required, spec_json, created_at_ms, kind ('automated'\|'human'), task_id` |
+| `verifier_results` | `id PK, gate_id, goal_id, turn_id, passed, evidence_json, created_at_ms, decision ('approve'\|'reject'\|'redirect'), actor, note, effect_id UNIQUE` |
 | `idempotency_receipts` | `effect_id PK, request_digest, response_json, created_at_ms` |
 
 ## 4. Error Codes
 
 | Code | Meaning | Retryable | Primary Triggers |
 | --- | --- | --- | --- |
-| `INVALID_ARGUMENT` | Malformed frame, unknown method, invalid/missing field, negative units, frame `> 4 MiB` | No | Any RPC |
-| `NOT_FOUND` | Referenced `goal_id`, `task_id`, `turn_id`, `gate_id`, `resource_key`, or `effect_id` does not exist | No | `*.get`, `transition`, `claim`, `complete`, `fail`, `supersede`, `renew`, `release`, `settle`, `void`, `record_result` |
-| `CONFLICT` | `expected_version` mismatch, illegal state transition, `effect_id` digest mismatch, resource leased by another active owner, unmet upstream task dependencies, already voided | Re-read first | `goal.transition`, `task.*`, `lease.acquire/release`, `turn.settle`, `budget.spend/void` |
-| `LEASE_EXPIRED` | Lease past `expires_at_ms` or supplied `fencing_token` stale/mismatched | Re-acquire | `lease.renew`, `lease.release`, `task.complete/fail/supersede` |
-| `CYCLE_DETECTED` | Dependency edge introduces a cycle (including self-dependency) in `task_deps` | No | `task.add`, `task.supersede` |
-| `BUDGET_EXCEEDED` | Requested spend/admission exceeds `limit_units` (`spent_units + units > limit_units`) | No | `budget.spend`, `budget.admit`, `budget.configure` |
-| `GATE_FAILED` | Required verification gate missing or latest result failed (`passed = 0`) | After re-verify | `verify.evaluate` (strict), guarded `goal.transition` |
-
-Unexpected storage/runtime failures return `INTERNAL_ERROR`. Transport/dispatch errors may additionally return `METHOD_NOT_FOUND` (unknown RPC method) or `UNAVAILABLE` (daemon shutting down).
+| `INVALID_ARGUMENT` | Malformed frame, invalid/missing field, unconditioned `waiting_external`, negative units, frame `> 4 MiB` | No | Any RPC |
+| `NOT_FOUND` | Referenced `goal_id`, `task_id`, `turn_id`, `gate_id`, `resource_key`, or `effect_id` does not exist | No | `*.get`, `transition`, `claim`, `complete`, `fail`, `supersede`, `wait`, `requeue`, `renew`, `release`, `settle`, `void`, `budget.release`, `record_result`, `decide_human` |
+| `CONFLICT` | `expected_version` mismatch, stale `if_ledger_seq`, illegal state transition, `effect_id` digest mismatch, active lease held by peer, unmet upstream deps, `not_before_ms > now`, attempts exhausted, already settled/voided/non-human gate | Re-read first | `goal.transition`, `task.*`, `lease.acquire/release`, `turn.settle`, `budget.admit/spend/void/release`, `verify.decide_human` |
+| `LEASE_EXPIRED` | Lease past `expires_at_ms` or supplied `fencing_token` stale/mismatched | Re-acquire | `lease.renew`, `lease.release`, `task.claim/complete/fail/supersede/wait/requeue`, `turn.settle` |
+| `CYCLE_DETECTED` | Dependency edge introduces a cycle (including self-dependency) in `task_deps` | No | `task.add`, `task.supersede`, `verify.decide_human` (`redirect`) |
+| `BUDGET_EXCEEDED` | Requested spend/reservation/limit violates `spent_units + reserved_units + units <= limit_units` | No | `budget.configure`, `budget.admit` (`reserve: true`), `budget.spend` |
+| `GATE_FAILED` | Required verification gate missing or latest result failed (`passed = 0`) | After re-verify | `verify.evaluate` (`strict: true`), guarded `goal.transition` |
+| `METHOD_NOT_FOUND` | Unknown RPC method name | No | Router dispatch |
+| `UNAVAILABLE` | Daemon shutting down or `turn.watch` concurrent watcher cap (`512`) reached | Backoff/reconnect | `turn.watch`, in-flight shutdown abort |
+| `INTERNAL_ERROR` | Unexpected storage or runtime failure | Inspect logs | Any RPC |
 
 ## 5. RPC Specifications
 
 Timestamps (`*_at_ms`) are integer Unix epoch milliseconds sourced from the daemon's injectable clock (`Date.now` in production; virtual clock in DST).
 
+Shared v0.2 value shapes:
+- `WaitSpec`: `{"resume_at_ms?":number (>0),"condition?":string,"reason?":string,"gate_id?":string}`. For `waiting_external`, `wait_spec` MUST include at least one of `resume_at_ms`, `condition`, or `reason` (unconditioned zombie waits fail closed with `INVALID_ARGUMENT`).
+- `FailureClass`: `"retryable" | "fatal" | "outcome_unknown"`.
+- `CircuitBreakerAction`: `"waiting_human" | "paused" | "failed"` (default `"waiting_human"`).
+
 ### 5.1 `system.*` (3 RPCs)
 
 - **`system.health`** (read)
   - Params: `{}`
-  - Result: `{"status":"ok","pid":12345,"uptime_ms":1042,"socket":"/tmp/loopd.sock","db":"/tmp/loopd.sqlite","protocol_version":"v1"}`
+  - Result: `{"status":"ok","pid":12345,"uptime_ms":1042,"socket":"/tmp/loopd.sock","db":"/tmp/loopd.sqlite","protocol_version":"v1","schema_version":2}`
 - **`system.stats`** (read)
   - Params: `{}`
   - Result: `{"pid":12345,"uptime_ms":1042,"protocol_version":"v1","socket":"/tmp/loopd.sock","db":"/tmp/loopd.sqlite","total_requests":1200,"total_errors":3,"in_flight":2,"active_connections":4,"latency_ms":{"count":1200,"min":0.1,"max":4.2,"mean":0.5,"p50":0.4,"p95":1.2,"p99":2.8},"storage":{"batchesCommitted":42,"opsCommitted":960,"opsFailed":3,"avgBatchSize":22.8,"maxBatchSize":64,"queueDepth":0,"busyErrors":0,"walMode":"wal","synchronous":"normal","readPoolSize":4,"totalReads":240}}` (storage fields are also surfaced at top level for compatibility).
 - **`system.shutdown`** (admin)
   - Params: `{}`
-  - Result: `{"status":"shutting_down","pid":12345}` — drains in-flight requests and flushes pending WAL writes before responding, then checkpoints, closes handles, and unlinks the socket and PID files.
+  - Result: `{"status":"shutting_down","pid":12345}` — aborts parked `turn.watch` waiters immediately with `UNAVAILABLE`, drains regular in-flight requests, flushes pending WAL writes, checkpoints, closes handles, and unlinks socket/PID files.
 
 ### 5.2 `goal.*` (4 RPCs)
 
-Legal goal state transitions:
+Legal goal state transitions (9 statuses):
 - `draft` -> `active`, `canceled`
-- `active` -> `paused`, `verifying`, `failed`, `canceled`
-- `paused` -> `active`, `canceled`
-- `verifying` -> `completed`, `active`, `failed`, `canceled`
+- `active` -> `paused`, `waiting_external`, `waiting_human`, `verifying`, `failed`, `canceled`
+- `paused` -> `active`, `waiting_external`, `waiting_human`, `canceled`
+- `waiting_external` -> `active`, `waiting_human`, `paused`, `failed`, `canceled`
+- `waiting_human` -> `active`, `waiting_external`, `paused`, `failed`, `canceled`
+- `verifying` -> `completed`, `active`, `waiting_human`, `failed`, `canceled`
 - Terminal states (`completed`, `failed`, `canceled`): no outgoing transitions (`CONFLICT`).
 
-Goal object shape: `{"id","title","spec","status","version","created_at_ms","updated_at_ms"}`.
+Goal object shape: `{"id","title","spec","status","version","created_at_ms","updated_at_ms","wait_spec","max_no_progress_turns","no_progress_streak"}`.
 
 - **`goal.create`** (write)
-  - Params: `{"id?":string,"title":string,"spec?":object}`
-  - Result: `{"goal":Goal}` (`status: "draft"`, `version: 1`; appends `goal.created` ledger event).
+  - Params: `{"id?":string,"title":string,"spec?":object,"status?":"draft"|"active","max_no_progress_turns?":number}`
+  - Result: `{"goal":Goal}` (`status: "draft"` by default, `version: 1`, `no_progress_streak: 0`; appends `goal.created` ledger event).
+  - Semantics: `max_no_progress_turns` (`>= 0`, default `0` = circuit breaker disabled) may be passed top-level or via `spec.max_no_progress_turns`; `spec.circuit_breaker_action` validates against `"waiting_human" | "paused" | "failed"` (default `"waiting_human"`).
   - Errors: `INVALID_ARGUMENT`, `CONFLICT` (duplicate explicit `id`).
 - **`goal.get`** (read)
   - Params: `{"id":string}`
@@ -167,48 +182,61 @@ Goal object shape: `{"id","title","spec","status","version","created_at_ms","upd
   - Result: `{"goals":Goal[]}`
   - Errors: `INVALID_ARGUMENT`.
 - **`goal.transition`** (write)
-  - Params: `{"id":string,"to_status":string,"expected_version?":number,"reason?":string}`
+  - Params: `{"id":string,"to_status":string,"expected_version?":number,"reason?":string,"wait_spec?":WaitSpec,"if_ledger_seq?":number}`
   - Result: `{"goal":Goal}` (increments `version` by `+1`; appends `goal.transitioned` ledger event).
-  - Semantics: Enforces legal state-machine edges and `expected_version` CAS. Transitioning `verifying -> completed` fails closed with `GATE_FAILED` if required verifier gates exist and have not all passed.
+  - Semantics: Enforces legal edges, `expected_version` CAS, and `if_ledger_seq` freshness. Entering `waiting_external` requires a non-empty `wait_spec` (`resume_at_ms`, `condition`, or `reason`); entering `waiting_human` accepts optional `wait_spec`; leaving waiting states clears `wait_spec` to `null`. Transitioning `waiting_human` or `paused` -> `active` resets `no_progress_streak = 0`. Transitioning `verifying -> completed` fails closed with `GATE_FAILED` unless all required verifier gates (`automated` and `human`) have latest `passed = 1`.
   - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`, `GATE_FAILED`.
 
-### 5.3 `task.*` (7 RPCs)
+### 5.3 `task.*` (9 RPCs)
 
-Task statuses: `pending`, `claimed`, `completed`, `failed`, `superseded`.
-Task object shape: `{"id","goal_id","title","payload","status","owner","lease_fencing_token","superseded_by","depends_on","version","created_at_ms","updated_at_ms"}`.
+Task statuses (7): `pending`, `claimed`, `waiting_external`, `waiting_human`, `completed`, `failed`, `superseded`. Sibling DAG branches remain independently claimable while another task is in `waiting_external` or `waiting_human`.
+
+Task object shape: `{"id","goal_id","title","payload","status","owner","lease_fencing_token","superseded_by","depends_on","version","created_at_ms","updated_at_ms","wait_spec","attempt_count","max_attempts","not_before_ms","last_failure_class"}`.
 
 - **`task.add`** (write)
-  - Params: `{"id?":string,"goal_id":string,"title":string,"payload?":object,"depends_on?":string[]}`
-  - Result: `{"task":Task}` (`status: "pending"`, `version: 1`).
-  - Semantics: Verifies `goal_id` and every `depends_on` task exist; runs DFS over `task_deps` rejecting any cycle or self-dependency with `CYCLE_DETECTED`.
+  - Params: `{"id?":string,"goal_id":string,"title":string,"payload?":object,"depends_on?":string[],"max_attempts?":number,"not_before_ms?":number,"if_ledger_seq?":number}` (`max_attempts >= 1`, default `3`; `not_before_ms >= 0`, default `0`)
+  - Result: `{"task":Task}` (`status: "pending"`, `version: 1`, `attempt_count: 0`).
+  - Semantics: Verifies `goal_id`, `if_ledger_seq`, and every `depends_on` task exist; runs DFS over `task_deps` rejecting any cycle or self-dependency with `CYCLE_DETECTED`.
   - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`, `CYCLE_DETECTED`.
 - **`task.get`** (read)
   - Params: `{"id":string}`
   - Result: `{"task":Task}`
   - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`.
 - **`task.list`** (read)
-  - Params: `{"goal_id?":string,"status?":string,"owner?":string,"limit?":number}`
+  - Params: `{"goal_id?":string,"status?":string,"owner?":string,"ready_only?":boolean,"limit?":number,"offset?":number}`
   - Result: `{"tasks":Task[]}`
+  - Semantics: When `ready_only: true`, filters `status = 'pending' AND not_before_ms <= now_ms` with all upstream `depends_on` tasks `completed`.
   - Errors: `INVALID_ARGUMENT`.
 - **`task.claim`** (write)
-  - Params: `{"id":string,"owner":string,"fencing_token?":number,"expected_version?":number}`
-  - Result: `{"task":Task}` (`status: "claimed"`, `owner`, `lease_fencing_token`, `version + 1`).
-  - Semantics: Rejects with `CONFLICT` unless task is `pending` AND every upstream `depends_on` task is `completed`. If `fencing_token` is supplied (or lease exists for the task), validates active lease ownership (`LEASE_EXPIRED` / `CONFLICT`).
+  - Params: `{"id":string,"owner":string,"fencing_token?":number,"expected_version?":number,"if_ledger_seq?":number}`
+  - Result: `{"task":Task}` (`status: "claimed"`, `owner`, `lease_fencing_token`, `attempt_count + 1`, `version + 1`).
+  - Semantics: Enforces `if_ledger_seq`, upstream `depends_on` all `completed`, `not_before_ms <= now_ms`, and `attempt_count < max_attempts` (else `CONFLICT`). Validates active lease ownership and `fencing_token` (`LEASE_EXPIRED` / `CONFLICT`), then increments `attempt_count`.
   - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`, `LEASE_EXPIRED`.
 - **`task.complete`** (write)
-  - Params: `{"id":string,"owner?":string,"fencing_token?":number,"expected_version?":number,"result?":object}`
+  - Params: `{"id":string,"owner?":string,"fencing_token?":number,"expected_version?":number,"if_ledger_seq?":number,"result?":object}`
   - Result: `{"task":Task}` (`status: "completed"`, `version + 1`).
-  - Semantics: Requires non-terminal task (`claimed` or `pending`), matching `expected_version` if supplied, and matching `fencing_token` when `lease_fencing_token` is set (`LEASE_EXPIRED` on stale token).
+  - Semantics: Requires `claimed` or `pending` task, `if_ledger_seq`, `expected_version`, and matching `fencing_token` when leased (`LEASE_EXPIRED` on stale token).
   - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`, `LEASE_EXPIRED`.
 - **`task.fail`** (write)
-  - Params: `{"id":string,"owner?":string,"fencing_token?":number,"expected_version?":number,"error?":string|object}`
-  - Result: `{"task":Task}` (`status: "failed"`, `version + 1`).
+  - Params: `{"id":string,"owner?":string,"fencing_token?":number,"expected_version?":number,"error?":string|object,"failure_class?":FailureClass,"auto_requeue?":boolean,"delay_ms?":number,"not_before_ms?":number,"if_ledger_seq?":number}`
+  - Result: `{"task":Task}` (`version + 1`).
+  - Semantics: Records `last_failure_class`. Default `auto_requeue: false` transitions to `failed` (v0.1 compatible). When `auto_requeue: true`, `failure_class === "retryable"`, and `attempt_count < max_attempts`, atomically requeues to `pending` with `not_before_ms = explicit_not_before_ms ?? (now + (delay_ms ?? min(300_000, 5_000 * 2^(attempt_count - 1))))`, releases the active `task:<id>` lease (preserving monotonic `fencing_token`), and emits `task.requeued`. Otherwise transitions to `failed` and emits `task.failed`.
   - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`, `LEASE_EXPIRED`.
 - **`task.supersede`** (write)
-  - Params: `{"id":string,"new_task_id?":string,"title?":string,"payload?":object,"depends_on?":string[],"fencing_token?":number,"expected_version?":number}`
+  - Params: `{"id":string,"new_task_id?":string,"title?":string,"payload?":object,"depends_on?":string[],"rewire_dependents?":boolean,"fencing_token?":number,"expected_version?":number,"if_ledger_seq?":number}`
   - Result: `{"superseded":Task,"replacement":Task}`
-  - Semantics: Atomically marks `id` as `superseded` (`superseded_by = replacement.id`, `version + 1`) and creates or links `replacement` after checking DAG acyclicity (`CYCLE_DETECTED`) and lease fencing.
+  - Semantics: Enforces lease fencing and `if_ledger_seq`, marks `id` as `superseded` (`superseded_by = replacement.id`, `version + 1`), creates or links `replacement`, checks DAG acyclicity (`CYCLE_DETECTED`), and rewires downstream dependents atomically.
   - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`, `LEASE_EXPIRED`, `CYCLE_DETECTED`.
+- **`task.wait`** (write)
+  - Params: `{"id":string,"status":"waiting_external"|"waiting_human","wait_spec?":WaitSpec,"owner?":string,"fencing_token?":number,"expected_version?":number,"if_ledger_seq?":number,"release_lease?":boolean}` (`release_lease` defaults to `true`)
+  - Result: `{"task":Task}` (`version + 1`; appends `task.waiting` ledger event).
+  - Semantics: Allowed from `pending` or `claimed`. Validates `expected_version`, `if_ledger_seq`, lease fencing, and `wait_spec` (non-empty required for `waiting_external`). Sets `not_before_ms = wait_spec.resume_at_ms` when provided. When `release_lease !== false`, clears `owner`/`lease_fencing_token` and deactivates `task:<id>` lease (preserving monotonic `fencing_token`) so `lease.sweep_expired` does not falsely orphan the waiting task.
+  - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`, `LEASE_EXPIRED`.
+- **`task.requeue`** (write)
+  - Params: `{"id":string,"not_before_ms?":number,"delay_ms?":number,"reason?":string,"owner?":string,"fencing_token?":number,"expected_version?":number,"if_ledger_seq?":number,"handover?":boolean,"reset_attempts?":boolean,"force?":boolean}`
+  - Result: `{"task":Task}` (`status: "pending"`, `version + 1`; appends `task.requeued` ledger event).
+  - Semantics: Allowed from `claimed`, `failed`, `waiting_external`, or `waiting_human` (`CONFLICT` from `completed`, `superseded`, or `pending`). Validates `expected_version`, `if_ledger_seq`, and lease fencing when `claimed` (unless `force: true`). Blocks requeue from `failed` when `last_failure_class === "fatal"` or `attempt_count >= max_attempts` unless `force: true` or `reset_attempts: true`. Attempt budget adjustment: `reset_attempts: true` resets `attempt_count = 0`; `handover: true` decrements `attempt_count = max(0, attempt_count - 1)` so clean Slot Refills do not burn retries. Sets `not_before_ms = explicit_not_before_ms ?? (delay_ms !== undefined ? now + delay_ms : 0)`, clears wait/owner fields, and releases the active `task:<id>` lease.
+  - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`, `LEASE_EXPIRED`.
 
 ### 5.4 `lease.*` (4 RPCs)
 
@@ -227,86 +255,115 @@ Lease object shape: `{"resource_key","owner","fencing_token","expires_at_ms","up
 - **`lease.release`** (write)
   - Params: `{"resource_key":string,"owner":string,"fencing_token":number}`
   - Result: `{"released":true,"resource_key":string,"fencing_token":number}`
-  - Semantics: Requires exact `(owner, fencing_token)` match; marks lease expired/inactive while preserving high-water `fencing_token` so the next `acquire` continues strictly monotonically.
+  - Semantics: Requires exact `(owner, fencing_token)` match; marks lease inactive while preserving high-water `fencing_token` so the next `acquire` continues strictly monotonically.
   - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `LEASE_EXPIRED`, `CONFLICT`.
 - **`lease.sweep_expired`** (write)
-  - Params: `{"now_ms?":number}` (defaults to daemon clock)
-  - Result: `{"swept":number,"resource_keys":string[]}`
-  - Semantics: Atomically reaps all active leases with `expires_at_ms <= cutoff_ms` while preserving monotonic token monotonicity.
+  - Params: `{"now_ms?":number,"backoff_ms?":number}` (`now_ms` defaults to daemon clock; `backoff_ms` base defaults to `5000`)
+  - Result: `{"swept":number,"resource_keys":string[],"reclaimed_tasks":string[],"orphaned_turns":string[],"released_reservations":number,"resumed_tasks":string[],"resumed_goals":string[]}` (backward-compatible superset of v0.1).
+  - Semantics: Executes in **one atomic SQLite writer transaction**:
+    1. Clears all active expired leases (`expires_at_ms <= cutoff_ms`), preserving monotonic `fencing_token`.
+    2. For each swept `task:<taskId>` lease whose task is `claimed`:
+       - Settles orphaned `running` turns for `taskId` as `status = 'outcome_unknown'`, `failure_class = 'outcome_unknown'`, `progress_made = 0`, appends `turn.orphaned`, releases active turn budget reservations (`budget.released`), and updates `goals.no_progress_streak` (tripping the circuit breaker with `circuit_breaker.tripped` if `max_no_progress_turns` is reached).
+       - Reclaims the task: if `attempt_count >= max_attempts`, transitions to `failed` (`last_failure_class = 'outcome_unknown'`, emits `task.reclaimed` with `action: "failed"`); else requeues to `pending` with exponential backoff `not_before_ms = cutoff + min(300_000, backoff_ms * 2^(attempt_count - 1))` (emits `task.reclaimed` with `action: "requeued"`).
+    3. Wakes timer-only `waiting_external` tasks (`wait_spec.resume_at_ms <= cutoff_ms` and no `wait_spec.condition`) to `pending` (emits `task.resumed`) and timer-only `waiting_external` goals to `active` (emits `goal.resumed`). Condition-gated waits never auto-wake on timer alone.
   - Errors: `INVALID_ARGUMENT`.
 
-### 5.5 `turn.*` (5 RPCs)
+### 5.5 `turn.*` (6 RPCs)
 
-Turn object shape: `{"id","goal_id","task_id","agent_id","status","effect_id","result","started_at_ms","settled_at_ms"}`.
+Turn object shape: `{"id","goal_id","task_id","agent_id","status","effect_id","result","started_at_ms","settled_at_ms","failure_class","progress_made"}`.
 Ledger event shape: `{"seq","goal_id","turn_id","kind","payload","digest","created_at_ms"}`.
 
 - **`turn.begin`** (write)
-  - Params: `{"id?":string,"goal_id":string,"task_id?":string,"agent_id":string}`
+  - Params: `{"id?":string,"goal_id":string,"task_id?":string,"agent_id":string,"if_ledger_seq?":number}`
   - Result: `{"turn":Turn}` (`status: "running"`; appends `turn.began` ledger event).
   - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`.
 - **`turn.record_event`** (write)
   - Params: `{"goal_id":string,"turn_id?":string,"kind":string,"payload":object}`
   - Result: `{"event":LedgerEvent}` (`digest = sha256(canonicalJson({goal_id, turn_id, kind, payload}))`).
-  - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`.
-- **`turn.settle`** (write)
-  - Params: `{"turn_id":string,"effect_id":string,"status":"completed"|"failed"|"canceled","result?":object}`
-  - Result: `{"turn":Turn,"effect_id":string,"request_digest":string,"replayed":boolean}`
-  - Semantics: Computes locale-invariant `request_digest`. Checks `idempotency_receipts` by `effect_id`: matching digest replays persisted result (`replayed: true`); differing digest throws `CONFLICT`. Otherwise atomically marks turn settled, appends `turn.settled` ledger event, and inserts receipt.
   - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`.
+- **`turn.settle`** (write)
+  - Params: `{"turn_id":string,"effect_id":string,"status":"completed"|"failed"|"canceled"|"handover"|"outcome_unknown","failure_class?":FailureClass,"progress?":boolean,"late_outcome?":boolean,"fencing_token?":number,"result?":object,"if_ledger_seq?":number}`
+  - Result: `{"turn":Turn,"effect_id":string,"request_digest":string,"replayed":boolean,"late_outcome_recorded?":boolean,"late_event_seq?":number,"released_reservations?":object,"circuit_breaker?":object}`
+  - Semantics:
+    1. Computes locale-invariant `request_digest` and checks `idempotency_receipts` by `effect_id` **first** (matching digest returns persisted result with `replayed: true`; differing digest throws `CONFLICT`).
+    2. **Non-clobbering late outcome**: If the turn is already settled and `late_outcome === true`, the terminal `turns` row is NOT modified; an immutable `turn.late_outcome` ledger event is appended and receipt stored (`late_outcome_recorded: true`, `late_event_seq`). Without `late_outcome: true`, settling an already-settled turn returns `CONFLICT`.
+    3. **Normal settle**: Enforces `if_ledger_seq` and optional task `fencing_token` (`LEASE_EXPIRED` if stale). Derives `madeProgress = progress ?? (status === "completed" || status === "handover")`. Commits `status`, `failure_class`, `progress_made`, `result`, and `settled_at_ms`. When `status` is `failed`, `canceled`, `handover`, or `outcome_unknown`, automatically releases active `budget_reservations` for `turn_id`. Updates `goals.no_progress_streak` (reset to `0` on progress, `+1` otherwise); if `max_no_progress_turns > 0 && streak >= max_no_progress_turns && goal.status === "active"`, atomically transitions the goal to `circuit_breaker_action` (default `waiting_human`) and appends `circuit_breaker.tripped`. Appends `turn.settled` and stores receipt.
+  - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`, `LEASE_EXPIRED`.
 - **`turn.recover`** (read)
-  - Params: `{"goal_id?":string,"stale_before_ms?":number}`
+  - Params: `{"goal_id?":string,"agent_id?":string,"stale_before_ms?":number}`
   - Result: `{"unsettled_turns":Turn[]}` — safe read-only inspection of running/unsettled turns without mutating committed receipts.
   - Errors: `INVALID_ARGUMENT`.
 - **`turn.ledger`** (read)
-  - Params: `{"goal_id?":string,"turn_id?":string,"after_seq?":number,"limit?":number}`
+  - Params: `{"goal_id?":string,"turn_id?":string,"kind?":string,"after_seq?":number,"limit?":number}`
   - Result: `{"events":LedgerEvent[],"next_seq":number|null}` ordered strictly by ascending `seq`.
   - Errors: `INVALID_ARGUMENT`.
+- **`turn.watch`** (read / long-poll)
+  - Params: `{"goal_id?":string,"after_seq":number,"timeout_ms?":number,"kinds?":string[],"limit?":number}` (`after_seq >= 0`; `timeout_ms` default `25000`, clamped `0..60000`; `limit` default `200`, clamped `1..1000`)
+  - Result: `{"events":LedgerEvent[],"next_seq":number|null,"timed_out":boolean}`
+  - Semantics: Registers the waiter in `LedgerWatchHub` **before** executing the initial `storage.read` so no post-`COMMIT` event can be missed between initial check and park. Returns immediately if matching events with `seq > after_seq` already exist or `timeout_ms === 0`. Otherwise parks until `WalEngine`'s post-`COMMIT` hook reports `maxSeq > lastCheckedSeq` and a read returns matching events, or `timeout_ms` elapses (`timed_out: true`). Bounded to `512` concurrent watchers (excess calls fail fast with `UNAVAILABLE`); daemon shutdown aborts all parked watchers immediately with `UNAVAILABLE`.
+  - Errors: `INVALID_ARGUMENT`, `UNAVAILABLE`.
 
-### 5.6 `budget.*` (5 RPCs)
+### 5.6 `budget.*` (6 RPCs)
 
-Budget status shape: `{"goal_id","limit_units","spent_units","reserved_units","remaining_units","updated_at_ms"}`.
+Budget status shape: `{"goal_id","limit_units","spent_units","reserved_units","remaining_units","updated_at_ms"}` where `remaining_units = max(0, limit_units - spent_units - reserved_units)`.
 
 - **`budget.configure`** (write)
   - Params: `{"goal_id":string,"limit_units":number}` (`limit_units >= 0`)
   - Result: `{"budget":BudgetStatus}`
-  - Semantics: Creates or updates budget ceiling for `goal_id`; rejects if `limit_units < spent_units` (`BUDGET_EXCEEDED`).
+  - Semantics: Creates or updates budget ceiling for `goal_id`; rejects if `limit_units < spent_units + reserved_units` (`BUDGET_EXCEEDED`).
   - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `BUDGET_EXCEEDED`.
-- **`budget.admit`** (read)
-  - Params: `{"goal_id":string,"units":number}` (`units >= 0`)
-  - Result: `{"admitted":boolean,"requested_units":number,"remaining_units":number,"budget":BudgetStatus}`
-  - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`.
+- **`budget.admit`** (read when `!reserve`, write when `reserve: true`)
+  - Params: `{"goal_id":string,"units":number,"reserve?":boolean,"effect_id?":string,"turn_id?":string}` (`units >= 0`)
+  - Result (read-only): `{"admitted":boolean,"requested_units":number,"remaining_units":number,"budget":BudgetStatus}`
+  - Result (`reserve: true`): `{"admitted":true,"reserved":true,"requested_units":number,"remaining_units":number,"reservation":BudgetReservation,"budget":BudgetStatus,"effect_id":string,"request_digest":string,"replayed":boolean}`
+  - Semantics: When `!reserve` (default `false`), performs a read-only check of `spent_units + reserved_units + units <= limit_units`. When `reserve: true`, requires non-empty `effect_id`, runs in the single-writer transaction, checks `idempotency_receipts` first, enforces `spent_units + reserved_units + units <= limit_units` (else `BUDGET_EXCEEDED`), inserts `budget_reservations(status='active')`, increments `budgets.reserved_units`, emits `budget.reserved`, and persists the receipt.
+  - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`, `BUDGET_EXCEEDED`.
 - **`budget.spend`** (write)
-  - Params: `{"effect_id":string,"goal_id":string,"units":number,"turn_id?":string,"todo_id?":string,"replan_id?":string,"kind?":string}` (`units >= 0`)
-  - Result: `{"entry":BudgetEntry,"budget":BudgetStatus,"request_digest":string,"replayed":boolean}`
-  - Semantics: Checks idempotency receipt by `(effect_id, request_digest)` first (`CONFLICT` on digest mismatch, idempotent replay on match). Verifies `spent_units + units <= limit_units` (`BUDGET_EXCEEDED`). Persists `effect_ref = effect_id` symmetrically for both `todo_id` and `replan_id` (`INV-5`), increments `spent_units`, and records receipt atomically.
+  - Params: `{"effect_id":string,"goal_id":string,"units":number,"turn_id?":string,"todo_id?":string,"replan_id?":string,"kind?":string,"reservation_effect_id?":string}` (`units >= 0`)
+  - Result: `{"entry":BudgetEntry,"budget":BudgetStatus,"settled_reserved_units":number,"request_digest":string,"replayed":boolean}`
+  - Semantics: Checks idempotency receipt by `(effect_id, request_digest)` first (`CONFLICT` on digest mismatch, replay on match). Resolves active reservations to settle: explicit `reservation_effect_id` (`NOT_FOUND` if missing, `CONFLICT` if wrong goal or not `'active'`), else all active reservations for `(goal_id, turn_id)`. Enforces `spent_units + (reserved_units - resUnits) + units <= limit_units` (`BUDGET_EXCEEDED`) so settled reservations are never double-counted. Atomically marks resolved reservations `'settled'`, decrements `reserved_units`, increments `spent_units`, persists `effect_ref = effect_id` symmetrically (`INV-5`), emits `budget.spent`, and stores receipt.
   - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`, `BUDGET_EXCEEDED`.
 - **`budget.void`** (write)
   - Params: `{"effect_id":string,"reason?":string}`
   - Result: `{"entry":BudgetEntry,"budget":BudgetStatus,"voided":true}`
   - Semantics: Atomically flips `voided: 0 -> 1` and decrements `budgets.spent_units` by `entry.units` **at most once**. Attempting to void an already-voided `effect_id` fails with `CONFLICT` (never double-refunds).
   - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`.
+- **`budget.release`** (write)
+  - Params: `{"effect_id?":string,"turn_id?":string,"reason?":string}` (at least one of `effect_id` or `turn_id` required)
+  - Result: `{"released_count":number,"released_units":number,"already_released?":boolean,"budget":BudgetStatus|null}`
+  - Semantics: Releases active `budget_reservations`, decrements `budgets.reserved_units` (clamped `>= 0`), and emits `budget.released`. By explicit `effect_id`: `NOT_FOUND` if missing, `CONFLICT` if already `'settled'`, idempotent no-op (`already_released: true`) if already `'released'`. By `turn_id`: releases all active reservations bound to `turn_id`.
+  - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`.
 - **`budget.status`** (read)
   - Params: `{"goal_id":string}`
   - Result: `{"budget":BudgetStatus}`
   - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`.
 
-### 5.7 `verify.*` (3 RPCs)
+### 5.7 `verify.*` (4 RPCs)
 
-Gate shape: `{"id","goal_id","name","required","spec","created_at_ms"}`.
-Result shape: `{"id","gate_id","goal_id","turn_id","passed","evidence","created_at_ms"}`.
+Gate shape: `{"id","goal_id","name","required","spec","created_at_ms","kind","task_id"}`.
+Result shape: `{"id","gate_id","goal_id","turn_id","passed","evidence","created_at_ms","decision","actor","note","effect_id"}`.
 
 - **`verify.register_gate`** (write)
-  - Params: `{"id?":string,"goal_id":string,"name":string,"required?":boolean,"spec?":object}` (`required` defaults to `true`)
+  - Params: `{"id?":string,"goal_id":string,"name":string,"required?":boolean,"kind?":"automated"|"human","task_id?":string,"spec?":object,"if_ledger_seq?":number}` (`required` defaults to `true`; `kind` defaults to `"automated"`)
   - Result: `{"gate":Gate}`
   - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`.
 - **`verify.record_result`** (write)
-  - Params: `{"id?":string,"gate_id":string,"goal_id":string,"turn_id?":string,"passed":boolean,"evidence?":object}`
+  - Params: `{"id?":string,"gate_id":string,"goal_id?":string,"turn_id?":string,"passed":boolean,"evidence?":object,"if_ledger_seq?":number}`
   - Result: `{"result":VerifyResult}` (appends immutable observation; latest row per `gate_id` determines current gate status).
-  - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`.
+  - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`.
+- **`verify.decide_human`** (write)
+  - Params: `{"gate_id":string,"decision":"approve"|"reject"|"redirect","actor":string,"effect_id":string,"note?":string,"task_id?":string,"redirect_task?":{"id?":string,"title":string,"payload?":object,"depends_on?":string[],"max_attempts?":number,"not_before_ms?":number},"if_ledger_seq?":number}`
+  - Result: `{"result":VerifyResult,"gate":Gate,"goal?":Goal,"task?":Task,"replacement?":Task,"effect_id":string,"request_digest":string,"replayed":boolean}`
+  - Semantics: Checks `idempotency_receipts` by `effect_id` **before** `if_ledger_seq`. Requires `gate.kind === "human"` (else `CONFLICT`). Inserts `verifier_results` (`passed = decision === "approve" ? 1 : 0`) and atomically applies the decision to target `task_id = params.task_id ?? gate.task_id` (or goal if task-unscoped):
+    - `approve`: wakes `waiting_human` task -> `pending` or `waiting_human` goal -> `active` (clearing `wait_spec` and resetting `no_progress_streak = 0`).
+    - `reject`: transitions target task -> `failed` (`last_failure_class = 'fatal'`) or goal -> `failed`.
+    - `redirect`: supersedes target task via atomic DAG-checked rewiring (`CYCLE_DETECTED` enforced), or wakes goal -> `active` (resetting `no_progress_streak = 0`) and inserts `redirect_task` if provided.
+    Appends `gate.decided` ledger event (waking parked `turn.watch` callers) and persists the idempotency receipt.
+  - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`, `CYCLE_DETECTED`.
 - **`verify.evaluate`** (read)
-  - Params: `{"goal_id":string,"strict?":boolean}`
-  - Result: `{"goal_id":string,"passed":boolean,"required_total":number,"required_passed":number,"missing_gates":string[],"failed_gates":string[],"gates":GateEval[]}`
-  - Semantics: **Fail-closed**. `passed` is `true` ONLY when every `required = 1` gate registered for `goal_id` has a latest result with `passed = 1`. When `strict: true` and `passed === false`, returns `GATE_FAILED`.
+  - Params: `{"goal_id":string,"task_id?":string,"strict?":boolean}`
+  - Result: `{"goal_id":string,"passed":boolean,"required_total":number,"required_passed":number,"missing_gates":string[],"failed_gates":string[],"gates":GateEval[]}` (each `GateEval` includes `kind` and `task_id`).
+  - Semantics: **Fail-closed**. `passed` is `true` ONLY when every `required = 1` gate in scope (all gates for `goal_id`, or scoped to `task_id` when specified) has a latest result with `passed = 1`. When `strict: true` and `passed === false`, returns `GATE_FAILED`.
   - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `GATE_FAILED`.
 
 ## 6. CLI Client Contract (`loopctl`)
@@ -314,7 +371,8 @@ Result shape: `{"id","gate_id","goal_id","turn_id","passed","evidence","created_
 `loopctl` is a thin static Go client translating subcommands to NDJSON RPC frames over `$LOOPD_SOCKET`:
 
 - **Universal escape hatch**: `loopctl rpc <method> [json-params]` invokes any method in Section 5 directly.
+- **Long-poll timeout handling**: Default client dial/read timeout is `5s` (`--timeout`). For `loopctl turn watch`, `loopctl` automatically extends the client read timeout to at least `timeout_ms + 5000ms` (using the `25000ms` server default when `--timeout-ms` is omitted) unless the caller explicitly passes a larger `--timeout`.
 - **Exit codes**:
   - `0` — RPC returned `ok: true` (JSON `result` printed to stdout).
   - `1` — RPC returned `ok: false` (JSON `error` printed to stderr).
-  - `2` — CLI usage error, invalid JSON argument, socket dial error, or `--timeout` expiry (default `5s`).
+  - `2` — CLI usage error, invalid JSON argument, socket dial error, or `--timeout` expiry.
