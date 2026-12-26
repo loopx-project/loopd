@@ -705,6 +705,42 @@ test("verify.decide_human: task-level approve, reject, and redirect with DAG rew
     assert.equal(linkOut.replacement.id, "t-link-existing");
     const linkDep = (await router.dispatch("task.get", { id: "t-link-dep" })) as { task: TaskRecord };
     assert.deepEqual(linkDep.task.depends_on, ["t-link-existing"]);
+
+    // Regression: task-bound human gate MUST reject mismatched params.task_id (INVALID_ARGUMENT) and never mutate unrelated task
+    await router.dispatch("task.add", { id: "tc-1", goal_id: "g1", title: "Bound Task 1" });
+    await router.dispatch("task.add", { id: "tc-2", goal_id: "g1", title: "Unrelated Task 2" });
+    await router.dispatch("verify.register_gate", { id: "gh-tc-1", goal_id: "g1", name: "Bound Gate", kind: "human", task_id: "tc-1" });
+    const mismatchErr = await expectLoopdError(
+      router.dispatch("verify.decide_human", {
+        gate_id: "gh-tc-1",
+        task_id: "tc-2",
+        decision: "reject",
+        actor: "reviewer",
+        effect_id: "eff-mismatch-tc",
+      }),
+      "INVALID_ARGUMENT",
+    );
+    assert.equal(mismatchErr.details?.["task_id"], "tc-2");
+    assert.equal(mismatchErr.details?.["gate_task_id"], "tc-1");
+    const tc1After = (await router.dispatch("task.get", { id: "tc-1" })) as { task: TaskRecord };
+    const tc2After = (await router.dispatch("task.get", { id: "tc-2" })) as { task: TaskRecord };
+    assert.equal(tc1After.task.status, "pending");
+    assert.equal(tc2After.task.status, "pending");
+    assert.equal(db.prepare("SELECT 1 FROM verifier_results WHERE effect_id = 'eff-mismatch-tc'").get(), undefined);
+    assert.equal(db.prepare("SELECT 1 FROM idempotency_receipts WHERE effect_id = 'eff-mismatch-tc'").get(), undefined);
+
+    // Passing the matching task_id on a task-bound gate succeeds cleanly
+    const matchOut = (await router.dispatch("verify.decide_human", {
+      gate_id: "gh-tc-1",
+      task_id: "tc-1",
+      decision: "reject",
+      actor: "reviewer",
+      effect_id: "eff-match-tc",
+    })) as { task: TaskRecord; result: VerifierResultRecord };
+    assert.equal(matchOut.task.id, "tc-1");
+    assert.equal(matchOut.task.status, "failed");
+    assert.equal(matchOut.task.last_failure_class, "fatal");
+    assert.equal(((await router.dispatch("task.get", { id: "tc-2" })) as { task: TaskRecord }).task.status, "pending");
   } finally {
     db.close();
   }

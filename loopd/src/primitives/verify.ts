@@ -215,6 +215,9 @@ export function createVerifyHandlers(storage: StorageBackend, clock: Clock) {
         const gateRow = db.prepare("SELECT * FROM verifier_gates WHERE id = ?").get(gateId) as unknown as GateRow | undefined;
         if (!gateRow) throw new LoopdError("NOT_FOUND", `Verifier gate not found: ${gateId}`, { gate_id: gateId });
         if ((gateRow.kind ?? "automated") !== "human") throw new LoopdError("CONFLICT", `Verifier gate ${gateId} is '${gateRow.kind ?? "automated"}', expected 'human'`, { gate_id: gateId, kind: gateRow.kind ?? "automated" });
+        if (explicitTaskId !== null && gateRow.task_id !== null && explicitTaskId !== gateRow.task_id) {
+          throw new LoopdError("INVALID_ARGUMENT", `task_id ${explicitTaskId} does not match gate task_id ${gateRow.task_id}`, { gate_id: gateId, task_id: explicitTaskId, gate_task_id: gateRow.task_id });
+        }
         assertFreshLedger(db, gateRow.goal_id, ifLedgerSeq);
 
         const targetTaskId = explicitTaskId ?? gateRow.task_id ?? null;
