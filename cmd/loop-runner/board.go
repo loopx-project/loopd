@@ -60,7 +60,7 @@ func FormatBoardFrame(m BoardMessage) string {
 		b.WriteString("\n│ artifacts: " + strings.ReplaceAll(lineBreakReplacer.Replace(strings.Join(m.Artifacts, ", ")), "\n", " "))
 	}
 	if m.BodyCut {
-		fmt.Fprintf(&b, "\n│ [body_cut: use board.read --seqs %d]", m.Seq)
+		fmt.Fprintf(&b, "\n│ [body_cut: use loopctl board read --seqs %d]", m.Seq)
 	}
 	return b.String()
 }

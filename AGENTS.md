@@ -20,7 +20,7 @@
 ## Engineering Invariants
 
 1. **DST-first bug fixes, zero formal theater**: Never commit unexecuted standalone proofs (e.g., `.lean` files). Every bug fix or state-machine change starts with a deterministic failing trace in `tests/dst/` exercising the real SQLite WAL engine, live `loopd` UDS daemon, or compiled `loopctl` binary.
-2. **Hard anti-entropy ratchet and zero legacy resurgence**: `loopx/`, `packages/`, `docs/`, `man/`, `tests/control_plane/`, `tests/control_plane_ts/`, `tests/property_core/`, `pyproject.toml`, `setup.py`, `MANIFEST.in`, `tsconfig.control-plane.json`, and `sonar-project.properties` are permanently forbidden in `.github/ratchet.json`. Never raise any ceiling (`max_total_loc`, `max_total_bytes <= 1 MiB`, `max_loopd_core_loc`, `max_readme_*`) or add a dual-language bridge.
+2. **Hard anti-entropy ratchet and zero legacy resurgence**: `loopx/`, `packages/`, `docs/`, `man/`, `tests/control_plane/`, `tests/control_plane_ts/`, `tests/property_core/`, `pyproject.toml`, `setup.py`, `MANIFEST.in`, `tsconfig.control-plane.json`, and `sonar-project.properties` are permanently forbidden in `.github/ratchet.json`. Never raise any `v0.3` ceiling (`max_loopd_core_loc <= 6,400` / `HARD_KERNEL_CAP_LOC = 8,000`, `max_total_loc <= 26,584`, `max_total_bytes <= 1,207,638 B` / `HARD_TOTAL_CAP_BYTES = 1.5 MiB`, `max_readme_*`) or add a dual-language bridge.
 3. **Storage, wire, and dependency hygiene**:
    - Zero `O_EXCL`, `flock`, `.ts-effect.lock`, or `.localeCompare()` inside `loopd/src/`.
    - Zero external runtime dependencies in `loopd/` and `cmd/loopctl/` (only `typescript` and `@types/node` devDeps in `package.json`).
@@ -36,6 +36,6 @@
 ## Pre-Push Local Checks
 
 ```bash
-make build test dst bench ratchet
+npm ci && make build test dst bench ratchet
 git diff --check
 ```

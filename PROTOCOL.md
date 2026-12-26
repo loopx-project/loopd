@@ -154,7 +154,7 @@ Shared v0.2 value shapes:
   - Result: `{"status":"ok","pid":12345,"uptime_ms":1042,"socket":"/tmp/loopd.sock","db":"/tmp/loopd.sqlite","protocol_version":"v1","schema_version":3}`
 - **`system.stats`** (read)
   - Params: `{}`
-  - Result: `{"pid":12345,"uptime_ms":1042,"protocol_version":"v1","socket":"/tmp/loopd.sock","db":"/tmp/loopd.sqlite","total_requests":1200,"total_errors":3,"in_flight":2,"active_connections":4,"latency_ms":{"count":1200,"min":0.1,"max":4.2,"mean":0.5,"p50":0.4,"p95":1.2,"p99":2.8},"storage":{"batchesCommitted":42,"opsCommitted":960,"opsFailed":3,"avgBatchSize":22.8,"maxBatchSize":64,"queueDepth":0,"busyErrors":0,"walMode":"wal","synchronous":"normal","readPoolSize":4,"totalReads":240}}` (storage fields are also surfaced at top level for compatibility).
+  - Result: `{"pid":12345,"uptime_ms":1042,"protocol_version":"v1","socket":"/tmp/loopd.sock","db":"/tmp/loopd.sqlite","total_requests":1200,"total_errors":3,"in_flight":2,"active_connections":4,"latency_ms":{"count":1200,"min":0.1,"max":4.2,"mean":0.5,"p50":0.4,"p95":1.2,"p99":2.8},"storage":{"batchesCommitted":42,"opsCommitted":960,"opsFailed":3,"avgBatchSize":22.8,"maxBatchSize":64,"queueDepth":0,"busyErrors":0,"walMode":"wal","synchronous":"NORMAL","readPoolSize":4,"totalReads":240}}` (storage fields are also surfaced at top level for compatibility).
 - **`system.shutdown`** (admin)
   - Params: `{}`
   - Result: `{"status":"shutting_down","pid":12345}` — aborts parked `turn.watch` and `board.watch` waiters immediately with `UNAVAILABLE`, drains regular in-flight requests, flushes pending WAL writes, checkpoints, closes handles, and unlinks socket/PID files.
@@ -173,9 +173,9 @@ Legal goal state transitions (9 statuses):
 Goal object shape: `{"id","title","spec","status","version","created_at_ms","updated_at_ms","wait_spec","max_no_progress_turns","no_progress_streak"}`.
 
 - **`goal.create`** (write)
-  - Params: `{"id?":string,"title":string,"spec?":object,"status?":"draft"|"active","max_no_progress_turns?":number}`
+  - Params: `{"id?":string,"title":string,"spec?":object,"status?":"draft"|"active","max_no_progress_turns?":number,"circuit_breaker_action?":CircuitBreakerAction}`
   - Result: `{"goal":Goal}` (`status: "draft"` by default, `version: 1`, `no_progress_streak: 0`; appends `goal.created` ledger event).
-  - Semantics: `max_no_progress_turns` (`>= 0`, default `0` = circuit breaker disabled) may be passed top-level or via `spec.max_no_progress_turns`; `spec.circuit_breaker_action` validates against `"waiting_human" | "paused" | "failed"` (default `"waiting_human"`).
+  - Semantics: `max_no_progress_turns` (`>= 0`, default `0` = disabled) and `circuit_breaker_action` (`"waiting_human" | "paused" | "failed"`, default `"waiting_human"`) may be passed top-level or in `spec`.
   - Errors: `INVALID_ARGUMENT`, `CONFLICT` (duplicate explicit `id`).
 - **`goal.get`** (read)
   - Params: `{"id":string}`
@@ -209,7 +209,7 @@ Task object shape: `{"id","goal_id","title","payload","status","owner","lease_fe
 - **`task.list`** (read)
   - Params: `{"goal_id?":string,"status?":string,"owner?":string,"ready_only?":boolean,"limit?":number,"offset?":number}`
   - Result: `{"tasks":Task[]}`
-  - Semantics: When `ready_only: true`, filters `status = 'pending' AND not_before_ms <= now_ms` with all upstream `depends_on` tasks `completed`.
+  - Semantics: When `ready_only: true`, filters `status = 'pending' AND not_before_ms <= now_ms AND attempt_count < max_attempts` with all upstream `depends_on` tasks `completed`.
   - Errors: `INVALID_ARGUMENT`.
 - **`task.claim`** (write)
   - Params: `{"id":string,"owner":string,"fencing_token?":number,"expected_version?":number,"if_ledger_seq?":number}`
@@ -228,13 +228,13 @@ Task object shape: `{"id","goal_id","title","payload","status","owner","lease_fe
   - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`, `LEASE_EXPIRED`.
 - **`task.supersede`** (write)
   - Params: `{"id":string,"new_task_id?":string,"title?":string,"payload?":object,"depends_on?":string[],"rewire_dependents?":boolean,"fencing_token?":number,"expected_version?":number,"if_ledger_seq?":number}`
-  - Result: `{"superseded":Task,"replacement":Task}`
+  - Result: `{"superseded":Task,"replacement":Task,"rewired_dependents":string[]}`
   - Semantics: Enforces lease fencing and `if_ledger_seq`, marks `id` as `superseded` (`superseded_by = replacement.id`, `version + 1`), creates or links `replacement`, checks DAG acyclicity (`CYCLE_DETECTED`), and rewires downstream dependents atomically.
   - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`, `LEASE_EXPIRED`, `CYCLE_DETECTED`.
 - **`task.wait`** (write)
   - Params: `{"id":string,"status":"waiting_external"|"waiting_human","wait_spec?":WaitSpec,"owner?":string,"fencing_token?":number,"expected_version?":number,"if_ledger_seq?":number,"release_lease?":boolean}` (`release_lease` defaults to `true`)
   - Result: `{"task":Task}` (`version + 1`; appends `task.waiting` ledger event).
-  - Semantics: Allowed from `pending` or `claimed`. Validates `expected_version`, `if_ledger_seq`, lease fencing, and `wait_spec` (non-empty required for `waiting_external`). Sets `not_before_ms = wait_spec.resume_at_ms` when provided. When `release_lease !== false`, clears `owner`/`lease_fencing_token` and deactivates `task:<id>` lease (preserving monotonic `fencing_token`) so `lease.sweep_expired` does not falsely orphan the waiting task.
+  - Semantics: Allowed from `pending` or `claimed`. Validates `expected_version`, `if_ledger_seq`, lease fencing, and `wait_spec` (non-empty for `waiting_external`). From `claimed`, refunds `attempt_count = max(0, attempt_count - 1)` so cooperative waits do not burn retries. Sets `not_before_ms = wait_spec.resume_at_ms` when provided. When `release_lease !== false`, clears `owner`/`lease_fencing_token` and deactivates `task:<id>` lease (preserving monotonic `fencing_token`).
   - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`, `LEASE_EXPIRED`.
 - **`task.requeue`** (write)
   - Params: `{"id":string,"not_before_ms?":number,"delay_ms?":number,"reason?":string,"owner?":string,"fencing_token?":number,"expected_version?":number,"if_ledger_seq?":number,"handover?":boolean,"reset_attempts?":boolean,"force?":boolean}`
@@ -282,7 +282,7 @@ Ledger event shape: `{"seq","goal_id","turn_id","kind","payload","digest","creat
   - Result: `{"turn":Turn}` (`status: "running"`; appends `turn.began` ledger event).
   - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`.
 - **`turn.record_event`** (write)
-  - Params: `{"goal_id":string,"turn_id?":string,"kind":string,"payload":object}`
+  - Params: `{"goal_id?":string,"turn_id?":string,"kind":string,"payload?":object}` (requires `goal_id` or `turn_id`; `goal_id` derives from `turn_id`; `payload` defaults to `{}`)
   - Result: `{"event":LedgerEvent}` (`digest = sha256(canonicalJson({goal_id, turn_id, kind, payload}))`).
   - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`.
 - **`turn.settle`** (write)
@@ -394,7 +394,7 @@ Shared v0.3 value shapes:
     1. Validates non-empty `body` with UTF-8 byte length `<= 65536` (`64 KiB` hard cap), enums (`kind`, `visibility`), and `sender`/`channel` identifiers.
     2. If `effect_id` is provided, checks `idempotency_receipts` **first** (before `if_channel_seq`: exact match returns persisted response with `replayed: true`; digest mismatch fails with `CONFLICT`).
     3. **Channel-scoped FreshnessGate (`if_channel_seq`)**: checks `SELECT COALESCE(MAX(seq), 0) FROM board_messages WHERE goal_id = ? AND channel = ?`; if `current_seq > if_channel_seq`, fails atomically with `CONFLICT` (`{"goal_id","channel","expected_seq","current_seq","missed_count"}`), avoiding sibling-channel false conflicts.
-    4. **Invalid `@mention` fail-fast**: strips optional leading `@` from each mention target; allows `"all"`, `"#<channel>"`, or any registered non-`killed` `agent_id` in `board_members` for `goal_id`. Rejects explicitly `killed` members (and unregistered targets when the goal already has registered members) with `INVALID_ARGUMENT` (`{"invalid_mentions"}`) instead of silently deadlocking.
+    4. **Invalid `@mention` fail-fast**: strips optional leading `@`; allows `"all"`, `"#<channel>"`, or any registered non-`killed` `agent_id` in `board_members` for `goal_id`. Rejects `killed` members (and unregistered targets when `strict_mentions !== false` and registered members exist; pass `strict_mentions: false` to allow unregistered targets) with `INVALID_ARGUMENT` (`{"invalid_mentions"}`).
     5. Inserts `board_messages`, upserts `sender` in `board_members` (`last_post_seq = seq`, `state = 'working'`), emits a lightweight post-`COMMIT` `BoardCommitNotice` to `LedgerWatchHub` (without duplicating 64 KiB bodies into `ledger_events`), and stores any `effect_id` receipt atomically.
   - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`.
 - **`board.read`** (read, or write when `advance_cursor: true`)
