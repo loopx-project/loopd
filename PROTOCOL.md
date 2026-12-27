@@ -449,8 +449,8 @@ External runners and harnesses (such as `loop-runner --board`) MUST NOT splice r
 
 - **`auth.status`** (read)
   - Params: `{"principal":string}`
-  - Result: `{"principal":string,"status":"active"|"revoked"|"expired","generation":number,"expires_at_ms":number|null,"scopes":string[]}` (never returns `lease_token`).
-  - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`.
+  - Result: `{"principal":string,"status":"none"|"active"|"revoked"|"expired","generation":number,"expires_at_ms":number|null,"scopes":string[]}` (returns `status: "none", generation: 0, expires_at_ms: null, scopes: []` for unknown principals; never returns `lease_token`).
+  - Errors: `INVALID_ARGUMENT`.
 - **`auth.lease`** (write)
   - Params: `{"principal":string,"scopes?":string[],"min_validity_ms?":number,"ttl_ms?":number}` (`min_validity_ms <= 300_000`; `ttl_ms <= 3_600_000`, default `300_000`)
   - Result: `{"principal":string,"lease_token":string,"generation":number,"expires_at_ms":number,"scopes":string[]}`
@@ -459,8 +459,8 @@ External runners and harnesses (such as `loop-runner --board`) MUST NOT splice r
 - **`auth.revoke`** (write)
   - Params: `{"principal":string,"generation?":number}`
   - Result: `{"principal":string,"revoked":true,"generation":number}`
-  - Semantics: If `generation` is provided and does not match the current `auth_leases.generation`, rejects atomically with `CONFLICT`. Otherwise atomically increments `generation`, clears `lease_token_sha256` to `NULL`, and sets `status = 'revoked'`.
-  - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`.
+  - Semantics: If `generation` is provided and does not match the current `auth_leases.generation` (`0` for an unknown principal), rejects atomically with `CONFLICT`. Otherwise atomically increments `generation` (initializing to `1` for an unknown principal), clears `lease_token_sha256` to `NULL`, and sets `status = 'revoked'`.
+  - Errors: `INVALID_ARGUMENT`, `CONFLICT`.
 
 ## 6. CLI, Multi-Worker Runner & Experiment Ratchet Contracts
 

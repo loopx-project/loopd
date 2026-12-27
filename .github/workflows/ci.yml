@@ -88,8 +88,10 @@ jobs:
           node benchmarks/live_pareto/observer_proxy.mjs --self-test
           node benchmarks/live_pareto/report.mjs --self-test
           node benchmarks/live_pareto/run_pareto.mjs --mock-upstream --cases 2 --arms plain,loopd-runner --out /tmp/pareto-ci
-      - name: Run ABBA perf report self-test
-        run: node scripts/perf/report.mjs --self-test
+      - name: Run ABBA perf report & experiment ratchet self-tests
+        run: |
+          node scripts/perf/report.mjs --self-test
+          node --no-warnings scripts/experiment_ratchet.mjs --self-test
 
   loopctl-go:
     name: loopctl Go CLI

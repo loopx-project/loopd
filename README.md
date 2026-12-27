@@ -73,7 +73,7 @@ Layout: `loopd/` (Schema v4 `storage/`, 8 `primitives/`, UDS `server/`) · `cmd/
 ## Scoreboard
 
 <!-- SCOREBOARD:START -->
-> Verified live (`2026-12-26`, Linux x64, 4 vCPU AMD EPYC 7K62, Node `v24.23.0`, Go `1.26.6`) via `node --no-warnings scripts/bench_loopd.mjs --markdown --ci-gate` (`PASS`, exit `0`). Legacy comparison rows use the frozen pre-purge `loopx@09706894` baseline on the same host.
+> Verified live (`2026-12-27`, Linux x64, 4 vCPU AMD EPYC 7K62, Node `v24.19.0`, Go `1.26.6`) via `node --no-warnings scripts/bench_loopd.mjs --markdown --ci-gate` (`PASS`, exit `0`). Legacy comparison rows use the frozen pre-purge `loopx@09706894` baseline on the same host.
 
 ### CLI Cold-Start & Warm UDS Latency (25 cold runs/cmd; 1,000 sequential warm UDS RPCs)
 
@@ -81,19 +81,19 @@ Layout: `loopd/` (Schema v4 `storage/`, 8 `primitives/`, UDS `server/`) · `cmd/
 | --- | ---: | ---: | ---: | ---: | --- |
 | Frozen `loopx@09706894` `--help` / `doctor --format json` | 25 | `77.49 / 243.53 ms` | `84.86 / 259.97 ms` | `95.71 / 264.95 ms` | `1.0x` (help baseline) |
 | Frozen `loopx@09706894` `todo add` (stateful) | 25 | `331.04 ms` | `353.13 ms` | `355.33 ms` | `1.0x` (stateful baseline) |
-| Go `loopctl health` (UDS) | 25 | `2.81 ms` | `3.73 ms` | `4.32 ms` | **`22.7x`** vs `--help` |
-| Go `loopctl task add` / `goal create` (UDS) | 25 | `5.22 / 5.28 ms` | `6.15 / 6.05 ms` | `7.25 / 6.42 ms` | **`57.4x`** vs `todo add` |
-| Go `loopctl lease acquire` (UDS) | 25 | `5.12 ms` | `5.61 ms` | `5.64 ms` | **`62.9x`** vs `todo add` |
-| **Go `loopctl` (All UDS Commands)** | **100** | **`5.09 ms`** | **`5.86 ms`** | **`6.42 ms`** | **`60.2x`** (CI gate `< 15 ms`) |
-| **Warm Persistent UDS (1,000 mixed)** | **1,000** | **`2.29 ms`** | **`2.53 ms`** | **`4.53 ms`** | **`139.5x`** (`goal.get` P95 `0.30 ms` = **`1,181.0x`**) |
+| Go `loopctl health` (UDS) | 25 | `2.52 ms` | `3.58 ms` | `3.86 ms` | **`23.7x`** vs `--help` |
+| Go `loopctl task add` / `goal create` (UDS) | 25 | `4.74 / 4.63 ms` | `5.42 / 4.90 ms` | `5.56 / 5.33 ms` | **`65.2x`** vs `todo add` |
+| Go `loopctl lease acquire` (UDS) | 25 | `4.48 ms` | `4.73 ms` | `4.78 ms` | **`74.7x`** vs `todo add` |
+| **Go `loopctl` (All UDS Commands)** | **100** | **`4.54 ms`** | **`4.94 ms`** | **`5.42 ms`** | **`71.5x`** (CI gate `< 15 ms`) |
+| **Warm Persistent UDS (1,000 mixed)** | **1,000** | **`2.31 ms`** | **`2.53 ms`** | **`3.00 ms`** | **`139.8x`** (`goal.get` P95 `0.32 ms` = **`1,117.5x`**) |
 
 ### Multi-Agent Concurrent Write Contention (20 ops/agent; Frozen `loopx@09706894` `O_EXCL` vs `loopd` WAL)
 
 | Agents (Ops) | Frozen `loopx@09706894` `O_EXCL` (P95) | `loopd` WAL Group Commit (P50 / P95) | Avg / Max Batch | `SQLITE_BUSY` | Speedup |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 16 (`320/320`) | `72.5 ops/s` (`819.06 ms`) | **`5,375.3 ops/s`** (`2.73 / 4.55 ms`) | `14.6 / 16` | **`0`** | **`74.1x`** |
-| 32 (`640/640`) | `69.2 ops/s` (`1,876.53 ms`) | **`7,416.0 ops/s`** (`4.24 / 6.11 ms`) | `27.9 / 32` | **`0`** | **`107.2x`** |
-| 64 (`1,280/1,280`) | `71.0 ops/s` (`4,420.40 ms`) | **`8,268.9 ops/s`** (`4.82 / 27.27 ms`) | `42.7 / 64` | **`0`** | **`116.5x`** |
+| 16 (`320/320`) | `72.5 ops/s` (`819.06 ms`) | **`4,414.9 ops/s`** (`3.55 / 5.14 ms`) | `14.6 / 16` | **`0`** | **`60.9x`** |
+| 32 (`640/640`) | `69.2 ops/s` (`1,876.53 ms`) | **`7,471.3 ops/s`** (`4.00 / 5.75 ms`) | `27.9 / 32` | **`0`** | **`108.0x`** |
+| 64 (`1,280/1,280`) | `71.0 ops/s` (`4,420.40 ms`) | **`12,291.3 ops/s`** (`5.14 / 8.95 ms`) | `55.7 / 64` | **`0`** | **`173.1x`** |
 
 ### Footprint & Verification Gates (`v0.4` `loopd`)
 

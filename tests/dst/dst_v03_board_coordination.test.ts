@@ -87,7 +87,7 @@ async function spawnDaemon(socketPath: string, dbPath: string): Promise<DaemonHa
     if (child.exitCode !== null || child.signalCode !== null) throw new Error(`loopd exited prematurely: ${stderr.join("")}`);
     try {
       const c = await UdsRpcClient.connect(socketPath);
-      try { const h = await c.callOk("system.health"); if (h.status === "ok" && Number(h.pid) === child.pid) { assert.equal(Number(h.schema_version), 3); return { child, pid: child.pid!, exitPromise }; } }
+      try { const h = await c.callOk("system.health"); if (h.status === "ok" && Number(h.pid) === child.pid) { assert.ok(Number(h.schema_version) >= 3); return { child, pid: child.pid!, exitPromise }; } }
       finally { c.close(); }
     } catch { await sleep(20); }
   }

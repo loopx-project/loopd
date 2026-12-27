@@ -2,9 +2,9 @@
   "kernel_milestone": "v0.4",
   "max_readme_bytes": 10240,
   "max_readme_lines": 200,
-  "max_total_loc": 38000,
-  "max_total_bytes": 1800000,
-  "max_loopd_core_loc": 8500,
+  "max_total_loc": 32700,
+  "max_total_bytes": 1476000,
+  "max_loopd_core_loc": 7275,
   "max_eval_suite_loc": 1649,
   "max_eval_suite_bytes": 114478,
   "forbidden_dirs": [
