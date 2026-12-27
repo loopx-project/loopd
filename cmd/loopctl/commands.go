@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-const Version = "0.3.0"
+const Version = "0.4.0"
 
 const (
 	DefaultWatchTimeoutMS    = 25000
@@ -236,6 +236,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runVerify(&cfg, rest[1:], stdout, stderr)
 	case "board":
 		return runBoard(&cfg, rest[1:], stdout, stderr)
+	case "auth":
+		return runAuth(&cfg, rest[1:], stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "loopctl: unknown command %q (run 'loopctl --help')\n", rest[0])
 		return ExitUsageConn
@@ -267,8 +269,9 @@ Commands:
   lease                  Fenced leases (acquire|renew|release|sweep)
   turn                   Turn & ledger (begin|event|settle|recover|ledger|watch)
   budget                 Budget accounting (configure|admit|spend|void|release|status)
-  verify                 Verifier gates (gate|register|record|decide|eval)
+  verify                 Verifier gates (register-gate|record-result|decide-human|list-results|evaluate)
   board                  Agent state board (register|post|read|wait|snapshot)
+  auth                   Credential leases (status|lease|revoke)
 `)
 }
 
@@ -617,18 +620,19 @@ func resolveDaemonScript(explicit string) (string, error) {
 func runDaemonStart(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 	fs := newSubFlagSet("loopctl daemon start", cfg)
 	var dbFlag, scriptFlag, nodeFlag, logFlag string
-	var flushMS, maxBatch optInt64
+	var flushMS, maxBatch, sweepIntervalMS optInt64
 	fs.StringVar(&dbFlag, "db", "", "SQLite WAL database path")
 	fs.StringVar(&scriptFlag, "daemon-script", "", "Path to compiled daemon.js")
 	fs.StringVar(&nodeFlag, "node", "", "Node.js binary (default $LOOPD_NODE_BIN or node)")
 	fs.StringVar(&logFlag, "log", "", "Log file for detached daemon output")
 	fs.Var(&flushMS, "flush-ms", "Group commit flush delay in ms")
 	fs.Var(&maxBatch, "max-batch", "Group commit max batch size")
+	fs.Var(&sweepIntervalMS, "sweep-interval-ms", "Periodic expired-lease sweep interval in ms (0 disables)")
 
 	pos, err := parseFlexible(fs, args)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			fmt.Fprintln(stdout, "Usage: loopctl daemon start [--socket <path>] [--db <path>] [--daemon-script <path>] [--node <bin>] [--flush-ms <n>] [--max-batch <n>] [--log <path>]")
+			fmt.Fprintln(stdout, "Usage: loopctl daemon start [--socket <path>] [--db <path>] [--daemon-script <path>] [--node <bin>] [--flush-ms <n>] [--max-batch <n>] [--sweep-interval-ms <n>] [--log <path>]")
 			return ExitOK
 		}
 		fmt.Fprintf(stderr, "loopctl daemon start: %v\n", err)
@@ -636,6 +640,10 @@ func runDaemonStart(cfg *globalConfig, args []string, stdout, stderr io.Writer) 
 	}
 	if len(pos) > 0 {
 		fmt.Fprintf(stderr, "loopctl daemon start: unexpected arguments: %s\n", strings.Join(pos, " "))
+		return ExitUsageConn
+	}
+	if err := validateNonNegative("sweep-interval-ms", sweepIntervalMS); err != nil {
+		fmt.Fprintf(stderr, "loopctl daemon start: %v\n", err)
 		return ExitUsageConn
 	}
 
@@ -685,6 +693,9 @@ func runDaemonStart(cfg *globalConfig, args []string, stdout, stderr io.Writer) 
 	}
 	if maxBatch.set {
 		daemonArgs = append(daemonArgs, "--max-batch", strconv.FormatInt(maxBatch.val, 10))
+	}
+	if sweepIntervalMS.set {
+		daemonArgs = append(daemonArgs, "--sweep-interval-ms", strconv.FormatInt(sweepIntervalMS.val, 10))
 	}
 
 	devNull, err := os.OpenFile(os.DevNull, os.O_RDWR, 0)
@@ -985,16 +996,19 @@ func runGoal(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 	return dispatchSub("task", "add|get|list|claim|complete|fail|supersede|wait|requeue", args, map[string]func([]string) int{
 		"add": func(a []string) int {
-			var id, goalID, title, payloadStr string
-			var deps stringList
+			var id, goalID, title, payloadStr, role string
+			var deps, tags stringList
 			var maxAttempts, notBeforeMS, ifLedgerSeq optInt64
-			return runSubRPC(cfg, "task add", "loopctl task add --goal <goal_id> --title <title> [--id <id>] [--depends-on <ids>] [--payload <json>] [--max-attempts <n>] [--not-before-ms <n>] [--if-ledger-seq <n>]", "task.add", a,
+			return runSubRPC(cfg, "task add", "loopctl task add --goal <goal_id> --title <title> [--id <id>] [--depends-on <ids>] [--payload <json>] [--role <role>] [--tags <t1,t2>] [--max-attempts <n>] [--not-before-ms <n>] [--if-ledger-seq <n>]", "task.add", a,
 				func(fs *flag.FlagSet) {
 					bindStr(fs, &id, "Task ID", "id")
 					bindStr(fs, &goalID, "Goal ID", "goal", "goal-id")
 					bindStr(fs, &title, "Task title", "title")
 					bindStr(fs, &payloadStr, "JSON payload", "payload")
 					fs.Var(&deps, "depends-on", "Upstream task IDs")
+					bindStr(fs, &role, "Required worker role", "role")
+					fs.Var(&tags, "tags", "Comma-separated capability tags")
+					fs.Var(&tags, "tag", "Capability tag (comma-separated or repeatable)")
 					bindInt(fs, &maxAttempts, "Maximum task attempts (>= 1)", "max-attempts")
 					bindInt(fs, &notBeforeMS, "Earliest claim epoch ms", "not-before-ms")
 					bindInt(fs, &ifLedgerSeq, "Freshness gate max ledger sequence", "if-ledger-seq")
@@ -1027,6 +1041,12 @@ func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 						}
 						p["payload"] = raw
 					}
+					if r := strings.TrimSpace(role); r != "" {
+						p["role"] = r
+					}
+					if len(tags) > 0 {
+						p["tags"] = []string(tags)
+					}
 					if maxAttempts.set {
 						p["max_attempts"] = maxAttempts.val
 					}
@@ -1052,14 +1072,16 @@ func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 				}, stdout, stderr)
 		},
 		"list": func(a []string) int {
-			var goalID, status, owner string
+			var goalID, status, owner, role, tag string
 			var limit optInt64
 			var readyOnly optBool
-			return runSubRPC(cfg, "task list", "loopctl task list [--goal <goal_id>] [--status <status>] [--owner <owner>] [--ready-only] [--limit <n>]", "task.list", a,
+			return runSubRPC(cfg, "task list", "loopctl task list [--goal <goal_id>] [--status <status>] [--owner <owner>] [--role <role>] [--tag <tag>] [--ready-only] [--limit <n>]", "task.list", a,
 				func(fs *flag.FlagSet) {
 					bindStr(fs, &goalID, "Goal ID", "goal", "goal-id")
 					bindStr(fs, &status, "Task status", "status")
 					bindStr(fs, &owner, "Owner ID", "owner")
+					bindStr(fs, &role, "Filter by worker role", "role")
+					bindStr(fs, &tag, "Filter by capability tag", "tag")
 					fs.Var(&readyOnly, "ready-only", "Return only runnable pending tasks")
 					bindInt(fs, &limit, "Max tasks", "limit")
 				},
@@ -1074,6 +1096,12 @@ func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					if owner != "" {
 						p["owner"] = owner
 					}
+					if r := strings.TrimSpace(role); r != "" {
+						p["role"] = r
+					}
+					if tg := strings.TrimSpace(tag); tg != "" {
+						p["tag"] = tg
+					}
 					if readyOnly.set {
 						p["ready_only"] = readyOnly.val
 					}
@@ -1084,12 +1112,13 @@ func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 				}, stdout, stderr)
 		},
 		"claim": func(a []string) int {
-			var id, owner string
+			var id, owner, role string
 			var fencingToken, expectedVersion, ifLedgerSeq optInt64
-			return runSubRPC(cfg, "task claim", "loopctl task claim <id> --owner <owner> [--fencing-token <n>] [--expected-version <n>] [--if-ledger-seq <n>]", "task.claim", a,
+			return runSubRPC(cfg, "task claim", "loopctl task claim <id> --owner <owner> [--role <role>] [--fencing-token <n>] [--expected-version <n>] [--if-ledger-seq <n>]", "task.claim", a,
 				func(fs *flag.FlagSet) {
 					bindStr(fs, &id, "Task ID", "id")
 					bindStr(fs, &owner, "Owner ID", "owner")
+					bindStr(fs, &role, "Claimant worker role", "role")
 					bindInt(fs, &fencingToken, "Lease fencing token", "fencing-token", "token")
 					bindInt(fs, &expectedVersion, "Expected CAS version", "expected-version")
 					bindInt(fs, &ifLedgerSeq, "Freshness gate max ledger sequence", "if-ledger-seq")
@@ -1103,6 +1132,9 @@ func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 						return nil, err
 					}
 					p := map[string]any{"id": id, "owner": owner}
+					if r := strings.TrimSpace(role); r != "" {
+						p["role"] = r
+					}
 					if fencingToken.set {
 						p["fencing_token"] = fencingToken.val
 					}
@@ -1524,13 +1556,14 @@ func runLease(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 
 func runTurn(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 	eventFn := func(a []string) int {
-		var goalID, turnID, kind, payloadStr string
-		return runSubRPC(cfg, "turn event", "loopctl turn event --goal <goal_id> [--turn <turn_id>] --kind <kind> [--payload <json>]", "turn.record_event", a,
+		var goalID, turnID, kind, payloadStr, probeStr string
+		return runSubRPC(cfg, "turn event", "loopctl turn event --goal <goal_id> [--turn <turn_id>] --kind <kind> [--payload <json>] [--progress-probe <json>]", "turn.record_event", a,
 			func(fs *flag.FlagSet) {
 				bindStr(fs, &goalID, "Goal ID", "goal", "goal-id")
 				bindStr(fs, &turnID, "Turn ID", "turn", "turn-id")
 				bindStr(fs, &kind, "Event kind", "kind")
 				bindStr(fs, &payloadStr, "JSON payload", "payload")
+				bindStr(fs, &probeStr, "Optional RunawayGuard progress_probe JSON", "progress-probe")
 			},
 			func(pos []string) (map[string]any, error) {
 				posIdx := 0
@@ -1558,6 +1591,13 @@ func runTurn(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 				}
 				if turnID != "" {
 					p["turn_id"] = turnID
+				}
+				if probeStr != "" {
+					raw, err := parseJSONArg("progress-probe", probeStr)
+					if err != nil {
+						return nil, err
+					}
+					p["progress_probe"] = raw
 				}
 				return p, nil
 			}, stdout, stderr)
@@ -1922,14 +1962,14 @@ func runBudget(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 	}, stdout, stderr)
 }
 
-// --- verify gate|register|record|decide|eval ---
+// --- verify gate|register|register-gate|record|record-result|decide|decide-human|list-results|eval ---
 
 func runVerify(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 	gateFn := func(a []string) int {
 		var id, goalID, name, kind, taskID, specStr string
-		var required optBool
+		var required, requireIndependentReviewer optBool
 		var ifLedgerSeq optInt64
-		return runSubRPC(cfg, "verify register", "loopctl verify register --goal <goal_id> --name <name> [--kind automated|human] [--task-id <id>] [--required=true|false] [--id <id>] [--spec <json>] [--if-ledger-seq <n>]", "verify.register_gate", a,
+		return runSubRPC(cfg, "verify register", "loopctl verify register-gate --goal <goal_id> --name <name> [--kind automated|human] [--task-id <id>] [--required=true|false] [--require-independent-reviewer=true|false] [--id <id>] [--spec <json>] [--if-ledger-seq <n>]", "verify.register_gate", a,
 			func(fs *flag.FlagSet) {
 				bindStr(fs, &id, "Gate ID", "id")
 				bindStr(fs, &goalID, "Goal ID", "goal", "goal-id")
@@ -1937,6 +1977,7 @@ func runVerify(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 				bindStr(fs, &kind, "Gate kind (automated|human)", "kind")
 				bindStr(fs, &taskID, "Optional task ID", "task-id", "task")
 				fs.Var(&required, "required", "Whether gate is required (default true)")
+				fs.Var(&requireIndependentReviewer, "require-independent-reviewer", "Require independent reviewer actor distinct from task author")
 				bindStr(fs, &specStr, "JSON gate spec", "spec")
 				bindInt(fs, &ifLedgerSeq, "Freshness gate max ledger sequence", "if-ledger-seq")
 			},
@@ -1967,6 +2008,9 @@ func runVerify(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 				if taskID != "" {
 					p["task_id"] = taskID
 				}
+				if requireIndependentReviewer.set {
+					p["require_independent_reviewer"] = requireIndependentReviewer.val
+				}
 				if specStr != "" {
 					raw, err := parseJSONArg("spec", specStr)
 					if err != nil {
@@ -1982,16 +2026,23 @@ func runVerify(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 	}
 
 	recordFn := func(a []string) int {
-		var id, gateID, goalID, turnID, evidenceStr string
-		var passed optBool
+		var id, gateID, goalID, turnID, evidenceStr, subjectSHA, actor string
+		var artifacts stringList
+		var passed, allowSelfReview optBool
 		var ifLedgerSeq optInt64
-		return runSubRPC(cfg, "verify record", "loopctl verify record --gate <gate_id> --goal <goal_id> --passed=true|false [--turn <id>] [--evidence <json>] [--if-ledger-seq <n>]", "verify.record_result", a,
+		return runSubRPC(cfg, "verify record", "loopctl verify record-result --gate <gate_id> --goal <goal_id> --passed=true|false [--turn <id>] [--subject-sha <sha>] [--actor <name>] [--artifacts <uri1,uri2>] [--allow-self-review] [--evidence <json>] [--if-ledger-seq <n>]", "verify.record_result", a,
 			func(fs *flag.FlagSet) {
 				bindStr(fs, &id, "Result ID", "id")
 				bindStr(fs, &gateID, "Gate ID", "gate", "gate-id")
 				bindStr(fs, &goalID, "Goal ID", "goal", "goal-id")
 				bindStr(fs, &turnID, "Turn ID", "turn", "turn-id")
 				fs.Var(&passed, "passed", "Whether verification passed")
+				bindStr(fs, &subjectSHA, "Verified git commit/subject SHA", "subject-sha")
+				bindStr(fs, &actor, "Verifier actor identity", "actor")
+				fs.Var(&artifacts, "artifacts", "Comma-separated artifact URIs")
+				fs.Var(&artifacts, "artifact-refs", "Comma-separated artifact URIs")
+				fs.Var(&artifacts, "artifact", "Artifact URI (comma-separated or repeatable)")
+				fs.Var(&allowSelfReview, "allow-self-review", "Explicitly allow task author to record verification")
 				bindStr(fs, &evidenceStr, "JSON evidence", "evidence")
 				bindInt(fs, &ifLedgerSeq, "Freshness gate max ledger sequence", "if-ledger-seq")
 			},
@@ -2009,6 +2060,18 @@ func runVerify(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 				if turnID != "" {
 					p["turn_id"] = turnID
 				}
+				if s := strings.TrimSpace(subjectSHA); s != "" {
+					p["subject_sha"] = s
+				}
+				if a := strings.TrimSpace(actor); a != "" {
+					p["actor"] = a
+				}
+				if len(artifacts) > 0 {
+					p["artifact_refs"] = []string(artifacts)
+				}
+				if allowSelfReview.set {
+					p["allow_self_review"] = allowSelfReview.val
+				}
 				if evidenceStr != "" {
 					raw, err := parseJSONArg("evidence", evidenceStr)
 					if err != nil {
@@ -2024,14 +2087,17 @@ func runVerify(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 	}
 
 	decideFn := func(a []string) int {
-		var gateID, decision, actor, effectID, note, taskID, redirectTitle, redirectID string
+		var gateID, decision, actor, effectID, note, taskID, redirectTitle, redirectID, subjectSHA string
+		var allowSelfReview optBool
 		var ifLedgerSeq optInt64
-		return runSubRPC(cfg, "verify decide", "loopctl verify decide <gate-id> --decision approve|reject|redirect --actor <name> --effect-id <id> [--note <str>] [--task-id <id>] [--redirect-title <str>] [--redirect-id <id>] [--if-ledger-seq <n>]", "verify.decide_human", a,
+		return runSubRPC(cfg, "verify decide", "loopctl verify decide-human <gate-id> --decision approve|reject|redirect --actor <name> --effect-id <id> [--subject-sha <sha>] [--allow-self-review] [--note <str>] [--task-id <id>] [--redirect-title <str>] [--redirect-id <id>] [--if-ledger-seq <n>]", "verify.decide_human", a,
 			func(fs *flag.FlagSet) {
 				bindStr(fs, &gateID, "Human gate ID", "gate-id", "gate")
 				bindStr(fs, &decision, "Decision (approve|reject|redirect)", "decision")
 				bindStr(fs, &actor, "Human actor name or identifier", "actor")
 				bindStr(fs, &effectID, "Idempotency effect ID", "effect-id")
+				bindStr(fs, &subjectSHA, "Reviewed git commit/subject SHA", "subject-sha")
+				fs.Var(&allowSelfReview, "allow-self-review", "Explicitly allow task author to decide gate")
 				bindStr(fs, &note, "Decision note", "note")
 				bindStr(fs, &taskID, "Optional target task ID", "task-id", "task")
 				bindStr(fs, &redirectTitle, "Replacement/new task title for redirect", "redirect-title")
@@ -2054,6 +2120,12 @@ func runVerify(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					"decision":  decision,
 					"actor":     actor,
 					"effect_id": effectID,
+				}
+				if s := strings.TrimSpace(subjectSHA); s != "" {
+					p["subject_sha"] = s
+				}
+				if allowSelfReview.set {
+					p["allow_self_review"] = allowSelfReview.val
 				}
 				if note != "" {
 					p["note"] = note
@@ -2078,13 +2150,46 @@ func runVerify(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 			}, stdout, stderr)
 	}
 
+	listResultsFn := func(a []string) int {
+		var goalID, gateID, taskID string
+		var limit optInt64
+		return runSubRPC(cfg, "verify list-results", "loopctl verify list-results --goal <goal_id> [--gate <gate_id>] [--task <task_id>] [--limit <n>]", "verify.list_results", a,
+			func(fs *flag.FlagSet) {
+				bindStr(fs, &goalID, "Goal ID", "goal", "goal-id")
+				bindStr(fs, &gateID, "Optional gate ID filter", "gate", "gate-id")
+				bindStr(fs, &taskID, "Optional task ID filter", "task", "task-id")
+				bindInt(fs, &limit, "Max results to return", "limit")
+			},
+			func(pos []string) (map[string]any, error) {
+				fillPos(pos, &goalID)
+				if goalID == "" {
+					return nil, &UsageError{Msg: "--goal is required"}
+				}
+				if err := validatePositive("limit", limit); err != nil {
+					return nil, err
+				}
+				p := map[string]any{"goal_id": goalID}
+				if gateID != "" {
+					p["gate_id"] = gateID
+				}
+				if taskID != "" {
+					p["task_id"] = taskID
+				}
+				if limit.set {
+					p["limit"] = limit.val
+				}
+				return p, nil
+			}, stdout, stderr)
+	}
+
 	evalFn := func(a []string) int {
-		var goalID, taskID string
+		var goalID, taskID, expectedSubjectSHA string
 		var strict optBool
-		return runSubRPC(cfg, "verify eval", "loopctl verify eval <goal_id> [--task-id <id>] [--strict]", "verify.evaluate", a,
+		return runSubRPC(cfg, "verify eval", "loopctl verify evaluate <goal_id> [--task-id <id>] [--expected-subject-sha <sha>] [--strict]", "verify.evaluate", a,
 			func(fs *flag.FlagSet) {
 				bindStr(fs, &goalID, "Goal ID", "goal", "goal-id")
 				bindStr(fs, &taskID, "Optional task ID filter", "task-id", "task")
+				bindStr(fs, &expectedSubjectSHA, "Expected verified subject SHA (stale results fail)", "expected-subject-sha")
 				fs.Var(&strict, "strict", "Fail with GATE_FAILED when required gates fail")
 			},
 			func(pos []string) (map[string]any, error) {
@@ -2096,6 +2201,9 @@ func runVerify(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 				if taskID != "" {
 					p["task_id"] = taskID
 				}
+				if s := strings.TrimSpace(expectedSubjectSHA); s != "" {
+					p["expected_subject_sha"] = s
+				}
 				if strict.set {
 					p["strict"] = strict.val
 				}
@@ -2103,14 +2211,20 @@ func runVerify(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 			}, stdout, stderr)
 	}
 
-	return dispatchSub("verify", "gate|register|record|decide|eval", args, map[string]func([]string) int{
+	return dispatchSub("verify", "gate|register|register-gate|record|record-result|decide|decide-human|list-results|eval|evaluate", args, map[string]func([]string) int{
 		"gate":          gateFn,
 		"register":      gateFn,
+		"register-gate": gateFn,
 		"register_gate": gateFn,
 		"record":        recordFn,
+		"record-result": recordFn,
 		"record_result": recordFn,
 		"decide":        decideFn,
+		"decide-human":  decideFn,
 		"decide_human":  decideFn,
+		"list-results":  listResultsFn,
+		"list_results":  listResultsFn,
+		"results":       listResultsFn,
 		"eval":          evalFn,
 		"evaluate":      evalFn,
 	}, stdout, stderr)
@@ -2121,7 +2235,7 @@ func runVerify(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 func runBoard(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 	waitFn := func(a []string) int {
 		callCfg := *cfg
-		var goalID, agentID string
+		var goalID, agentID, visibility string
 		var channels stringList
 		var afterSeq, timeoutMS, limit optInt64
 		var mentionsOnly optBool
@@ -2135,11 +2249,12 @@ func runBoard(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 		fs.Var(&mentionsOnly, "mentions-only", "Wake only on mentions/broadcasts (default true)")
 		bindInt(fs, &timeoutMS, "Long-poll timeout in ms (default 25000, max 60000)", "timeout-ms")
 		bindInt(fs, &limit, "Max messages to return", "limit")
+		bindStr(fs, &visibility, "Visibility filter (all|human|agent)", "visibility", "visibility-filter")
 
 		pos, err := parseFlexible(fs, a)
 		if err != nil {
 			if errors.Is(err, flag.ErrHelp) {
-				fmt.Fprintln(stdout, "Usage: loopctl board wait --goal <id> --agent <id> [--channels main,backend] [--after-seq N] [--mentions-only=true|false] [--timeout-ms N] [--limit N]")
+				fmt.Fprintln(stdout, "Usage: loopctl board wait --goal <id> --agent <id> [--channels main,backend] [--after-seq N] [--mentions-only=true|false] [--timeout-ms N] [--limit N] [--visibility all|human|agent]")
 				return ExitOK
 			}
 			fmt.Fprintf(stderr, "loopctl board wait: %v\n", err)
@@ -2162,6 +2277,12 @@ func runBoard(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "loopctl board wait: %v\n", err)
 			return ExitUsageConn
 		}
+		if visibility != "" {
+			if err := validateEnum("visibility", visibility, "all", "human", "agent"); err != nil {
+				fmt.Fprintf(stderr, "loopctl board wait: %v\n", err)
+				return ExitUsageConn
+			}
+		}
 
 		p := map[string]any{"goal_id": goalID, "agent_id": agentID}
 		if len(channels) > 0 {
@@ -2178,6 +2299,9 @@ func runBoard(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 		}
 		if limit.set {
 			p["limit"] = limit.val
+		}
+		if visibility != "" {
+			p["visibility_filter"] = visibility
 		}
 
 		callCfg.timeout = resolveWatchClientTimeout(callCfg.timeout, timeoutMS)
@@ -2304,12 +2428,12 @@ func runBoard(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 				}, stdout, stderr)
 		},
 		"read": func(a []string) int {
-			var goalID, agentID, channel string
+			var goalID, agentID, channel, visibility string
 			var afterSeq, limit, maxBytes optInt64
 			var seqs int64List
 			var kinds stringList
 			var advanceCursor optBool
-			return runSubRPC(cfg, "board read", "loopctl board read --goal <id> [--agent <id>] [--channel main] [--after-seq N] [--seqs 12,15] [--kinds k1,k2] [--limit N] [--max-bytes N] [--advance-cursor]", "board.read", a,
+			return runSubRPC(cfg, "board read", "loopctl board read --goal <id> [--agent <id>] [--channel main] [--after-seq N] [--seqs 12,15] [--kinds k1,k2] [--limit N] [--max-bytes N] [--visibility all|human|agent] [--advance-cursor]", "board.read", a,
 				func(fs *flag.FlagSet) {
 					bindStr(fs, &goalID, "Goal ID", "goal", "goal-id")
 					bindStr(fs, &agentID, "Agent ID", "agent", "agent-id")
@@ -2319,6 +2443,7 @@ func runBoard(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					fs.Var(&kinds, "kinds", "Comma-separated message kinds filter")
 					bindInt(fs, &limit, "Max messages to return", "limit")
 					bindInt(fs, &maxBytes, "Max total body bytes budget", "max-bytes")
+					bindStr(fs, &visibility, "Visibility filter (all|human|agent)", "visibility", "visibility-filter")
 					fs.Var(&advanceCursor, "advance-cursor", "Advance agent last_read_seq cursor safely")
 				},
 				func(pos []string) (map[string]any, error) {
@@ -2340,6 +2465,11 @@ func runBoard(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					}
 					for _, k := range kinds {
 						if err := validateEnum("kinds", k, "brief", "update", "review", "blocker", "handoff", "done", "decision"); err != nil {
+							return nil, err
+						}
+					}
+					if visibility != "" {
+						if err := validateEnum("visibility", visibility, "all", "human", "agent"); err != nil {
 							return nil, err
 						}
 					}
@@ -2365,6 +2495,9 @@ func runBoard(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					if maxBytes.set {
 						p["max_bytes"] = maxBytes.val
 					}
+					if visibility != "" {
+						p["visibility_filter"] = visibility
+					}
 					if advanceCursor.set {
 						p["advance_cursor"] = advanceCursor.val
 					}
@@ -2374,10 +2507,10 @@ func runBoard(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 		"wait":  waitFn,
 		"watch": waitFn,
 		"snapshot": func(a []string) int {
-			var goalID, agentID, channel string
+			var goalID, agentID, channel, visibility string
 			var sinceSeq, messageLimit, maxBytes optInt64
 			var noMessages optBool
-			return runSubRPC(cfg, "board snapshot", "loopctl board snapshot --goal <id> [--agent <id>] [--channel main] [--since-seq N] [--no-messages] [--message-limit N] [--max-bytes N]", "board.snapshot", a,
+			return runSubRPC(cfg, "board snapshot", "loopctl board snapshot --goal <id> [--agent <id>] [--channel main] [--since-seq N] [--no-messages] [--message-limit N] [--max-bytes N] [--visibility all|human|agent]", "board.snapshot", a,
 				func(fs *flag.FlagSet) {
 					bindStr(fs, &goalID, "Goal ID", "goal", "goal-id")
 					bindStr(fs, &agentID, "Agent ID", "agent", "agent-id")
@@ -2386,6 +2519,7 @@ func runBoard(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					fs.Var(&noMessages, "no-messages", "Omit unread messages from state panel snapshot")
 					bindInt(fs, &messageLimit, "Max unread messages to include", "message-limit", "limit")
 					bindInt(fs, &maxBytes, "Max unread body bytes budget", "max-bytes")
+					bindStr(fs, &visibility, "Visibility filter (all|human|agent)", "visibility", "visibility-filter")
 				},
 				func(pos []string) (map[string]any, error) {
 					fillPos(pos, &goalID)
@@ -2400,6 +2534,11 @@ func runBoard(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					}
 					if err := validatePositive("max-bytes", maxBytes); err != nil {
 						return nil, err
+					}
+					if visibility != "" {
+						if err := validateEnum("visibility", visibility, "all", "human", "agent"); err != nil {
+							return nil, err
+						}
 					}
 					p := map[string]any{"goal_id": goalID}
 					if agentID != "" {
@@ -2419,6 +2558,92 @@ func runBoard(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					}
 					if maxBytes.set {
 						p["max_bytes"] = maxBytes.val
+					}
+					if visibility != "" {
+						p["visibility_filter"] = visibility
+					}
+					return p, nil
+				}, stdout, stderr)
+		},
+	}, stdout, stderr)
+}
+
+// --- auth status|lease|revoke ---
+
+func runAuth(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
+	return dispatchSub("auth", "status|lease|revoke", args, map[string]func([]string) int{
+		"status": func(a []string) int {
+			var principal string
+			return runSubRPC(cfg, "auth status", "loopctl auth status --principal <principal>", "auth.status", a,
+				func(fs *flag.FlagSet) {
+					bindStr(fs, &principal, "Principal identifier", "principal")
+				},
+				func(pos []string) (map[string]any, error) {
+					fillPos(pos, &principal)
+					principal = strings.TrimSpace(principal)
+					if principal == "" {
+						return nil, &UsageError{Msg: "--principal is required"}
+					}
+					return map[string]any{"principal": principal}, nil
+				}, stdout, stderr)
+		},
+		"lease": func(a []string) int {
+			var principal string
+			var scopes stringList
+			var minValidityMS, ttlMS optInt64
+			return runSubRPC(cfg, "auth lease", "loopctl auth lease --principal <principal> [--scopes <s1,s2>] [--min-validity-ms <ms>] [--ttl-ms <ms>]", "auth.lease", a,
+				func(fs *flag.FlagSet) {
+					bindStr(fs, &principal, "Principal identifier", "principal")
+					fs.Var(&scopes, "scopes", "Comma-separated requested scopes")
+					fs.Var(&scopes, "scope", "Requested scope (comma-separated or repeatable)")
+					bindInt(fs, &minValidityMS, "Minimum remaining validity in ms", "min-validity-ms")
+					bindInt(fs, &ttlMS, "Requested lease TTL in ms", "ttl-ms")
+				},
+				func(pos []string) (map[string]any, error) {
+					fillPos(pos, &principal)
+					principal = strings.TrimSpace(principal)
+					if principal == "" {
+						return nil, &UsageError{Msg: "--principal is required"}
+					}
+					if err := validateNonNegative("min-validity-ms", minValidityMS); err != nil {
+						return nil, err
+					}
+					if err := validatePositive("ttl-ms", ttlMS); err != nil {
+						return nil, err
+					}
+					p := map[string]any{"principal": principal}
+					if len(scopes) > 0 {
+						p["scopes"] = []string(scopes)
+					}
+					if minValidityMS.set {
+						p["min_validity_ms"] = minValidityMS.val
+					}
+					if ttlMS.set {
+						p["ttl_ms"] = ttlMS.val
+					}
+					return p, nil
+				}, stdout, stderr)
+		},
+		"revoke": func(a []string) int {
+			var principal string
+			var generation optInt64
+			return runSubRPC(cfg, "auth revoke", "loopctl auth revoke --principal <principal> [--generation <n>]", "auth.revoke", a,
+				func(fs *flag.FlagSet) {
+					bindStr(fs, &principal, "Principal identifier", "principal")
+					bindInt(fs, &generation, "Expected generation CAS guard", "generation")
+				},
+				func(pos []string) (map[string]any, error) {
+					fillPos(pos, &principal)
+					principal = strings.TrimSpace(principal)
+					if principal == "" {
+						return nil, &UsageError{Msg: "--principal is required"}
+					}
+					if err := validatePositive("generation", generation); err != nil {
+						return nil, err
+					}
+					p := map[string]any{"principal": principal}
+					if generation.set {
+						p["generation"] = generation.val
 					}
 					return p, nil
 				}, stdout, stderr)

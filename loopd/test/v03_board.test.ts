@@ -63,10 +63,10 @@ CREATE TABLE verifier_results (id TEXT PRIMARY KEY, gate_id TEXT NOT NULL REFERE
 CREATE TABLE idempotency_receipts (effect_id TEXT PRIMARY KEY, request_digest TEXT NOT NULL, response_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
 `;
 
-test("schema v3: lossless v2->v3 migration, 14 tables, 38 primitive RPCs, and SQLite CHECK bounds", async () => {
-  assert.equal(SCHEMA_VERSION, 3);
-  assert.equal(SCHEMA_TABLES.length, 14);
-  assert.equal(PRIMITIVE_METHODS.length, 38);
+test("schema v4: lossless v2->v4 migration, 15 tables, 42 primitive RPCs, and SQLite CHECK bounds", async () => {
+  assert.equal(SCHEMA_VERSION, 4);
+  assert.equal(SCHEMA_TABLES.length, 15);
+  assert.equal(PRIMITIVE_METHODS.length, 42);
   for (const m of ["board.register", "board.post", "board.read", "board.watch", "board.snapshot"]) {
     assert.ok((PRIMITIVE_METHODS as readonly string[]).includes(m), `missing ${m}`);
   }
@@ -119,7 +119,7 @@ test("board.register + board.post: validation, if_channel_seq isolation, idempot
     // Open posting works when zero members are registered yet.
     const openPost = (await router.dispatch("board.post", {
       goal_id: "g1", sender: "coord", channel: "main", mentions: ["@worker-1", "@all"],
-      kind: "brief", artifacts: ["artifact://sha256/abc"], body: "Kickoff",
+      kind: "brief", artifacts: [`artifact://sha256/${"a".repeat(64)}/kickoff.json`], body: "Kickoff",
     })) as { message: BoardMessageRecord; replayed: boolean };
     assert.equal(openPost.replayed, false);
     assert.equal(openPost.message.seq, 1);
@@ -468,7 +468,7 @@ test("board.snapshot: complete State-Panel-First view (roster, leases, DAG, budg
   } finally { await wal.close(); }
 });
 
-test("daemon UDS: schema_version=3 health and immediate UNAVAILABLE abort of parked board.watch on shutdown", async () => {
+test("daemon UDS: schema_version=4 health and immediate UNAVAILABLE abort of parked board.watch on shutdown", async () => {
   const dir = makeTempDir();
   const socketPath = path.join(dir, "loopd.sock");
   const dbPath = path.join(dir, "loopd.sqlite");
@@ -483,7 +483,7 @@ test("daemon UDS: schema_version=3 health and immediate UNAVAILABLE abort of par
       if (health.ok) {
         const res = health.result as Record<string, unknown>;
         assert.equal(res["protocol_version"], PROTOCOL_VERSION);
-        assert.equal(res["schema_version"], 3);
+        assert.equal(res["schema_version"], 4);
       }
       await client.call("goal.create", { id: "g-uds", title: "UDS Board", status: "active" });
       await client.call("board.register", { goal_id: "g-uds", agent_id: "a1" });

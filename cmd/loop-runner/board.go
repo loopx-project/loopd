@@ -3,6 +3,7 @@ package main
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -106,19 +107,55 @@ func (r *Runner) boardAdvance(ctx context.Context, msgs []BoardMessage, bs *boar
 		}
 	}
 }
-func (r *Runner) boardPost(kind, effectID, body, mentionsRaw string) {
+func (r *Runner) boardPost(kind, effectID, body, mentionsRaw string, artifacts []string) {
 	p := M{"goal_id": r.Cfg.GoalID, "sender": r.Cfg.Owner, "channel": cmp.Or(r.Cfg.Channel, "main"), "kind": kind, "body": body, "effect_id": effectID}
 	if m := strings.FieldsFunc(mentionsRaw, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' || r == '@' }); len(m) > 0 {
 		p["mentions"] = m
 	}
-	_ = r.Client.Call(context.Background(), 5*time.Second, "board.post", p, nil)
+	if len(artifacts) > 0 {
+		p["artifacts"] = artifacts
+	}
+	if err := r.Client.Call(context.Background(), 5*time.Second, "board.post", p, nil); err != nil {
+		if r.Log != nil {
+			r.Log.Printf("board.post failed (kind=%s): %v", kind, err)
+		}
+		var re *RPCError
+		if errors.As(err, &re) && re.Code == "INVALID_ARGUMENT" && p["mentions"] != nil {
+			p["strict_mentions"] = false
+			if err2 := r.Client.Call(context.Background(), 5*time.Second, "board.post", p, nil); err2 != nil && r.Log != nil {
+				r.Log.Printf("board.post retry (strict_mentions=false) failed (kind=%s): %v", kind, err2)
+			}
+		}
+	}
 }
-func (r *Runner) boardPostOutcome(taskID, turnID string, out Outcome) {
-	s := []rune(strings.TrimSpace(strings.ReplaceAll(lineBreakReplacer.Replace(cmp.Or(out.Output, out.Reason, out.Stderr)), "\n", " ")))
+func (r *Runner) boardPostOutcome(taskID, turnID string, out Outcome, ev EvidenceResult, reviewVerdict *ReviewVerdict, fallbackArtifacts []string) {
+	snippetSrc := cmp.Or(out.Output, out.Reason, out.Stderr)
+	if reviewVerdict != nil && strings.TrimSpace(reviewVerdict.Summary) != "" {
+		snippetSrc = reviewVerdict.Summary
+	}
+	s := []rune(strings.TrimSpace(strings.ReplaceAll(lineBreakReplacer.Replace(snippetSrc), "\n", " ")))
 	if len(s) > 200 {
 		s = append(s[:200], '.', '.', '.')
 	}
-	r.boardPost(cmp.Or(map[string]string{"completed": "done", "handover": "handoff"}[out.Status], "blocker"), "board-post-"+turnID, fmt.Sprintf("task=%s turn=%s status=%s reason=%s: %s", taskID, turnID, out.Status, cmp.Or(out.Reason, "-"), string(s)), r.Cfg.NotifyOnDone)
+	kind := cmp.Or(map[string]string{"completed": "done", "handover": "handoff"}[out.Status], "blocker")
+	if reviewVerdict != nil && out.Status == "completed" {
+		kind = "review"
+	}
+	meta := ""
+	if ev.Branch != "" {
+		meta += " branch=" + ev.Branch
+	}
+	if ev.SubjectSHA != "" {
+		meta += " subject_sha=" + ev.SubjectSHA
+	}
+	if reviewVerdict != nil {
+		meta += fmt.Sprintf(" passed=%t", reviewVerdict.Passed)
+	}
+	artifacts := ev.ArtifactRefs
+	if len(artifacts) == 0 {
+		artifacts = fallbackArtifacts
+	}
+	r.boardPost(kind, "board-post-"+turnID, fmt.Sprintf("task=%s turn=%s status=%s reason=%s%s: %s", taskID, turnID, out.Status, cmp.Or(out.Reason, "-"), meta, string(s)), r.Cfg.NotifyOnDone, artifacts)
 }
 func (r *Runner) boardCheckHops(acted bool, bs *boardState) bool {
 	if acted && bs.prog {
@@ -126,7 +163,7 @@ func (r *Runner) boardCheckHops(acted bool, bs *boardState) bool {
 	} else if (acted && (bs.trig || bs.unread)) || (!acted && bs.trig) {
 		bs.hops, bs.trig = bs.hops+1, false
 		if maxHops := int64(cmp.Or(r.Cfg.MaxHops, 3)); bs.hops >= maxHops {
-			r.boardPost("blocker", fmt.Sprintf("board-hop-%s-%s-%d-%d", r.Cfg.GoalID, r.Cfg.Owner, bs.seq, bs.hops), fmt.Sprintf("wake-loop guard triggered: %d consecutive no-progress board rounds (max_hops=%d); stopping", bs.hops, maxHops), cmp.Or(r.Cfg.NotifyOnDone, "all"))
+			r.boardPost("blocker", fmt.Sprintf("board-hop-%s-%s-%d-%d", r.Cfg.GoalID, r.Cfg.Owner, bs.seq, bs.hops), fmt.Sprintf("wake-loop guard triggered: %d consecutive no-progress board rounds (max_hops=%d); stopping", bs.hops, maxHops), cmp.Or(r.Cfg.NotifyOnDone, "all"), nil)
 			return true
 		}
 	}

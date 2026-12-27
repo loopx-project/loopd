@@ -1,14 +1,14 @@
 import type { DatabaseSync } from "node:sqlite";
 import {
   LoopdError, optionalBoolean, optionalEnum, optionalNonNegativeInt, optionalPositiveInt,
-  optionalString, optionalStringArray, requireNonEmptyString, requirePositiveInt,
+  optionalString, requireNonEmptyString, requirePositiveInt, validateArtifactRefs,
 } from "./errors.ts";
 import { parseStoredWaitSpec } from "./tx_helpers.ts";
 import {
-  BOARD_MEMBER_STATES, BOARD_MESSAGE_KINDS, BOARD_VISIBILITIES,
+  BOARD_MEMBER_STATES, BOARD_MESSAGE_KINDS, BOARD_VISIBILITIES, BOARD_VISIBILITY_FILTERS,
   canonicalJson, checkIdempotencyReceipt, codePointCompare, prepareCached as stmt, requireGoalExists, sha256Hex, storeIdempotencyReceipt,
   type BoardCommitNotice, type BoardMemberRecord, type BoardMemberState, type BoardMessageKind,
-  type BoardMessageRecord, type BoardVisibility, type Clock, type GoalStatus, type StorageBackend,
+  type BoardMessageRecord, type BoardVisibility, type BoardVisibilityFilter, type Clock, type GoalStatus, type StorageBackend,
   type TaskStatus, type WaitSpec, type WatchHub,
 } from "./types.ts";
 import { LedgerWatchHub, bindWatchHubToStorage, matchesBoardTarget } from "./watch.ts";
@@ -26,7 +26,9 @@ const MSG_COLS = "seq, goal_id, channel, sender, mentions_json, kind, refs_json,
 const SQL_GET_MEMBER = "SELECT * FROM board_members WHERE goal_id = ? AND agent_id = ?";
 const SQL_GOAL_MEMBERS = "SELECT * FROM board_members WHERE goal_id = ? ORDER BY agent_id ASC";
 const SQL_SCAN_GOAL = `SELECT ${MSG_COLS} FROM board_messages WHERE goal_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?`;
+const SQL_SCAN_GOAL_PUBLIC = `SELECT ${MSG_COLS} FROM board_messages WHERE goal_id = ? AND seq > ? AND visibility = 'public' ORDER BY seq ASC LIMIT ?`;
 const SQL_SCAN_CH = `SELECT ${MSG_COLS} FROM board_messages WHERE goal_id = ? AND seq > ? AND channel = ? ORDER BY seq ASC LIMIT ?`;
+const SQL_SCAN_CH_PUBLIC = `SELECT ${MSG_COLS} FROM board_messages WHERE goal_id = ? AND seq > ? AND channel = ? AND visibility = 'public' ORDER BY seq ASC LIMIT ?`;
 const SQL_UPSERT_MEMBER = "INSERT INTO board_members (goal_id, agent_id, role, state, channels_json, parked_since_seq, mentions_only, last_read_seq, last_post_seq, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(goal_id, agent_id) DO UPDATE SET role = excluded.role, state = excluded.state, channels_json = excluded.channels_json, parked_since_seq = excluded.parked_since_seq, mentions_only = excluded.mentions_only, last_read_seq = excluded.last_read_seq, last_post_seq = excluded.last_post_seq, updated_at_ms = excluded.updated_at_ms";
 
 const requireName = (v: unknown, f: string, wc = false): string => {
@@ -107,17 +109,18 @@ function applyByteBudget(rows: readonly MessageRow[], limit: number, maxBytes: n
 
 function readMatchingMessages(
   db: DatabaseSync, goalId: string, agentId: string, channels: ReadonlySet<string>,
-  mentionsOnly: boolean, afterSeq: number, limit: number,
+  mentionsOnly: boolean, afterSeq: number, limit: number, visibilityFilter: BoardVisibilityFilter = "all",
 ): BoardMessageRecord[] {
-  const target = { goalId, agentId, channels, mentionsOnly };
+  const target = { goalId, agentId, channels, mentionsOnly, visibilityFilter };
   const matched: BoardMessageRecord[] = [];
   const chunk = Math.max(limit * 4, 256);
+  const scanSql = visibilityFilter === "human" ? SQL_SCAN_GOAL_PUBLIC : SQL_SCAN_GOAL;
   for (let cursor = afterSeq; matched.length < limit; ) {
-    const rows = stmt(db, SQL_SCAN_GOAL).all(goalId, cursor, chunk) as unknown as MessageRow[];
+    const rows = stmt(db, scanSql).all(goalId, cursor, chunk) as unknown as MessageRow[];
     if (rows.length === 0) break;
     for (const r of rows) {
       cursor = r.seq;
-      if (matchesBoardTarget(target, { goal_id: r.goal_id, channel: r.channel, mentions: parseArr<string>(r.mentions_json) })) {
+      if (matchesBoardTarget(target, { goal_id: r.goal_id, channel: r.channel, mentions: parseArr<string>(r.mentions_json), visibility: r.visibility })) {
         matched.push(rowToMessage(r));
         if (matched.length >= limit) break;
       }
@@ -158,7 +161,7 @@ export function createBoardHandlers(storage: StorageBackend, clock: Clock, watch
       const mentions = parseUnique(params.mentions, "mentions", parseMention) ?? [];
       const kind = optionalEnum(params.kind, "kind", BOARD_MESSAGE_KINDS) ?? "update";
       const refs = parseUnique(params.refs, "refs", requirePositiveInt, { maxLen: MAX_LIMIT }) ?? [];
-      const artifacts = optionalStringArray(params.artifacts, "artifacts");
+      const artifacts = validateArtifactRefs(params.artifacts, "artifacts");
       const visibility = optionalEnum(params.visibility, "visibility", BOARD_VISIBILITIES) ?? "public";
       const body = requireNonEmptyString(params.body, "body");
       const bodyBytes = Buffer.byteLength(body, "utf8");
@@ -195,7 +198,7 @@ export function createBoardHandlers(storage: StorageBackend, clock: Clock, watch
         stmt(db, "INSERT INTO board_members (goal_id, agent_id, role, state, channels_json, parked_since_seq, mentions_only, last_read_seq, last_post_seq, updated_at_ms) VALUES (?, ?, 'worker', 'working', ?, NULL, 1, 0, ?, ?) ON CONFLICT(goal_id, agent_id) DO UPDATE SET state = 'working', parked_since_seq = NULL, last_post_seq = excluded.last_post_seq, updated_at_ms = excluded.updated_at_ms")
           .run(goalId, sender, canonicalJson([channel]), seq, now);
         const message: BoardMessageRecord = { seq, goal_id: goalId, channel, sender, mentions, kind, refs, artifacts, visibility, body, effect_id: effectId, created_at_ms: now };
-        committedNotice = { type: "board.posted", seq, goal_id: goalId, channel, sender, mentions };
+        committedNotice = { type: "board.posted", seq, goal_id: goalId, channel, sender, mentions, visibility };
         storage.recordCommitNotice?.(committedNotice);
         if (effectId !== null && digest !== null) storeIdempotencyReceipt(db, effectId, digest, { message }, now);
         return { message, replayed: false };
@@ -218,6 +221,8 @@ export function createBoardHandlers(storage: StorageBackend, clock: Clock, watch
       const limit = Math.min(optionalPositiveInt(params.limit, "limit") ?? 50, MAX_LIMIT);
       const maxBytes = optionalPositiveInt(params.max_bytes, "max_bytes") ?? 32_768;
       const advanceCursor = optionalBoolean(params.advance_cursor, "advance_cursor", false);
+      const visibilityFilter = optionalEnum(params.visibility_filter, "visibility_filter", BOARD_VISIBILITY_FILTERS) ?? "all";
+      const isHumanOnly = visibilityFilter === "human";
       const isSeqsMode = seqs !== undefined;
 
       const execRead = (db: DatabaseSync) => {
@@ -225,11 +230,14 @@ export function createBoardHandlers(storage: StorageBackend, clock: Clock, watch
         const headSeq = headSeqOf(db, goalId);
         let rows: MessageRow[];
         if (isSeqsMode) {
-          rows = seqs.length === 0 ? [] : (db.prepare(`SELECT ${MSG_COLS} FROM board_messages WHERE goal_id = ? AND seq IN (${seqs.map(() => "?").join(", ")}) ORDER BY seq ASC`).all(goalId, ...seqs) as unknown as MessageRow[]);
+          const visSql = isHumanOnly ? " AND visibility = 'public'" : "";
+          rows = seqs.length === 0 ? [] : (db.prepare(`SELECT ${MSG_COLS} FROM board_messages WHERE goal_id = ? AND seq IN (${seqs.map(() => "?").join(", ")})${visSql} ORDER BY seq ASC`).all(goalId, ...seqs) as unknown as MessageRow[]);
         } else if (!kinds || kinds.length === 0) {
-          rows = (channel === "*" ? stmt(db, SQL_SCAN_GOAL).all(goalId, afterSeq, limit + 1) : stmt(db, SQL_SCAN_CH).all(goalId, afterSeq, channel, limit + 1)) as unknown as MessageRow[];
+          rows = (channel === "*"
+            ? stmt(db, isHumanOnly ? SQL_SCAN_GOAL_PUBLIC : SQL_SCAN_GOAL).all(goalId, afterSeq, limit + 1)
+            : stmt(db, isHumanOnly ? SQL_SCAN_CH_PUBLIC : SQL_SCAN_CH).all(goalId, afterSeq, channel, limit + 1)) as unknown as MessageRow[];
         } else {
-          const where = ["goal_id = ?", "seq > ?", ...(channel === "*" ? [] : ["channel = ?"]), `kind IN (${kinds.map(() => "?").join(", ")})`];
+          const where = ["goal_id = ?", "seq > ?", ...(channel === "*" ? [] : ["channel = ?"]), ...(isHumanOnly ? ["visibility = 'public'"] : []), `kind IN (${kinds.map(() => "?").join(", ")})`];
           rows = db.prepare(`SELECT ${MSG_COLS} FROM board_messages WHERE ${where.join(" AND ")} ORDER BY seq ASC LIMIT ?`).all(goalId, afterSeq, ...(channel === "*" ? [] : [channel]), ...kinds, limit + 1) as unknown as MessageRow[];
         }
         const { messages, hasMore, maxWholeSeq, wholeSeqs } = applyByteBudget(rows, isSeqsMode ? Math.max(seqs.length, 1) : limit, maxBytes);
@@ -238,7 +246,10 @@ export function createBoardHandlers(storage: StorageBackend, clock: Clock, watch
 
         if (advanceCursor && agentId !== null && !isSeqsMode && maxWholeSeq !== null && maxWholeSeq > cursorSeq) {
           const chSet = new Set(member ? parseArr<string>(member.channels_json) : ["main"]);
-          const between = stmt(db, "SELECT seq, mentions_json FROM board_messages WHERE goal_id = ? AND seq > ? AND seq <= ? ORDER BY seq ASC").all(goalId, cursorSeq, maxWholeSeq) as unknown as Array<{ seq: number; mentions_json: string }>;
+          const betweenSql = isHumanOnly
+            ? "SELECT seq, mentions_json FROM board_messages WHERE goal_id = ? AND seq > ? AND seq <= ? AND visibility = 'public' ORDER BY seq ASC"
+            : "SELECT seq, mentions_json FROM board_messages WHERE goal_id = ? AND seq > ? AND seq <= ? ORDER BY seq ASC";
+          const between = stmt(db, betweenSql).all(goalId, cursorSeq, maxWholeSeq) as unknown as Array<{ seq: number; mentions_json: string }>;
           const blocked = between.find((r) => !wholeSeqs.has(r.seq) && parseArr<string>(r.mentions_json).some((m) => m === agentId || m === "all" || (m.startsWith("#") && (chSet.has("*") || chSet.has(m.slice(1))))));
           let candidate = blocked ? cursorSeq : maxWholeSeq;
           if (blocked) for (const s of wholeSeqs) if (s < blocked.seq && s > candidate) candidate = s;
@@ -258,6 +269,7 @@ export function createBoardHandlers(storage: StorageBackend, clock: Clock, watch
       const goalId = requireNonEmptyString(params.goal_id, "goal_id"), agentId = requireName(params.agent_id, "agent_id");
       const explicitCh = parseUnique(params.channels, "channels", (v, f) => requireName(v, f, true), { nonEmpty: true });
       const explicitAfter = optionalNonNegativeInt(params.after_seq, "after_seq"), explicitMO = optBool(params.mentions_only, "mentions_only");
+      const visibilityFilter = optionalEnum(params.visibility_filter, "visibility_filter", BOARD_VISIBILITY_FILTERS) ?? "all";
       const rawTimeout = optionalNonNegativeInt(params.timeout_ms, "timeout_ms");
       const timeoutMs = rawTimeout === undefined ? 25_000 : Math.min(60_000, rawTimeout);
       const limit = Math.min(optionalPositiveInt(params.limit, "limit") ?? 50, MAX_LIMIT);
@@ -272,7 +284,7 @@ export function createBoardHandlers(storage: StorageBackend, clock: Clock, watch
         const channels = explicitCh ?? (cur ? parseArr<string>(cur.channels_json) : ["main"]);
         const mentionsOnly = explicitMO ?? (cur ? cur.mentions_only === 1 : true);
         const headSeq = headSeqOf(db, goalId);
-        const initial = readMatchingMessages(db, goalId, agentId, new Set(channels), mentionsOnly, afterSeq, limit);
+        const initial = readMatchingMessages(db, goalId, agentId, new Set(channels), mentionsOnly, afterSeq, limit, visibilityFilter);
         const base = { goal_id: goalId, agent_id: agentId, role: cur?.role ?? "worker", channels, mentions_only: mentionsOnly, last_read_seq: cur?.last_read_seq ?? 0, last_post_seq: cur?.last_post_seq ?? 0, updated_at_ms: clock() };
         if (initial.length > 0) { upsertMember(db, { ...base, state: "working", parked_since_seq: null }); return { done: true as const, result: { messages: initial, head_seq: headSeq, timed_out: false } }; }
         upsertMember(db, { ...base, state: "waiting", parked_since_seq: afterSeq });
@@ -282,8 +294,8 @@ export function createBoardHandlers(storage: StorageBackend, clock: Clock, watch
       if (parked.done) return parked.result;
       const chSet = new Set(parked.channels);
       const res = await activeWatchHub.watchBoard(
-        { goal_id: goalId, agent_id: agentId, channels: parked.channels, after_seq: parked.afterSeq, mentions_only: parked.mentionsOnly, timeout_ms: timeoutMs, limit },
-        () => storage.read((db) => readMatchingMessages(db, goalId, agentId, chSet, parked.mentionsOnly, parked.afterSeq, limit)),
+        { goal_id: goalId, agent_id: agentId, channels: parked.channels, after_seq: parked.afterSeq, mentions_only: parked.mentionsOnly, timeout_ms: timeoutMs, limit, visibility_filter: visibilityFilter },
+        () => storage.read((db) => readMatchingMessages(db, goalId, agentId, chSet, parked.mentionsOnly, parked.afterSeq, limit, visibilityFilter)),
         undefined, undefined, () => storage.read((db) => headSeqOf(db, goalId)),
       );
       if (!res.timed_out) await storage.enqueueWrite((db) => { stmt(db, "UPDATE board_members SET state = 'working', parked_since_seq = NULL, updated_at_ms = ? WHERE goal_id = ? AND agent_id = ? AND state != 'killed'").run(clock(), goalId, agentId); });
@@ -296,6 +308,8 @@ export function createBoardHandlers(storage: StorageBackend, clock: Clock, watch
       const includeMessages = optionalBoolean(params.include_messages, "include_messages", true);
       const msgLimit = Math.min(optionalPositiveInt(params.message_limit, "message_limit") ?? 20, MAX_LIMIT);
       const maxBytes = optionalPositiveInt(params.max_bytes, "max_bytes") ?? 16_384;
+      const visibilityFilter = optionalEnum(params.visibility_filter, "visibility_filter", BOARD_VISIBILITY_FILTERS) ?? "all";
+      const isHumanOnly = visibilityFilter === "human";
       return storage.read((db) => {
         const g = stmt(db, "SELECT id, title, status, version, no_progress_streak, max_no_progress_turns, wait_spec_json FROM goals WHERE id = ?").get(goalId) as unknown as SnapGoalRow | undefined;
         if (!g) throw new LoopdError("NOT_FOUND", `Goal not found: ${goalId}`, { goal_id: goalId });
@@ -328,7 +342,9 @@ export function createBoardHandlers(storage: StorageBackend, clock: Clock, watch
         const roster = memberRows.map((m) => ({ ...rowToMember(m), claimed_task_ids: (claimedByOwner.get(m.agent_id) ?? []).sort(codePointCompare), active_leases: leasesByOwner.get(m.agent_id) ?? [] }));
         const live = roster.filter((m) => m.state !== "killed" && m.state !== "stopped");
         const sinceSeq = explicitSince ?? (agentId ? memberRows.find((m) => m.agent_id === agentId)?.last_read_seq ?? 0 : 0);
-        const unread = !includeMessages ? [] : applyByteBudget((channel === "*" ? stmt(db, SQL_SCAN_GOAL).all(goalId, sinceSeq, msgLimit + 1) : stmt(db, SQL_SCAN_CH).all(goalId, sinceSeq, channel, msgLimit + 1)) as unknown as MessageRow[], msgLimit, maxBytes).messages;
+        const unread = !includeMessages ? [] : applyByteBudget((channel === "*"
+          ? stmt(db, isHumanOnly ? SQL_SCAN_GOAL_PUBLIC : SQL_SCAN_GOAL).all(goalId, sinceSeq, msgLimit + 1)
+          : stmt(db, isHumanOnly ? SQL_SCAN_CH_PUBLIC : SQL_SCAN_CH).all(goalId, sinceSeq, channel, msgLimit + 1)) as unknown as MessageRow[], msgLimit, maxBytes).messages;
         return {
           goal: { id: g.id, title: g.title, status: g.status, version: g.version, no_progress_streak: g.no_progress_streak ?? 0, max_no_progress_turns: g.max_no_progress_turns ?? 0, wait_spec: parseStoredWaitSpec(g.wait_spec_json) },
           board_head_seq: headSeqOf(db, goalId), roster, all_waiting: live.length > 0 && live.every((m) => m.state === "waiting"),

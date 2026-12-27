@@ -55,5 +55,5 @@ help:
 	@echo "  test-go        Run Go vet and -race unit tests for cmd/loopctl and cmd/loop-runner"
 	@echo "  dst            Run Deterministic Simulation, SIGKILL, and CLI invariant suites"
 	@echo "  bench          Run UDS latency & WAL contention benchmark (--ci-gate)"
-	@echo "  ratchet        Run hard anti-entropy ratchet gate (v0.3 ceilings, <= 1.5 MiB hard cap)"
+	@echo "  ratchet        Run hard anti-entropy ratchet gate (v0.4 ceilings, <= 2.2 MiB hard cap)"
 	@echo "  clean          Remove build artifacts (bin/, loopd/dist/)"

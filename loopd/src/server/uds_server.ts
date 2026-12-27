@@ -37,6 +37,7 @@ export interface UdsServerOptions {
   dbPath?: string;
   pidPath?: string;
   schemaVersion?: number;
+  sweepIntervalMs?: number;
   dispatch: RpcDispatcher;
   getStorageStats?: () => Record<string, unknown>;
   onShuttingDown?: () => void;
@@ -217,6 +218,7 @@ export class UdsServer {
   private readonly onFlush: (() => Promise<void> | void) | undefined;
   private readonly onShutdown: (() => Promise<void> | void) | undefined;
   private readonly schemaVersion: number;
+  private readonly sweepIntervalMs: number;
   private readonly maxLineBytes: number;
   private readonly maxInFlightPerConnection: number;
   private readonly shutdownDrainTimeoutMs: number;
@@ -256,6 +258,7 @@ export class UdsServer {
     this.onFlush = options.onFlush;
     this.onShutdown = options.onShutdown;
     this.schemaVersion = options.schemaVersion ?? SCHEMA_VERSION;
+    this.sweepIntervalMs = options.sweepIntervalMs ?? 0;
     this.maxLineBytes = options.maxLineBytes ?? MAX_LINE_BYTES;
     this.maxInFlightPerConnection = options.maxInFlightPerConnection ?? 1024;
     this.shutdownDrainTimeoutMs = options.shutdownDrainTimeoutMs ?? 5000;
@@ -369,6 +372,7 @@ export class UdsServer {
       db: this.dbPath,
       protocol_version: PROTOCOL_VERSION,
       schema_version: this.schemaVersion,
+      sweep_interval_ms: this.sweepIntervalMs,
     };
   }
 

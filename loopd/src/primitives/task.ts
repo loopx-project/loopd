@@ -2,8 +2,8 @@ import { randomUUID } from "node:crypto";
 import type { DatabaseSync } from "node:sqlite";
 
 import {
-  LoopdError, optionalBoolean, optionalEnum, optionalNonNegativeInt, optionalObject,
-  optionalPositiveInt, optionalString, optionalStringArray, requireEnum, requireNonEmptyString,
+  LoopdError, normalizeStringList, optionalBoolean, optionalEnum, optionalNonNegativeInt, optionalObject,
+  optionalPositiveInt, optionalString, optionalStringArray, optionalTrimmedString, requireEnum, requireNonEmptyString,
 } from "./errors.ts";
 import {
   assertFreshLedger, assertNoCycleInTx, parseStoredWaitSpec, parseWaitSpec, supersedeTaskInTx,
@@ -26,6 +26,7 @@ interface TaskRow {
   version: number; created_at_ms: number; updated_at_ms: number;
   wait_spec_json: string | null; attempt_count: number; max_attempts: number;
   not_before_ms: number; last_failure_class: FailureClass | null;
+  role: string; tags_json: string;
 }
 interface LeaseRow { resource_key: string; owner: string | null; fencing_token: number; expires_at_ms: number; }
 
@@ -39,6 +40,16 @@ function getTaskDeps(db: DatabaseSync, taskId: string): string[] {
   return rows.map((r) => r.depends_on_id).sort(codePointCompare);
 }
 
+function parseTagsJson(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
 function rowToTask(db: DatabaseSync, row: TaskRow): TaskRecord {
   return {
     id: row.id, goal_id: row.goal_id, title: row.title, payload: parseJsonObject(row.payload_json),
@@ -48,6 +59,7 @@ function rowToTask(db: DatabaseSync, row: TaskRow): TaskRecord {
     wait_spec: parseStoredWaitSpec(row.wait_spec_json), attempt_count: row.attempt_count ?? 0,
     max_attempts: row.max_attempts ?? 3, not_before_ms: row.not_before_ms ?? 0,
     last_failure_class: row.last_failure_class ?? null,
+    role: row.role ?? "", tags: parseTagsJson(row.tags_json),
   };
 }
 
@@ -147,7 +159,7 @@ function reloadTask(db: DatabaseSync, id: string): TaskRecord {
   return rowToTask(db, prepareCached(db, "SELECT * FROM tasks WHERE id = ?").get(id) as unknown as TaskRow);
 }
 
-const INSERT_TASK_SQL = `INSERT INTO tasks (id, goal_id, title, payload_json, status, owner, lease_fencing_token, superseded_by, version, created_at_ms, updated_at_ms, wait_spec_json, attempt_count, max_attempts, not_before_ms, last_failure_class) VALUES (?, ?, ?, ?, 'pending', NULL, NULL, NULL, 1, ?, ?, NULL, 0, ?, ?, NULL)`;
+const INSERT_TASK_SQL = `INSERT INTO tasks (id, goal_id, title, payload_json, status, owner, lease_fencing_token, superseded_by, version, created_at_ms, updated_at_ms, wait_spec_json, attempt_count, max_attempts, not_before_ms, last_failure_class, role, tags_json) VALUES (?, ?, ?, ?, 'pending', NULL, NULL, NULL, 1, ?, ?, NULL, 0, ?, ?, NULL, ?, ?)`;
 
 export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
   return {
@@ -161,6 +173,9 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
       const blocks = optionalStringArray(params.blocks, "blocks");
       const maxAttempts = optionalPositiveInt(params.max_attempts, "max_attempts") ?? 3;
       const notBeforeMs = optionalNonNegativeInt(params.not_before_ms, "not_before_ms") ?? 0;
+      const role = optionalTrimmedString(params.role, "role");
+      const tags = normalizeStringList(params.tags, "tags");
+      const tagsJson = canonicalJson(tags);
       const ifLedgerSeq = optionalNonNegativeInt(params.if_ledger_seq, "if_ledger_seq");
       const sortedDeps = deps.length > 0 ? [...deps].sort(codePointCompare) : [];
 
@@ -191,14 +206,14 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
         }
 
         const now = clock();
-        prepareCached(db, INSERT_TASK_SQL).run(id, goalId, title, payloadJson, now, now, maxAttempts, notBeforeMs);
+        prepareCached(db, INSERT_TASK_SQL).run(id, goalId, title, payloadJson, now, now, maxAttempts, notBeforeMs, role, tagsJson);
         if (proposedEdges.length > 0) {
           const insertDep = prepareCached(db, "INSERT OR IGNORE INTO task_deps (task_id, depends_on_id) VALUES (?, ?)");
           for (const [from, to] of proposedEdges) insertDep.run(from, to);
         }
         appendLedgerEvent(db, {
           goal_id: goalId, turn_id: null, kind: "task.added",
-          payload: { task_id: id, title, depends_on: sortedDeps, max_attempts: maxAttempts, not_before_ms: notBeforeMs },
+          payload: { task_id: id, title, depends_on: sortedDeps, max_attempts: maxAttempts, not_before_ms: notBeforeMs, role, tags },
           created_at_ms: now,
         });
         return {
@@ -206,6 +221,7 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
           owner: null, lease_fencing_token: null, superseded_by: null, depends_on: sortedDeps,
           version: 1, created_at_ms: now, updated_at_ms: now, wait_spec: null,
           attempt_count: 0, max_attempts: maxAttempts, not_before_ms: notBeforeMs, last_failure_class: null,
+          role, tags,
         };
       });
       return { task };
@@ -220,6 +236,8 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
       const goalId = optionalString(params.goal_id, "goal_id");
       const status = optionalEnum(params.status, "status", TASK_STATUSES) ?? null;
       const owner = optionalString(params.owner, "owner");
+      const role = optionalTrimmedString(params.role, "role");
+      const tag = optionalTrimmedString(params.tag, "tag");
       const readyOnly = optionalBoolean(params.ready_only, "ready_only", false);
       const limit = optionalPositiveInt(params.limit, "limit") ?? 200;
       const offset = optionalNonNegativeInt(params.offset, "offset") ?? 0;
@@ -230,6 +248,11 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
         if (goalId !== null) { where.push("goal_id = ?"); args.push(goalId); }
         if (status !== null) { where.push("status = ?"); args.push(status); }
         if (owner !== null) { where.push("owner = ?"); args.push(owner); }
+        if (role.length > 0) { where.push("role = ?"); args.push(role); }
+        if (tag.length > 0) {
+          where.push("EXISTS (SELECT 1 FROM json_each(tasks.tags_json) WHERE json_each.value = ?)");
+          args.push(tag);
+        }
         if (readyOnly) {
           where.push("status = 'pending'");
           where.push("not_before_ms <= ?");
@@ -249,6 +272,7 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
     "task.claim": async (params: Record<string, unknown>): Promise<{ task: TaskRecord }> => {
       const id = requireNonEmptyString(params.id ?? params.task_id, "id");
       const owner = requireNonEmptyString(params.owner ?? params.agent_id, "owner");
+      const callerRole = optionalTrimmedString(params.role, "role");
       const expectedVersion = optionalPositiveInt(params.expected_version, "expected_version");
       const fencingToken = optionalPositiveInt(params.fencing_token ?? params.lease_fencing_token, "fencing_token");
       const leaseResourceKey = optionalString(params.lease_resource_key, "lease_resource_key");
@@ -258,6 +282,14 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
         const now = clock();
         const row = loadTaskOrThrow(db, id, expectedVersion);
         assertFreshLedger(db, row.goal_id, ifLedgerSeq);
+        const taskRole = row.role ?? "";
+        if (taskRole !== "" && callerRole !== "" && callerRole !== taskRole) {
+          throw new LoopdError(
+            "CONFLICT",
+            `Role mismatch for task ${id}: requires role '${taskRole}', caller passed '${callerRole}'`,
+            { id, required_role: taskRole, caller_role: callerRole },
+          );
+        }
         const incompleteDeps = getIncompleteDeps(db, id);
         if (incompleteDeps.length > 0) {
           throw new LoopdError("CONFLICT", `Cannot claim task ${id}: upstream dependencies not completed`, { id, incomplete_depends_on: incompleteDeps });

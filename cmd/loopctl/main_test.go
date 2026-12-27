@@ -571,9 +571,11 @@ import fs from "node:fs";
 const args = process.argv.slice(2);
 let sock = "";
 let db = "";
+let sweepIntervalMs = null;
 for (let i = 0; i < args.length; i++) {
   if (args[i] === "--socket") sock = args[++i];
   if (args[i] === "--db") db = args[++i];
+  if (args[i] === "--sweep-interval-ms") sweepIntervalMs = Number(args[++i]);
 }
 if (!sock) process.exit(2);
 try { fs.unlinkSync(sock); } catch {}
@@ -589,7 +591,7 @@ const server = net.createServer((conn) => {
       if (!line) continue;
       const req = JSON.parse(line);
       if (req.method === "system.health") {
-        conn.write(JSON.stringify({ id: req.id, ok: true, result: { status: "ok", pid: process.pid, socket: sock, db } }) + "\n");
+        conn.write(JSON.stringify({ id: req.id, ok: true, result: { status: "ok", pid: process.pid, socket: sock, db, sweep_interval_ms: sweepIntervalMs } }) + "\n");
       } else if (req.method === "system.shutdown") {
         conn.write(JSON.stringify({ id: req.id, ok: true, result: { shutting_down: true } }) + "\n");
         conn.end();
@@ -620,13 +622,14 @@ server.listen(sock);
 		t.Fatalf("pre-start status: code=%d stderr=%q", code, stderr)
 	}
 
-	// 2. Start daemon detached and wait for health.
+	// 2. Start daemon detached and wait for health (forwarding --sweep-interval-ms).
 	code, stdout, stderr := runCLI([]string{
 		"daemon", "start",
 		"--socket", sock,
 		"--db", dbPath,
 		"--daemon-script", scriptPath,
 		"--node", nodeBin,
+		"--sweep-interval-ms", "250",
 		"--log", logPath,
 		"--timeout", "5s",
 	}, "")
@@ -639,6 +642,10 @@ server.listen(sock);
 	}
 	if startRes["status"] != "started" {
 		t.Fatalf("status = %v, want started", startRes["status"])
+	}
+	healthObj, _ := startRes["health"].(map[string]any)
+	if healthObj["sweep_interval_ms"] != float64(250) {
+		t.Fatalf("sweep_interval_ms = %v, want 250 (health=%#v)", healthObj["sweep_interval_ms"], healthObj)
 	}
 
 	// 3. Status should now return ok (exit 0).
@@ -1641,6 +1648,357 @@ func TestV03BoardSubcommandsAndValidation(t *testing.T) {
 					t.Fatalf("expected stderr error for args=%v", tc.args)
 				}
 			})
+		}
+	})
+}
+
+func TestV04SubcommandsFlagsAndValidation(t *testing.T) {
+	srv := startTestUDSServer(t, func(req recordedReq) ([]byte, time.Duration, bool) {
+		return okFrame(req.ID, map[string]any{
+			"echo_method": req.Method,
+			"echo_params": req.Params,
+		}), 0, false
+	})
+
+	cases := []struct {
+		name         string
+		args         []string
+		wantMethod   string
+		expectParams map[string]any
+		absentParams []string
+	}{
+		{
+			name: "task add with role and tags",
+			args: []string{
+				"--socket", srv.socketPath, "task", "add",
+				"--goal", "g1", "--title", "Review PR",
+				"--role", "reviewer", "--tags", "go,security, go",
+			},
+			wantMethod: "task.add",
+			expectParams: map[string]any{
+				"goal_id": "g1",
+				"title":   "Review PR",
+				"role":    "reviewer",
+				"tags":    []any{"go", "security", "go"},
+			},
+		},
+		{
+			name: "task list with role and tag",
+			args: []string{
+				"--socket", srv.socketPath, "task", "list",
+				"--goal", "g1", "--ready-only", "--role", "builder", "--tag", "go",
+			},
+			wantMethod: "task.list",
+			expectParams: map[string]any{
+				"goal_id":    "g1",
+				"ready_only": true,
+				"role":       "builder",
+				"tag":        "go",
+			},
+		},
+		{
+			name: "task claim with role",
+			args: []string{
+				"--socket", srv.socketPath, "task", "claim", "t1",
+				"--owner", "builder-w1", "--role", "builder", "--fencing-token", "3",
+			},
+			wantMethod: "task.claim",
+			expectParams: map[string]any{
+				"id":            "t1",
+				"owner":         "builder-w1",
+				"role":          "builder",
+				"fencing_token": float64(3),
+			},
+		},
+		{
+			name: "verify register-gate with require-independent-reviewer",
+			args: []string{
+				"--socket", srv.socketPath, "verify", "register-gate",
+				"--goal", "g1", "--name", "code-review", "--kind", "automated",
+				"--task-id", "t1", "--require-independent-reviewer",
+			},
+			wantMethod: "verify.register_gate",
+			expectParams: map[string]any{
+				"goal_id":                      "g1",
+				"name":                         "code-review",
+				"kind":                         "automated",
+				"task_id":                      "t1",
+				"required":                     true,
+				"require_independent_reviewer": true,
+			},
+		},
+		{
+			name: "verify record-result with subject-sha actor artifacts and allow-self-review",
+			args: []string{
+				"--socket", srv.socketPath, "verify", "record-result",
+				"--gate", "gate-1", "--goal", "g1", "--passed=true",
+				"--subject-sha", "abc123def456",
+				"--actor", "reviewer-1",
+				"--artifacts", "artifact://sha256/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/manifest.json,artifact://sha256/fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210/diff.patch",
+				"--allow-self-review=false",
+			},
+			wantMethod: "verify.record_result",
+			expectParams: map[string]any{
+				"gate_id":           "gate-1",
+				"goal_id":           "g1",
+				"passed":            true,
+				"subject_sha":       "abc123def456",
+				"actor":             "reviewer-1",
+				"allow_self_review": false,
+				"artifact_refs": []any{
+					"artifact://sha256/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/manifest.json",
+					"artifact://sha256/fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210/diff.patch",
+				},
+			},
+		},
+		{
+			name: "verify decide-human with subject-sha and allow-self-review",
+			args: []string{
+				"--socket", srv.socketPath, "verify", "decide-human", "gate-h1",
+				"--decision", "approve", "--actor", "alice", "--effect-id", "eff-h1",
+				"--subject-sha", "deadbeef", "--allow-self-review",
+			},
+			wantMethod: "verify.decide_human",
+			expectParams: map[string]any{
+				"gate_id":           "gate-h1",
+				"decision":          "approve",
+				"actor":             "alice",
+				"effect_id":         "eff-h1",
+				"subject_sha":       "deadbeef",
+				"allow_self_review": true,
+			},
+		},
+		{
+			name: "verify list-results all flags",
+			args: []string{
+				"--socket", srv.socketPath, "verify", "list-results",
+				"--goal", "g1", "--gate", "gate-1", "--task", "t1", "--limit", "15",
+			},
+			wantMethod: "verify.list_results",
+			expectParams: map[string]any{
+				"goal_id": "g1",
+				"gate_id": "gate-1",
+				"task_id": "t1",
+				"limit":   float64(15),
+			},
+		},
+		{
+			name: "verify list-results minimal positional",
+			args: []string{
+				"--socket", srv.socketPath, "verify", "list-results", "g1",
+			},
+			wantMethod:   "verify.list_results",
+			expectParams: map[string]any{"goal_id": "g1"},
+			absentParams: []string{"gate_id", "task_id", "limit"},
+		},
+		{
+			name: "verify evaluate with expected-subject-sha",
+			args: []string{
+				"--socket", srv.socketPath, "verify", "evaluate", "g1",
+				"--expected-subject-sha", "cafebabe", "--strict",
+			},
+			wantMethod: "verify.evaluate",
+			expectParams: map[string]any{
+				"goal_id":              "g1",
+				"expected_subject_sha": "cafebabe",
+				"strict":               true,
+			},
+		},
+		{
+			name: "board read with visibility human",
+			args: []string{
+				"--socket", srv.socketPath, "board", "read",
+				"--goal", "g1", "--visibility", "human",
+			},
+			wantMethod: "board.read",
+			expectParams: map[string]any{
+				"goal_id":           "g1",
+				"visibility_filter": "human",
+			},
+		},
+		{
+			name: "board watch with visibility agent",
+			args: []string{
+				"--socket", srv.socketPath, "board", "watch",
+				"--goal", "g1", "--agent", "w1", "--visibility", "agent",
+			},
+			wantMethod: "board.watch",
+			expectParams: map[string]any{
+				"goal_id":           "g1",
+				"agent_id":          "w1",
+				"visibility_filter": "agent",
+			},
+		},
+		{
+			name: "board snapshot with visibility all",
+			args: []string{
+				"--socket", srv.socketPath, "board", "snapshot",
+				"--goal", "g1", "--visibility", "all",
+			},
+			wantMethod: "board.snapshot",
+			expectParams: map[string]any{
+				"goal_id":           "g1",
+				"visibility_filter": "all",
+			},
+		},
+		{
+			name: "auth status",
+			args: []string{
+				"--socket", srv.socketPath, "auth", "status", "--principal", "svc:github",
+			},
+			wantMethod: "auth.status",
+			expectParams: map[string]any{
+				"principal": "svc:github",
+			},
+		},
+		{
+			name: "auth lease all flags",
+			args: []string{
+				"--socket", srv.socketPath, "auth", "lease",
+				"--principal", "svc:github",
+				"--scopes", "repo:read,pr:write",
+				"--min-validity-ms", "60000",
+				"--ttl-ms", "300000",
+			},
+			wantMethod: "auth.lease",
+			expectParams: map[string]any{
+				"principal":       "svc:github",
+				"scopes":          []any{"repo:read", "pr:write"},
+				"min_validity_ms": float64(60000),
+				"ttl_ms":          float64(300000),
+			},
+		},
+		{
+			name: "auth lease minimal positional",
+			args: []string{
+				"--socket", srv.socketPath, "auth", "lease", "svc:codex",
+			},
+			wantMethod:   "auth.lease",
+			expectParams: map[string]any{"principal": "svc:codex"},
+			absentParams: []string{"scopes", "min_validity_ms", "ttl_ms"},
+		},
+		{
+			name: "auth revoke with generation",
+			args: []string{
+				"--socket", srv.socketPath, "auth", "revoke",
+				"--principal", "svc:github", "--generation", "4",
+			},
+			wantMethod: "auth.revoke",
+			expectParams: map[string]any{
+				"principal":  "svc:github",
+				"generation": float64(4),
+			},
+		},
+		{
+			name: "auth revoke without generation",
+			args: []string{
+				"--socket", srv.socketPath, "auth", "revoke", "svc:github",
+			},
+			wantMethod:   "auth.revoke",
+			expectParams: map[string]any{"principal": "svc:github"},
+			absentParams: []string{"generation"},
+		},
+		{
+			name: "turn event with progress-probe",
+			args: []string{
+				"--socket", srv.socketPath, "turn", "event",
+				"--goal", "g1", "--turn", "turn-1", "--kind", "progress_probe",
+				"--progress-probe", `{"action_key":"a1","state_changed":false,"artifact_changed":false}`,
+			},
+			wantMethod: "turn.record_event",
+			expectParams: map[string]any{
+				"goal_id": "g1",
+				"turn_id": "turn-1",
+				"kind":    "progress_probe",
+				"progress_probe": map[string]any{
+					"action_key":       "a1",
+					"state_changed":    false,
+					"artifact_changed": false,
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			code, stdout, stderr := runCLI(tc.args, "")
+			if code != ExitOK {
+				t.Fatalf("exit code = %d, want %d (stdout=%q stderr=%q)", code, ExitOK, stdout, stderr)
+			}
+			if stderr != "" {
+				t.Fatalf("unexpected stderr: %q", stderr)
+			}
+			req := srv.lastReq(t)
+			if req.Method != tc.wantMethod {
+				t.Fatalf("method = %q, want %q", req.Method, tc.wantMethod)
+			}
+			for k, wantVal := range tc.expectParams {
+				gotVal, ok := req.Params[k]
+				if !ok {
+					t.Errorf("missing param %q in %v", k, req.Params)
+					continue
+				}
+				if !reflect.DeepEqual(gotVal, wantVal) {
+					t.Errorf("param %q = %#v, want %#v", k, gotVal, wantVal)
+				}
+			}
+			for _, k := range tc.absentParams {
+				if v, ok := req.Params[k]; ok {
+					t.Errorf("unexpected param %q = %#v", k, v)
+				}
+			}
+		})
+	}
+
+	t.Run("v04 validation errors exit 2", func(t *testing.T) {
+		bad := []struct {
+			name string
+			args []string
+		}{
+			{"auth missing subcommand", []string{"auth"}},
+			{"auth unknown subcommand", []string{"auth", "bogus"}},
+			{"auth status missing principal", []string{"auth", "status"}},
+			{"auth lease missing principal", []string{"auth", "lease"}},
+			{"auth lease negative min-validity-ms", []string{"auth", "lease", "--principal", "p1", "--min-validity-ms", "-1"}},
+			{"auth lease zero ttl-ms", []string{"auth", "lease", "--principal", "p1", "--ttl-ms", "0"}},
+			{"auth revoke missing principal", []string{"auth", "revoke"}},
+			{"auth revoke zero generation", []string{"auth", "revoke", "--principal", "p1", "--generation", "0"}},
+			{"verify list-results missing goal", []string{"verify", "list-results"}},
+			{"verify list-results zero limit", []string{"verify", "list-results", "--goal", "g1", "--limit", "0"}},
+			{"board read invalid visibility", []string{"board", "read", "--goal", "g1", "--visibility", "public"}},
+			{"board watch invalid visibility", []string{"board", "watch", "--goal", "g1", "--agent", "w1", "--visibility", "secret"}},
+			{"board snapshot invalid visibility", []string{"board", "snapshot", "--goal", "g1", "--visibility", "agent_only"}},
+			{"daemon start negative sweep-interval-ms", []string{"daemon", "start", "--sweep-interval-ms", "-5"}},
+			{"turn event invalid progress-probe json", []string{"turn", "event", "--goal", "g1", "--kind", "p", "--progress-probe", "{bad"}},
+		}
+		for _, tc := range bad {
+			t.Run(tc.name, func(t *testing.T) {
+				code, _, stderr := runCLI(tc.args, "")
+				if code != ExitUsageConn {
+					t.Fatalf("args=%v exit=%d, want %d (stderr=%q)", tc.args, code, ExitUsageConn, stderr)
+				}
+				if strings.TrimSpace(stderr) == "" {
+					t.Fatalf("expected stderr error for args=%v", tc.args)
+				}
+			})
+		}
+	})
+
+	t.Run("v04 help invocations", func(t *testing.T) {
+		for _, argv := range [][]string{
+			{"auth", "--help"},
+			{"auth", "status", "--help"},
+			{"auth", "lease", "--help"},
+			{"auth", "revoke", "--help"},
+			{"verify", "list-results", "--help"},
+			{"verify", "register-gate", "--help"},
+			{"verify", "record-result", "--help"},
+			{"verify", "decide-human", "--help"},
+		} {
+			code, stdout, stderr := runCLI(argv, "")
+			if code != ExitOK || !strings.Contains(stdout, "Usage:") {
+				t.Fatalf("help argv=%v failed: code=%d stdout=%q stderr=%q", argv, code, stdout, stderr)
+			}
 		}
 	})
 }

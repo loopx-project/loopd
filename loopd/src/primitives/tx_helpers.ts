@@ -16,7 +16,7 @@ export interface SupersedeTaskInTxParams {
   task_id: string; expected_version?: number; rewire_dependents?: boolean;
   new_task_id?: string | null; title?: string | null; payload?: Record<string, unknown> | null;
   depends_on?: readonly string[] | null; max_attempts?: number; not_before_ms?: number;
-  require_new?: boolean; release_lease?: boolean;
+  require_new?: boolean; release_lease?: boolean; role?: string; tags?: readonly string[];
 }
 export interface SupersedeTaskInTxResult { superseded: TaskRecord; replacement: TaskRecord; rewired_dependents: string[]; }
 
@@ -25,6 +25,7 @@ interface TxTaskRow {
   owner: string | null; lease_fencing_token: number | null; superseded_by: string | null;
   version: number; created_at_ms: number; updated_at_ms: number; wait_spec_json: string | null;
   attempt_count: number; max_attempts: number; not_before_ms: number; last_failure_class: FailureClass | null;
+  role: string; tags_json: string;
 }
 interface TxGoalBreakerRow {
   id: string; status: GoalStatus; spec_json: string; version: number;
@@ -197,6 +198,16 @@ function loadTaskDepsSorted(db: DatabaseSync, taskId: string): string[] {
     .map((r) => r.depends_on_id).sort(codePointCompare);
 }
 
+function parseTagsJson(raw: string | null | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string") : [];
+  } catch {
+    return [];
+  }
+}
+
 function txRowToTask(db: DatabaseSync, row: TxTaskRow): TaskRecord {
   return {
     id: row.id, goal_id: row.goal_id, title: row.title, payload: parseJsonObject(row.payload_json),
@@ -206,6 +217,7 @@ function txRowToTask(db: DatabaseSync, row: TxTaskRow): TaskRecord {
     wait_spec: parseStoredWaitSpec(row.wait_spec_json), attempt_count: row.attempt_count ?? 0,
     max_attempts: row.max_attempts ?? 3, not_before_ms: row.not_before_ms ?? 0,
     last_failure_class: row.last_failure_class ?? null,
+    role: row.role ?? "", tags: parseTagsJson(row.tags_json),
   };
 }
 
@@ -268,9 +280,11 @@ export function supersedeTaskInTx(db: DatabaseSync, params: SupersedeTaskInTxPar
   const insertDep = db.prepare("INSERT OR IGNORE INTO task_deps (task_id, depends_on_id) VALUES (?, ?)");
   if (!isLinkingExisting) {
     const newPayloadJson = canonicalJson(params.payload ?? parseJsonObject(oldRow.payload_json));
+    const newRole = params.role !== undefined ? params.role : (oldRow.role ?? "");
+    const newTagsJson = params.tags !== undefined ? canonicalJson(params.tags) : (oldRow.tags_json ?? "[]");
     db.prepare(
-      "INSERT INTO tasks (id, goal_id, title, payload_json, status, owner, lease_fencing_token, superseded_by, version, created_at_ms, updated_at_ms, wait_spec_json, attempt_count, max_attempts, not_before_ms, last_failure_class) VALUES (?, ?, ?, ?, 'pending', NULL, NULL, NULL, 1, ?, ?, NULL, 0, ?, ?, NULL)",
-    ).run(replacementId, oldRow.goal_id, requestedTitle!, newPayloadJson, now, now, maxAttempts, notBeforeMs);
+      "INSERT INTO tasks (id, goal_id, title, payload_json, status, owner, lease_fencing_token, superseded_by, version, created_at_ms, updated_at_ms, wait_spec_json, attempt_count, max_attempts, not_before_ms, last_failure_class, role, tags_json) VALUES (?, ?, ?, ?, 'pending', NULL, NULL, NULL, 1, ?, ?, NULL, 0, ?, ?, NULL, ?, ?)",
+    ).run(replacementId, oldRow.goal_id, requestedTitle!, newPayloadJson, now, now, maxAttempts, notBeforeMs, newRole, newTagsJson);
     for (const depId of newTaskDeps) insertDep.run(replacementId, depId);
   }
   if (dependents.length > 0) {

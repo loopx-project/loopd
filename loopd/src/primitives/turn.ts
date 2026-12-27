@@ -6,13 +6,16 @@ import {
   requireBoolean, requireEnum, requireNonEmptyString,
 } from "./errors.ts";
 import {
+  advanceRunawayState, isRunawayTriggered, parseProgressProbe, parseRunawayState,
+} from "./runaway.ts";
+import {
   assertFreshLedger, recordTurnProgress, releaseTurnReservations,
   type RecordTurnProgressResult,
 } from "./tx_helpers.ts";
 import {
   FAILURE_CLASSES, appendLedgerEvent, canonicalJson, checkIdempotencyReceipt,
   parseJsonObject, requireGoalExists, sha256Hex, storeIdempotencyReceipt,
-  type Clock, type FailureClass, type LedgerEventRecord, type StorageBackend,
+  type Clock, type FailureClass, type LedgerEventRecord, type RunawaySignal, type StorageBackend,
   type TurnRecord, type TurnStatus, type WatchHub, type WatchResult,
 } from "./types.ts";
 import { LedgerWatchHub, bindWatchHubToStorage } from "./watch.ts";
@@ -31,7 +34,7 @@ const MAX_WATCH_LIMIT = 1_000;
 interface TurnRow {
   id: string; goal_id: string; task_id: string | null; agent_id: string; status: TurnStatus;
   effect_id: string | null; result_json: string | null; started_at_ms: number; settled_at_ms: number | null;
-  failure_class: FailureClass | null; progress_made: number;
+  failure_class: FailureClass | null; progress_made: number; runaway_state_json: string | null;
 }
 interface LedgerRow {
   seq: number; goal_id: string; turn_id: string | null; kind: string;
@@ -110,20 +113,22 @@ export function createTurnHandlers(storage: StorageBackend, clock: Clock, watchH
       return { turn };
     },
 
-    "turn.record_event": async (params: Record<string, unknown>): Promise<{ event: LedgerEventRecord }> => {
+    "turn.record_event": async (params: Record<string, unknown>): Promise<{ event: LedgerEventRecord; runaway_signal: RunawaySignal }> => {
       const explicitGoalId = optionalString(params.goal_id, "goal_id");
       const turnId = optionalString(params.turn_id, "turn_id");
       const kind = requireNonEmptyString(params.kind, "kind");
       const payload = optionalObject(params.payload, "payload");
+      const progressProbe = parseProgressProbe(params.progress_probe);
       if (explicitGoalId === null && turnId === null) {
         throw new LoopdError("INVALID_ARGUMENT", "goal_id or turn_id must be provided", { field: "goal_id" });
       }
 
-      const event = await storage.enqueueWrite((db) => {
+      return storage.enqueueWrite((db) => {
         let resolvedGoalId = explicitGoalId;
+        let runawaySignal: RunawaySignal = { triggered: false };
         if (turnId !== null) {
-          const turn = db.prepare("SELECT id, goal_id, status, settled_at_ms FROM turns WHERE id = ?").get(turnId) as
-            | { id: string; goal_id: string; status: TurnStatus; settled_at_ms: number | null } | undefined;
+          const turn = db.prepare("SELECT id, goal_id, status, settled_at_ms, runaway_state_json FROM turns WHERE id = ?").get(turnId) as
+            | { id: string; goal_id: string; status: TurnStatus; settled_at_ms: number | null; runaway_state_json: string | null } | undefined;
           if (!turn) throw new LoopdError("NOT_FOUND", `Turn not found: ${turnId}`, { turn_id: turnId });
           if (resolvedGoalId !== null && resolvedGoalId !== turn.goal_id) {
             throw new LoopdError("INVALID_ARGUMENT", `goal_id ${resolvedGoalId} does not match turn goal_id ${turn.goal_id}`, { turn_id: turnId });
@@ -132,12 +137,17 @@ export function createTurnHandlers(storage: StorageBackend, clock: Clock, watchH
             throw new LoopdError("CONFLICT", `Cannot record event on settled turn ${turnId}`, { turn_id: turnId, status: turn.status });
           }
           resolvedGoalId = turn.goal_id;
+          if (progressProbe !== null) {
+            const state = parseRunawayState(turn.runaway_state_json);
+            runawaySignal = advanceRunawayState(state, progressProbe);
+            db.prepare("UPDATE turns SET runaway_state_json = ? WHERE id = ?").run(canonicalJson(state), turnId);
+          }
         } else {
           requireGoalExists(db, resolvedGoalId!);
         }
-        return appendLedgerEvent(db, { goal_id: resolvedGoalId!, turn_id: turnId, kind, payload, created_at_ms: clock() });
+        const event = appendLedgerEvent(db, { goal_id: resolvedGoalId!, turn_id: turnId, kind, payload, created_at_ms: clock() });
+        return { event, runaway_signal: runawaySignal };
       });
-      return { event };
     },
 
     "turn.settle": async (params: Record<string, unknown>): Promise<TurnSettleResult> => {
@@ -217,7 +227,12 @@ export function createTurnHandlers(storage: StorageBackend, clock: Clock, watchH
           }
         }
 
-        const madeProgress = explicitProgress ?? (status === "completed" || status === "handover");
+        const runawayTriggered = isRunawayTriggered(turn.runaway_state_json);
+        const madeProgress = explicitProgress !== undefined
+          ? explicitProgress
+          : runawayTriggered
+            ? false
+            : (status === "completed" || status === "handover");
         const failureClassVal = failureClass ?? null;
         const res = db
           .prepare(

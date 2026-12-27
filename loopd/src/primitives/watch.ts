@@ -1,7 +1,7 @@
 import { LoopdError } from "./errors.ts";
 import type {
-  BoardCommitNotice, BoardMessageRecord, BoardWatchParams, BoardWatchResult,
-  LedgerEventRecord, StorageBackend, WatchHub, WatchParams, WatchResult,
+  BoardCommitNotice, BoardMessageRecord, BoardVisibility, BoardVisibilityFilter,
+  BoardWatchParams, BoardWatchResult, LedgerEventRecord, StorageBackend, WatchHub, WatchParams, WatchResult,
 } from "./types.ts";
 
 export const DEFAULT_MAX_WATCHERS = 512;
@@ -14,15 +14,17 @@ interface BaseWaiter<T> {
 interface ActiveWaiter extends BaseWaiter<WatchResult> { readonly readFn: () => LedgerEventRecord[]; }
 interface ActiveBoardWaiter extends BaseWaiter<BoardWatchResult> {
   readonly goalId: string; readonly agentId: string; readonly channels: ReadonlySet<string>;
-  readonly mentionsOnly: boolean; readonly readFn: () => BoardMessageRecord[];
+  readonly mentionsOnly: boolean; readonly visibilityFilter: BoardVisibilityFilter;
+  readonly readFn: () => BoardMessageRecord[];
   readonly onWake?: () => void; readonly getHeadSeq?: () => number;
 }
 
 export function matchesBoardTarget(
-  target: { goalId: string; agentId: string; channels: ReadonlySet<string>; mentionsOnly: boolean },
-  msg: { goal_id: string; channel: string; mentions: readonly string[] },
+  target: { goalId: string; agentId: string; channels: ReadonlySet<string>; mentionsOnly: boolean; visibilityFilter?: BoardVisibilityFilter },
+  msg: { goal_id: string; channel: string; mentions: readonly string[]; visibility?: BoardVisibility },
 ): boolean {
   if (msg.goal_id !== target.goalId) return false;
+  if (target.visibilityFilter === "human" && msg.visibility !== undefined && msg.visibility !== "public") return false;
   for (const m of msg.mentions) {
     if (m === target.agentId || m === "all" || (m.startsWith("#") && (target.channels.has("*") || target.channels.has(m.slice(1))))) return true;
   }
@@ -95,8 +97,8 @@ export class LedgerWatchHub implements WatchHub {
     return new Promise<BoardWatchResult>((resolve, reject) => {
       const w: ActiveBoardWaiter = {
         goalId: params.goal_id, agentId: params.agent_id, channels: new Set(params.channels),
-        mentionsOnly: params.mentions_only, lastCheckedSeq: params.after_seq,
-        readFn, onWake, getHeadSeq, resolve, reject, timer: null, settled: false,
+        mentionsOnly: params.mentions_only, visibilityFilter: params.visibility_filter ?? "all",
+        lastCheckedSeq: params.after_seq, readFn, onWake, getHeadSeq, resolve, reject, timer: null, settled: false,
       };
       this.#boardWaiters.add(w);
       let initial: BoardMessageRecord[];
