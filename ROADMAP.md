@@ -1,5 +1,7 @@
 # loopd Roadmap
 
+**English** · [简体中文](ROADMAP.zh-CN.md)
+
 `loopd` is a single-runtime Node.js 24 + Go control-plane daemon (`AF_UNIX 0600`, single-writer SQLite WAL, zero runtime dependencies) governed by `.github/ratchet.json`. The kernel owns durable coordination state and hard execution invariants; adapters, meta-controllers, and transport bridges evolve outside `loopd/src/`.
 
 This roadmap synthesizes operational findings from long-horizon agent harnesses — LoopX's five durability/isolation lessons, Botiverse Raft v1.45, Google Antigravity `/swarm`, Tencent `agent-harness`/WorkBuddy, MiniMax Code (`arXiv:2612.13801`), Claude Code, Codex, Meta `mini-swarm` — together with live `v0.4` multi-worker dogfooding.
@@ -95,8 +97,8 @@ This roadmap synthesizes operational findings from long-horizon agent harnesses 
 | Surface | Active Ceiling / Hard Cap | Enforcement |
 | --- | --- | --- |
 | `loopd/src/` kernel | `<= 7,275` LOC (`HARD_KERNEL_CAP_LOC = 12,000`) | `max_loopd_core_loc` |
-| `README.md` | `<= 10,240 B` / `<= 200` lines | `max_readme_bytes`, `max_readme_lines` |
-| `ROADMAP.md` | `<= 16,384 B` / `<= 260` lines (dedicated monotonic gate) | `max_roadmap_bytes`, `max_roadmap_lines` |
+| `README.md` / `README.zh-CN.md` | `<= 10,240 B` / `<= 12,288 B` (`<= 200` lines each) | `max_readme_*`, `max_readme_zh_*` |
+| `ROADMAP.md` / `ROADMAP.zh-CN.md` | `<= 16,384 B` / `<= 18,432 B` (`<= 260` lines each, dedicated monotonic gate) | `max_roadmap_*`, `max_roadmap_zh_*` |
 | `AGENTS.md`, `CONTRIBUTING.md` | `< 4 KB` each | Review discipline |
 | Vector diagrams (`assets/*.svg`) | `<= 3` files, `<= 32 KiB` each (pure vector; banned elsewhere) | `allowed_svg_prefix`, `max_svg_*` |
 | Legacy `loopx/`, `docs/`, `packages/`, `man/`, Python packaging | `0` files (permanently banned) | `forbidden_dirs`, `forbidden_files` |

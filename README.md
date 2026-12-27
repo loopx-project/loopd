@@ -1,8 +1,8 @@
 # loopd
 
-Focused Unix-grade control-plane daemon, static Go UDS CLI (`loopctl`), and multi-worker harness supervisor (`loop-runner`) for durable, long-horizon agent workloads.
+**English** · [简体中文](README.zh-CN.md) · `Node.js 24` · `Go 1.26` · `SQLite WAL (Schema v4)` · `9 Namespaces / 45 RPCs` · `0 Runtime Deps` · `Apache-2.0`
 
-`Node.js 24` · `Go 1.26` · `SQLite WAL (Schema v4)` · `9 Namespaces / 45 RPCs` · `0 Runtime Deps` · `Apache-2.0`
+Focused Unix-grade control-plane daemon, static Go UDS CLI (`loopctl`), and multi-worker harness supervisor (`loop-runner`) for durable, long-horizon agent workloads.
 
 ![loopd v0.4 system architecture](assets/loopd-architecture.svg)
 
@@ -30,8 +30,7 @@ Prerequisites: Node.js `>= 24.21.0`, Go `>= 1.26` (`python3` stdlib only for `sc
 npm ci && make build
 
 # 1. Start the single-runtime control-plane daemon with built-in lease reaper
-node loopd/dist/server/daemon.js \
-  --socket /tmp/loopd.sock --db /tmp/loopd.sqlite --sweep-interval-ms 5000 &
+node loopd/dist/server/daemon.js --socket /tmp/loopd.sock --db /tmp/loopd.sqlite --sweep-interval-ms 5000 &
 
 # 2. Seed a goal and role-tagged task via static Go loopctl
 export LOOPD_SOCKET=/tmp/loopd.sock
@@ -87,14 +86,20 @@ node --no-warnings scripts/experiment_ratchet.mjs --self-test
 | 32 (`640/640`) | `69.2 ops/s` (`1,876.53 ms`) | **`7,471.3 ops/s`** (`4.00 / 5.75 ms`) | `27.9 / 32` | **`0`** | **`108.0x`** |
 | 64 (`1,280/1,280`) | `71.0 ops/s` (`4,420.40 ms`) | **`12,291.3 ops/s`** (`5.14 / 8.95 ms`) | `55.7 / 64` | **`0`** | **`173.1x`** |
 
-### Footprint & Gates (`v0.4`)
-
-| Surface | Verified Result |
-| --- | --- |
-| Core kernel & runtime | **`7,250` LOC** (`loopd/src/`), `0` runtime deps, `4` blocking CI jobs + DCO |
-| Anti-entropy ratchet | **PASS** — `<= 12k` core LOC, `<= 45k` non-eval LOC, `<= 2.2 MiB`, bounded `assets/*.svg` (`<= 3`, `<= 32 KiB`) |
+> **Footprint & Gates (`v0.4`)**: **`7,250` LOC** (`loopd/src/`), `0` runtime deps, `4` blocking CI jobs + DCO · Ratchet **PASS** (`<= 12k` core, `<= 45k` non-eval, `<= 2.2 MiB`, bounded `assets/*.svg`).
 <!-- SCOREBOARD:END -->
+
+## Roadmap (`v0.5 → v1.0`)
+
+Full milestones, exit criteria, and permanent non-goals: [ROADMAP.md](ROADMAP.md) · [简体中文路线图](ROADMAP.zh-CN.md).
+
+| Release | Key Deliverables |
+| --- | --- |
+| **`v0.5`** | External adapters (`agy`, `mcode`, `dsh`) + standalone MCP bridge, `SO_PEERCRED`/`landlock`/`seatbelt`/FD token handoff, `provider_revision` drift guard, audit vs. promotion gates in `experiment_ratchet.mjs`, live multi-worker Pareto + KV-Cache prefix gate |
+| **`v0.6`** | `Progressive + Delta` `context.project` (`< 5%` delta tax, `> 90%` KV-Cache hit), PTC read-aggregation, `FOCUS_LIMIT`/`channelUnmuteWindow`/`to_answer_list`, external `governor` (Stride, `Kendall τ_b`, offline read-only RSI), `quota.cooldown` `DeliveryTrialBreaker` + `1h → 24h` self-healing |
+| **`v0.7`** | Zero-polling `SSE` (`Last-Event-ID`) / UDS-mTLS remote worker pools, pluggable remote CAS mirror (`artifact://sha256`), `history-300` scaling stress & `perf:full` PR ABBA with `--cpu-prof` |
+| **`v1.0`** | Frozen `PROTOCOL.md` v1 wire contract, cross-version SQLite migration matrix (`v1 → vN`), black-box `loopd-conformance` suite for drop-in Go/Rust daemon parity |
 
 ## Documentation & License
 
-[PROTOCOL.md](PROTOCOL.md) · [ROADMAP.md](ROADMAP.md) (v0.5–v1.0) · [AGENTS.md](AGENTS.md) · [CONTEXT.md](CONTEXT.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [LICENSE](LICENSE) (Apache-2.0)
+[PROTOCOL.md](PROTOCOL.md) · [ROADMAP.md](ROADMAP.md) ([中文](ROADMAP.zh-CN.md)) · [AGENTS.md](AGENTS.md) · [CONTEXT.md](CONTEXT.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [LICENSE](LICENSE) (Apache-2.0)
