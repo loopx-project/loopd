@@ -37,6 +37,21 @@ EVAL_SUITE_HARD_CAPS = {
     "max_eval_suite_loc": HARD_EVAL_SUITE_CAP_LOC,
     "max_eval_suite_bytes": HARD_EVAL_SUITE_CAP_BYTES,
 }
+ALLOWED_SVG_ROOT = "assets/"
+HARD_MAX_SVG_FILES = 3
+HARD_MAX_SVG_BYTES_EACH = 32768
+SVG_HARD_CAPS = {
+    "max_svg_files": HARD_MAX_SVG_FILES,
+    "max_svg_bytes_each": HARD_MAX_SVG_BYTES_EACH,
+}
+SVG_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("<script", re.compile(r"<\s*script\b", re.IGNORECASE)),
+    ("<foreignObject", re.compile(r"<\s*foreignobject\b", re.IGNORECASE)),
+    ("data:image/", re.compile(r"data:image/", re.IGNORECASE)),
+    ("href=\"http", re.compile(r"""(?:xlink:)?href\s*=\s*['"]?\s*(?:https?:|//)""", re.IGNORECASE)),
+    ("url(http", re.compile(r"""url\(\s*['"]?\s*(?:https?:|//)""", re.IGNORECASE)),
+    ("@import", re.compile(r"@import\b", re.IGNORECASE)),
+)
 DEFAULT_KERNEL_MILESTONE = "v0.1"
 MILESTONE_RE = re.compile(r"^v(\d+)\.(\d+)$")
 MONOTONIC_KEYS = (
@@ -47,6 +62,8 @@ MONOTONIC_KEYS = (
     "max_loopd_core_loc",
     "max_eval_suite_loc",
     "max_eval_suite_bytes",
+    "max_svg_files",
+    "max_svg_bytes_each",
 )
 
 
@@ -121,14 +138,28 @@ def scan_repo(repo: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[dic
     bin_exts = {e.lower() for e in cfg["forbidden_binary_extensions"]}
     forbid_dirs = [d.strip("/") for d in cfg["forbidden_dirs"]]
     forbid_files = set(cfg["forbidden_files"])
+    svg_prefix = cfg.get("allowed_svg_prefix", "")
+    max_svg_files = int(cfg.get("max_svg_files", 0))
+    max_svg_bytes_each = int(cfg.get("max_svg_bytes_each", 0))
+    svg_prefix_valid = (
+        isinstance(svg_prefix, str)
+        and svg_prefix.startswith(ALLOWED_SVG_ROOT)
+        and svg_prefix.endswith("/")
+        and ".." not in Path(svg_prefix).parts
+    )
     svgs: list[str] = []
+    allowed_svgs: list[str] = []
+    disallowed_svgs: list[str] = []
+    svg_oversize: list[dict[str, Any]] = []
+    svg_unsafe: list[dict[str, Any]] = []
     binaries: list[dict[str, str]] = []
     dir_hits: dict[str, int] = {}
     file_hits: list[str] = []
     total_loc = total_bytes = loopd_loc = eval_suite_loc = eval_suite_bytes = 0
 
     for rel in tracked:
-        if rel.lower().endswith(".svg"):
+        is_svg = rel.lower().endswith(".svg")
+        if is_svg:
             svgs.append(rel)
         is_ext_bin = Path(rel).suffix.lower() in bin_exts
         if is_ext_bin:
@@ -140,12 +171,27 @@ def scan_repo(repo: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[dic
             file_hits.append(rel)
         full = repo / rel
         if not full.is_file() or full.is_symlink():
+            if is_svg:
+                disallowed_svgs.append(rel)
             continue
         raw = full.read_bytes()
         if raw and b"\x00" in raw:
             if not is_ext_bin:
                 binaries.append({"path": rel, "reason": "nul_byte"})
+            if is_svg:
+                disallowed_svgs.append(rel)
             continue
+        if is_svg:
+            if max_svg_files > 0 and svg_prefix_valid and rel.startswith(svg_prefix):
+                allowed_svgs.append(rel)
+                if len(raw) > max_svg_bytes_each:
+                    svg_oversize.append({"path": rel, "bytes": len(raw), "max": max_svg_bytes_each})
+                svg_text = raw.decode("utf-8", errors="replace")
+                for pat_name, pat in SVG_FORBIDDEN_PATTERNS:
+                    if pat.search(svg_text):
+                        svg_unsafe.append({"path": rel, "pattern": pat_name})
+            else:
+                disallowed_svgs.append(rel)
         if not is_ext_bin:
             lines = count_lines(raw)
             if rel.startswith(EVAL_SUITE_PREFIXES):
@@ -166,9 +212,31 @@ def scan_repo(repo: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[dic
     if binaries:
         violations.append({"check": "binary_files", "count": len(binaries), "sample": binaries[:10],
                            "message": f"found {len(binaries)} tracked binary file(s)"})
-    if svgs:
-        violations.append({"check": "svg_files", "count": len(svgs), "sample": svgs[:10],
-                           "message": f"found {len(svgs)} tracked .svg file(s)"})
+    if max_svg_files < 0 or max_svg_files > HARD_MAX_SVG_FILES:
+        violations.append({"check": "svg_hard_cap", "key": "max_svg_files", "ceiling": max_svg_files,
+                           "hard_cap": HARD_MAX_SVG_FILES,
+                           "message": f"max_svg_files ({max_svg_files}) outside 0..{HARD_MAX_SVG_FILES}"})
+    if max_svg_bytes_each < 0 or max_svg_bytes_each > HARD_MAX_SVG_BYTES_EACH:
+        violations.append({"check": "svg_hard_cap", "key": "max_svg_bytes_each", "ceiling": max_svg_bytes_each,
+                           "hard_cap": HARD_MAX_SVG_BYTES_EACH,
+                           "message": f"max_svg_bytes_each ({max_svg_bytes_each}) outside 0..{HARD_MAX_SVG_BYTES_EACH}"})
+    if max_svg_files > 0 and not svg_prefix_valid:
+        violations.append({"check": "svg_allowlist_prefix", "value": svg_prefix,
+                           "message": f"invalid allowed_svg_prefix '{svg_prefix}': must live under '{ALLOWED_SVG_ROOT}'"})
+    if disallowed_svgs:
+        reason = f"outside '{svg_prefix}'" if (max_svg_files > 0 and svg_prefix_valid) else "disallowed by ratchet policy"
+        violations.append({"check": "svg_files", "count": len(disallowed_svgs), "sample": disallowed_svgs[:10],
+                           "message": f"found {len(disallowed_svgs)} tracked .svg file(s) ({reason})"})
+    if len(allowed_svgs) > max_svg_files:
+        violations.append({"check": "svg_file_ceiling", "actual": len(allowed_svgs), "max": max_svg_files,
+                           "sample": allowed_svgs[:10],
+                           "message": f"allowed .svg file count {len(allowed_svgs)} exceeds max_svg_files ({max_svg_files})"})
+    if svg_oversize:
+        violations.append({"check": "svg_bytes_ceiling", "count": len(svg_oversize), "sample": svg_oversize[:10],
+                           "message": f"found {len(svg_oversize)} .svg file(s) exceeding {max_svg_bytes_each} B"})
+    if svg_unsafe:
+        violations.append({"check": "svg_unsafe_content", "count": len(svg_unsafe), "sample": svg_unsafe[:10],
+                           "message": f"found {len(svg_unsafe)} forbidden pattern(s) in tracked .svg file(s)"})
     for d, cnt in sorted(dir_hits.items()):
         violations.append({"check": "forbidden_dir", "path": d, "count": cnt,
                            "message": f"forbidden Non-Goal/legacy dir '{d}' has {cnt} tracked file(s)"})
@@ -230,6 +298,7 @@ def scan_repo(repo: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[dic
         "tracked_files": len(tracked), "total_loc": total_loc, "total_bytes": total_bytes,
         "eval_suite_loc": eval_suite_loc, "eval_suite_bytes": eval_suite_bytes,
         "loopd_core_loc": loopd_loc, "binary_files": len(binaries), "svg_files": len(svgs),
+        "allowed_svg_files": len(allowed_svgs), "disallowed_svg_files": len(disallowed_svgs),
         "forbidden_dir_files": sum(dir_hits.values()), "forbidden_files": len(file_hits),
         "loopd_file_lock_hits": len(lock_hits), "loopd_locale_compare_hits": len(locale_hits),
         "eval_suite_file_lock_hits": len(eval_lock_hits), "eval_suite_locale_compare_hits": len(eval_locale_hits),
@@ -262,6 +331,11 @@ def check_base_ref(repo: Path, cfg_rel: str, cfg: dict[str, Any], base_ref: str,
                     violations.append({"check": "eval_suite_hard_cap", "key": k, "current": int(cfg[k]),
                                        "hard_cap": EVAL_SUITE_HARD_CAPS[k],
                                        "message": f"refusing newly introduced {k}={cfg[k]} exceeding hard cap ({EVAL_SUITE_HARD_CAPS[k]})"})
+            elif k in SVG_HARD_CAPS and k in cfg:
+                if int(cfg[k]) > SVG_HARD_CAPS[k]:
+                    violations.append({"check": "svg_hard_cap", "key": k, "current": int(cfg[k]),
+                                       "hard_cap": SVG_HARD_CAPS[k],
+                                       "message": f"refusing newly introduced {k}={cfg[k]} exceeding hard cap ({SVG_HARD_CAPS[k]})"})
             continue
         if k not in cfg:
             violations.append({"check": "ratchet_monotonicity", "key": k, "base": int(base_cfg[k]), "current": None,
@@ -342,6 +416,8 @@ def main(argv: list[str] | None = None) -> int:
         "hard_total_cap_bytes": HARD_TOTAL_CAP_BYTES,
         "hard_eval_suite_cap_loc": HARD_EVAL_SUITE_CAP_LOC,
         "hard_eval_suite_cap_bytes": HARD_EVAL_SUITE_CAP_BYTES,
+        "hard_max_svg_files": HARD_MAX_SVG_FILES,
+        "hard_max_svg_bytes_each": HARD_MAX_SVG_BYTES_EACH,
         "metrics": metrics, "ceilings": {k: int(cfg[k]) for k in MONOTONIC_KEYS if k in cfg},
         "ceiling_updates": ceiling_updates, "violation_count": len(violations), "violations": violations,
     }

@@ -1,0 +1,271 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 460" width="1280" height="460" font-family="-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Helvetica, Arial, sans-serif">
+  <style>
+    .bg { fill: #FFFFFF; }
+    .rule { stroke: #E5E7EB; stroke-width: 1; }
+    .stage { fill: #FFFFFF; stroke: #D1D5DB; stroke-width: 1.25; }
+    .stage-div { stroke: #F3F4F6; stroke-width: 1; }
+    .title { fill: #111827; font-size: 20px; font-weight: 800; letter-spacing: -0.2px; }
+    .sub { fill: #6B7280; font-size: 12.2px; }
+    .pill-top { fill: #F9FAFB; stroke: #E5E7EB; stroke-width: 1; }
+    .pill-top-t { fill: #374151; font-size: 11.5px; font-weight: 600; }
+
+    .st-title { fill: #111827; font-size: 12.3px; font-weight: 800; }
+
+    .step-b { fill: #2563EB; }
+    .step-i { fill: #4F46E5; }
+    .step-t { fill: #0F766E; }
+    .step-p { fill: #7C3AED; }
+    .step-g { fill: #059669; }
+    .step-r { fill: #DC2626; }
+    .step-a { fill: #D97706; }
+    .step-n { fill: #FFFFFF; font-size: 11.2px; font-weight: 800; }
+
+    .box-b { fill: #F5F9FF; stroke: #2563EB; stroke-width: 1.25; }
+    .box-i { fill: #F5F7FF; stroke: #4F46E5; stroke-width: 1.25; }
+    .box-t { fill: #F0FDFA; stroke: #0F766E; stroke-width: 1.25; }
+    .box-p { fill: #F7F5FF; stroke: #7C3AED; stroke-width: 1.25; }
+    .box-g { fill: #F2FDF7; stroke: #059669; stroke-width: 1.25; }
+    .box-n { fill: #F9FAFB; stroke: #D1D5DB; stroke-width: 1.15; }
+    .box-r-d { fill: #FEF2F2; stroke: #DC2626; stroke-width: 1.3; stroke-dasharray: 4 3; }
+    .box-a-d { fill: #FFFDF5; stroke: #D97706; stroke-width: 1.3; stroke-dasharray: 4 3; }
+    .box-p-d { fill: #F7F5FF; stroke: #7C3AED; stroke-width: 1.3; stroke-dasharray: 4 3; }
+
+    .goal-box { fill: #111827; stroke: #111827; stroke-width: 1.2; }
+    .goal-t { fill: #FFFFFF; font-size: 11.5px; font-weight: 700; }
+
+    .bt { fill: #111827; font-size: 11.4px; font-weight: 700; }
+    .bt-mono { fill: #111827; font-size: 11px; font-weight: 700; font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .bs { fill: #4B5563; font-size: 10.6px; }
+    .bm { fill: #374151; font-size: 10px; font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+    .br-t { fill: #B91C1C; font-size: 11.5px; font-weight: 700; }
+    .ba-t { fill: #B45309; font-size: 11.5px; font-weight: 700; }
+    .bp-t { fill: #6D28D9; font-size: 11.5px; font-weight: 700; }
+
+    .wire-b { fill: none; stroke: #2563EB; stroke-width: 1.5; }
+    .wire-t { fill: none; stroke: #0F766E; stroke-width: 1.5; }
+    .wire-p { fill: none; stroke: #7C3AED; stroke-width: 1.5; }
+    .wire-g { fill: none; stroke: #059669; stroke-width: 1.5; }
+    .wire-r-d { fill: none; stroke: #DC2626; stroke-width: 1.35; stroke-dasharray: 4 3; }
+    .wire-a-d { fill: none; stroke: #D97706; stroke-width: 1.35; stroke-dasharray: 4 3; }
+    .wire-p-d { fill: none; stroke: #7C3AED; stroke-width: 1.35; stroke-dasharray: 4 3; }
+
+    .lbl-b { fill: #1D4ED8; font-size: 10.5px; font-weight: 700; paint-order: stroke; stroke: #FFFFFF; stroke-width: 4px; stroke-linejoin: round; }
+    .lbl-t { fill: #0F766E; font-size: 10.5px; font-weight: 700; paint-order: stroke; stroke: #FFFFFF; stroke-width: 4px; stroke-linejoin: round; }
+    .lbl-p { fill: #6D28D9; font-size: 10.5px; font-weight: 700; paint-order: stroke; stroke: #FFFFFF; stroke-width: 4px; stroke-linejoin: round; }
+    .lbl-g { fill: #047857; font-size: 10.5px; font-weight: 700; paint-order: stroke; stroke: #FFFFFF; stroke-width: 4px; stroke-linejoin: round; }
+    .lbl-r { fill: #B91C1C; font-size: 10.6px; font-weight: 700; paint-order: stroke; stroke: #FFFFFF; stroke-width: 4.5px; stroke-linejoin: round; }
+    .lbl-a { fill: #B45309; font-size: 10.6px; font-weight: 700; paint-order: stroke; stroke: #FFFFFF; stroke-width: 4.5px; stroke-linejoin: round; }
+
+    .foot-bar { fill: #F9FAFB; stroke: #E5E7EB; stroke-width: 1.1; }
+    .foot-t { fill: #374151; font-size: 11px; font-weight: 600; }
+    .foot-hi { fill: #111827; font-weight: 700; }
+  </style>
+
+  <defs>
+    <marker id="ab" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#2563EB" /></marker>
+    <marker id="at" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#0F766E" /></marker>
+    <marker id="ap" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#7C3AED" /></marker>
+    <marker id="ag" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#059669" /></marker>
+    <marker id="ar" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#DC2626" /></marker>
+    <marker id="aa" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#D97706" /></marker>
+  </defs>
+
+  <rect x="0" y="0" width="1280" height="460" class="bg" />
+
+  <!-- Header -->
+  <text x="24" y="31" class="title">loopd v0.4 — Multi-Worker Execution, Crash Recovery &amp; Independent Review</text>
+  <text x="24" y="51" class="sub">Deterministic lifecycle from role-routed parallel worktrees to fail-closed verification, auto-reclaim, and runaway escalation</text>
+  <rect x="976" y="16" width="280" height="28" rx="6" class="pill-top" />
+  <text x="1116" y="34" text-anchor="middle" class="pill-top-t">5 Delivery Stages · 2 Fault-Recovery Loops</text>
+  <line x1="24" y1="64" x2="1256" y2="64" class="rule" />
+
+  <!-- ==================== STAGE 1: DAG & BUDGET RESERVE ==================== -->
+  <g id="stage-1">
+    <rect x="24" y="78" width="212" height="196" rx="10" class="stage" />
+    <rect x="36" y="78" width="188" height="3.5" rx="1.75" fill="#2563EB" />
+    <circle cx="44" cy="100" r="10.5" class="step-b" />
+    <text x="44" y="104" text-anchor="middle" class="step-n">1</text>
+    <text x="61" y="104" class="st-title">DAG &amp; Budget Reserve</text>
+    <line x1="24" y1="118" x2="236" y2="118" class="stage-div" />
+
+    <rect x="34" y="128" width="192" height="42" rx="6" class="box-b" />
+    <text x="44" y="145" class="bt-mono">goal.create / task.add</text>
+    <text x="44" y="161" class="bs">Acyclic DAG · role &amp; tags</text>
+
+    <rect x="34" y="178" width="192" height="40" rx="6" class="box-b" />
+    <text x="44" y="195" class="bt-mono">budget.admit</text>
+    <text x="44" y="211" class="bs">Atomic reserved_units hold</text>
+
+    <rect x="34" y="226" width="192" height="38" rx="6" class="box-n" />
+    <text x="44" y="242" class="bt-mono">lease.acquire</text>
+    <text x="44" y="257" class="bm">fencing_token++ issued</text>
+  </g>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="236" y1="176" x2="264" y2="176" class="wire-b" marker-end="url(#ab)" />
+  <text x="250" y="166" text-anchor="middle" class="lbl-b">claim</text>
+
+  <!-- ==================== STAGE 2: ROLE-ROUTED PARALLEL BUILDERS ==================== -->
+  <g id="stage-2">
+    <rect x="266" y="78" width="254" height="196" rx="10" class="stage" />
+    <rect x="278" y="78" width="230" height="3.5" rx="1.75" fill="#4F46E5" />
+    <circle cx="286" cy="100" r="10.5" class="step-i" />
+    <text x="286" y="104" text-anchor="middle" class="step-n">2</text>
+    <text x="303" y="104" class="st-title">Parallel Isolated Builders</text>
+    <line x1="266" y1="118" x2="520" y2="118" class="stage-div" />
+
+    <rect x="276" y="128" width="234" height="46" rx="6" class="box-i" />
+    <text x="286" y="145" class="bt">Worker-1 (--role-filter builder)</text>
+    <text x="286" y="162" class="bm">worktree-1 · codex/claude · -pgid</text>
+
+    <rect x="276" y="180" width="234" height="46" rx="6" class="box-i" />
+    <text x="286" y="197" class="bt">Worker-2 (--tag-filter backend)</text>
+    <text x="286" y="214" class="bm">worktree-2 · board.post @mention</text>
+
+    <rect x="276" y="232" width="234" height="32" rx="6" class="box-n" />
+    <text x="393" y="252" text-anchor="middle" class="bm">turn.settle (effect_id CAS + spend)</text>
+  </g>
+
+  <!-- Arrow 2 -> 3 -->
+  <line x1="520" y1="176" x2="550" y2="176" class="wire-t" marker-end="url(#at)" />
+  <text x="535" y="166" text-anchor="middle" class="lbl-t">push</text>
+
+  <!-- ==================== STAGE 3: DURABLE BRANCH & EVIDENCE BUNDLE ==================== -->
+  <g id="stage-3">
+    <rect x="552" y="78" width="214" height="196" rx="10" class="stage" />
+    <rect x="564" y="78" width="190" height="3.5" rx="1.75" fill="#0F766E" />
+    <circle cx="572" cy="100" r="10.5" class="step-t" />
+    <text x="572" y="104" text-anchor="middle" class="step-n">3</text>
+    <text x="589" y="104" class="st-title">Branch &amp; Evidence</text>
+    <line x1="552" y1="118" x2="766" y2="118" class="stage-div" />
+
+    <rect x="562" y="128" width="194" height="42" rx="6" class="box-t" />
+    <text x="572" y="145" class="bt-mono">loopd-work/&lt;task&gt;</text>
+    <text x="572" y="161" class="bs">Preserved local git branch</text>
+
+    <rect x="562" y="178" width="194" height="42" rx="6" class="box-t" />
+    <text x="572" y="195" class="bt-mono">artifact://sha256/…</text>
+    <text x="572" y="211" class="bs">Immutable diff &amp; test bundle</text>
+
+    <rect x="562" y="228" width="194" height="36" rx="6" class="box-n" />
+    <text x="572" y="243" class="bt-mono">task.complete</text>
+    <text x="572" y="257" class="bm">binds commit subject_sha</text>
+  </g>
+
+  <!-- Arrow 3 -> 4 -->
+  <line x1="766" y1="176" x2="796" y2="176" class="wire-p" marker-end="url(#ap)" />
+  <text x="781" y="166" text-anchor="middle" class="lbl-p">gate</text>
+
+  <!-- ==================== STAGE 4: INDEPENDENT REVIEWER GATE ==================== -->
+  <g id="stage-4">
+    <rect x="798" y="78" width="228" height="196" rx="10" class="stage" />
+    <rect x="810" y="78" width="204" height="3.5" rx="1.75" fill="#7C3AED" />
+    <circle cx="818" cy="100" r="10.5" class="step-p" />
+    <text x="818" y="104" text-anchor="middle" class="step-n">4</text>
+    <text x="835" y="104" class="st-title">Independent Reviewer</text>
+    <line x1="798" y1="118" x2="1026" y2="118" class="stage-div" />
+
+    <rect x="808" y="128" width="208" height="42" rx="6" class="box-p" />
+    <text x="818" y="145" class="bt-mono">--mode reviewer</text>
+    <text x="818" y="161" class="bs">Distinct reviewer agent ID</text>
+
+    <rect x="808" y="178" width="208" height="44" rx="6" class="box-p" />
+    <text x="818" y="195" class="bt-mono">SELF_REVIEW_FORBIDDEN</text>
+    <text x="818" y="212" class="bm">expected_subject_sha match</text>
+
+    <rect x="808" y="228" width="208" height="36" rx="6" class="box-n" />
+    <text x="818" y="243" class="bt-mono">verify.record_result</text>
+    <text x="818" y="257" class="bs">pass / fail + artifact digest</text>
+  </g>
+
+  <!-- Arrow 4 -> 5 -->
+  <line x1="1026" y1="176" x2="1056" y2="176" class="wire-g" marker-end="url(#ag)" />
+  <text x="1041" y="166" text-anchor="middle" class="lbl-g">pass</text>
+
+  <!-- ==================== STAGE 5: HUMAN GATE & FAIL-CLOSED COMPLETION ==================== -->
+  <g id="stage-5">
+    <rect x="1058" y="78" width="198" height="196" rx="10" class="stage" />
+    <rect x="1070" y="78" width="174" height="3.5" rx="1.75" fill="#059669" />
+    <circle cx="1078" cy="100" r="10.5" class="step-g" />
+    <text x="1078" y="104" text-anchor="middle" class="step-n">5</text>
+    <text x="1095" y="104" class="st-title">Human Gate &amp; Done</text>
+    <line x1="1058" y1="118" x2="1256" y2="118" class="stage-div" />
+
+    <rect x="1068" y="128" width="178" height="42" rx="6" class="box-g" />
+    <text x="1078" y="145" class="bt-mono">verify.decide_human</text>
+    <text x="1078" y="161" class="bs">approve · redirect · reject</text>
+
+    <rect x="1068" y="178" width="178" height="38" rx="6" class="box-g" />
+    <text x="1078" y="195" class="bt-mono">verify.evaluate</text>
+    <text x="1078" y="210" class="bs">All required gates fresh</text>
+
+    <rect x="1068" y="226" width="178" height="38" rx="7" class="goal-box" />
+    <text x="1157" y="249" text-anchor="middle" class="goal-t">★ Fail-Closed Completed</text>
+  </g>
+
+  <!-- ==================== FAULT LOOP A: SIGKILL CRASH -> SWEEP_EXPIRED -> REQUEUE ==================== -->
+  <g id="fault-crash">
+    <!-- Drop from Stage 2 (Builder crash) -->
+    <line x1="418" y1="274" x2="418" y2="332" class="wire-r-d" marker-end="url(#ar)" />
+    <text x="418" y="307" text-anchor="middle" class="lbl-r">SIGKILL / Crash</text>
+
+    <!-- F1-A: Built-in sweep_expired -->
+    <rect x="336" y="336" width="280" height="74" rx="8" class="box-r-d" />
+    <circle cx="354" cy="355" r="9" class="step-r" />
+    <text x="354" y="359" text-anchor="middle" class="step-n">A</text>
+    <text x="370" y="359" class="br-t">Built-in lease.sweep_expired</text>
+    <text x="348" y="378" class="bs">3s auto-reclaim (--sweep-interval-ms)</text>
+    <text x="348" y="396" class="bm">turn → outcome_unknown · old token stale</text>
+
+    <!-- Arrow right-to-left -->
+    <line x1="336" y1="373" x2="310" y2="373" class="wire-a-d" marker-end="url(#aa)" />
+
+    <!-- F1-B: Atomic Backoff Requeue -->
+    <rect x="24" y="336" width="282" height="74" rx="8" class="box-a-d" />
+    <text x="38" y="357" class="ba-t">Atomic Backoff Requeue</text>
+    <text x="38" y="376" class="bs">Budget hold refunded · task requeued</text>
+    <text x="38" y="395" class="bm">Fresh fencing_token++ stops split-brain</text>
+
+    <!-- Return arrow up into Stage 1 -->
+    <line x1="130" y1="336" x2="130" y2="278" class="wire-a-d" marker-end="url(#aa)" />
+    <text x="130" y="307" text-anchor="middle" class="lbl-a">reclaim &amp; retry</text>
+  </g>
+
+  <!-- ==================== FAULT LOOP B: RUNAWAYGUARD / MAX_HOPS -> WAITING_HUMAN ==================== -->
+  <g id="fault-runaway">
+    <!-- Drop from Stage 2 right -> RunawayGuard -->
+    <path d="M 498 274 L 498 300 L 748 300 L 748 332" class="wire-a-d" marker-end="url(#aa)" />
+    <text x="626" y="295" text-anchor="middle" class="lbl-a">6-signal loop / max_hops</text>
+
+    <!-- Drop from Stage 4 -> Review Reject -->
+    <line x1="912" y1="274" x2="912" y2="332" class="wire-r-d" marker-end="url(#ar)" />
+    <text x="912" y="307" text-anchor="middle" class="lbl-r">fail / stale SHA</text>
+
+    <!-- F2-A: RunawayGuard & Circuit Breaker -->
+    <rect x="646" y="336" width="318" height="74" rx="8" class="box-a-d" />
+    <circle cx="664" cy="355" r="9" class="step-a" />
+    <text x="664" y="359" text-anchor="middle" class="step-n">B</text>
+    <text x="680" y="359" class="ba-t">RunawayGuard &amp; Circuit Breaker</text>
+    <text x="658" y="378" class="bs">6-signal detector · board max_hops cap</text>
+    <text x="658" y="396" class="bm">Trips max_no_progress_turns · halts burn</text>
+
+    <!-- Arrow left-to-right -->
+    <line x1="964" y1="373" x2="992" y2="373" class="wire-p-d" marker-end="url(#ap)" />
+
+    <!-- F2-B: waiting_human -->
+    <rect x="996" y="336" width="260" height="74" rx="8" class="box-p-d" />
+    <text x="1010" y="357" class="bp-t">Escalate → waiting_human</text>
+    <text x="1010" y="376" class="bs">Preserves branches &amp; failure evidence</text>
+    <text x="1010" y="395" class="bm">Resumes on human approve / redirect</text>
+
+    <!-- Return arrow up into Stage 5 -->
+    <line x1="1157" y1="336" x2="1157" y2="278" class="wire-p-d" marker-end="url(#ap)" />
+    <text x="1157" y="307" text-anchor="middle" class="lbl-p">human unblock</text>
+  </g>
+
+  <!-- ==================== FOOTER INVARIANT STRIP ==================== -->
+  <rect x="24" y="424" width="1232" height="24" rx="6" class="foot-bar" />
+  <text x="640" y="440" text-anchor="middle" class="foot-t">
+    Hard Execution Invariants: <tspan class="foot-hi">-pgid</tspan> Zero Orphans · <tspan class="foot-hi">fencing_token++</tspan> Anti-Split-Brain · <tspan class="foot-hi">SELF_REVIEW_FORBIDDEN</tspan> · <tspan class="foot-hi">artifact://sha256</tspan> Evidence
+  </text>
+</svg>

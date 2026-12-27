@@ -18,6 +18,7 @@ This document records the execution plan and anti-entropy boundaries for `loopd`
 | `README.md` | `<= 10,240 B` (`<= 200` lines) | `max_readme_bytes`, `max_readme_lines` |
 | `AGENTS.md`, `CONTRIBUTING.md` | `< 4 KB` each | Review discipline |
 | Legacy `loopx/`, `docs/`, `packages/`, `man/`, Python packaging | `0` files (permanently banned) | `forbidden_dirs` & `forbidden_files` |
+| Vector diagrams (`assets/*.svg`) | `<= 3` files, `<= 32 KiB` each (pure vector; banned elsewhere) | `allowed_svg_prefix`, `max_svg_*` |
 | Total tracked repo bytes (non-eval) | **`<= 1,800,000` B (`HARD_TOTAL_CAP_BYTES = 2,306,867 B` / `2.2 MiB`)** | `max_total_bytes` ratchet |
 | Total repository LOC (non-eval) | **`<= 38,000` LOC (`HARD_TOTAL_CAP_LOC = 45,000`)** | `max_total_loc` ratchet |
 | Eval suites (`tests/long_horizon/`, `benchmarks/`) | `<= 1,649` LOC / `<= 114,478` B (`5,000` LOC / `256 KiB` cap) | `max_eval_suite_*` ratchet |
