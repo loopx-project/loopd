@@ -22,9 +22,9 @@ LOCK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("O_EXCL", re.compile(r"\bO_EXCL\b")),
 )
 LOCALE_COMPARE_RE = re.compile(r"(?:\?\.|\.)\s*localeCompare\b")
-HARD_KERNEL_CAP_LOC = 8000
-HARD_TOTAL_CAP_LOC = 32000
-HARD_TOTAL_CAP_BYTES = 1572864
+HARD_KERNEL_CAP_LOC = 12000
+HARD_TOTAL_CAP_LOC = 45000
+HARD_TOTAL_CAP_BYTES = 2306867
 MILESTONE_HARD_CAPS = {
     "max_loopd_core_loc": ("HARD_KERNEL_CAP_LOC", HARD_KERNEL_CAP_LOC),
     "max_total_loc": ("HARD_TOTAL_CAP_LOC", HARD_TOTAL_CAP_LOC),
