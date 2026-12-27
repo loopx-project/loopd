@@ -97,4 +97,4 @@ node --no-warnings scripts/experiment_ratchet.mjs --self-test
 
 ## Documentation & License
 
-[PROTOCOL.md](PROTOCOL.md) · [ROADMAP.md](ROADMAP.md) · [AGENTS.md](AGENTS.md) · [CONTEXT.md](CONTEXT.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [LICENSE](LICENSE) (Apache-2.0)
+[PROTOCOL.md](PROTOCOL.md) · [ROADMAP.md](ROADMAP.md) (v0.5–v1.0) · [AGENTS.md](AGENTS.md) · [CONTEXT.md](CONTEXT.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [LICENSE](LICENSE) (Apache-2.0)
