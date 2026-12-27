@@ -13,9 +13,11 @@ import (
 )
 
 type Task struct {
-	ID, Title, Status string
-	GoalID            string `json:"goal_id"`
-	Payload           M
+	ID, Title, Status, Role string
+	GoalID                  string   `json:"goal_id"`
+	Tags                    []string `json:"tags"`
+	AttemptCount            int      `json:"attempt_count"`
+	Payload                 M
 }
 type Outcome struct {
 	Status, FailureClass, Reason, Output, Stderr string

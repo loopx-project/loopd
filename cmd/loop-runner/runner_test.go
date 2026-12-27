@@ -113,6 +113,8 @@ func TestHappyPathLifecycle(t *testing.T) {
 			return M{"admitted": true, "requested_units": params["units"]}, nil
 		case "turn.begin":
 			return M{"turn": M{"id": params["id"], "status": "running"}}, nil
+		case "turn.record_event":
+			return M{"event": M{"seq": 1}, "runaway_signal": M{"triggered": false}}, nil
 		case "budget.spend", "turn.settle", "task.complete", "lease.release":
 			return M{"ok": true}, nil
 		default:
@@ -140,7 +142,7 @@ func TestHappyPathLifecycle(t *testing.T) {
 	calls := ms.Calls()
 	wantOrder := []string{
 		"goal.get", "task.list", "lease.acquire", "task.claim",
-		"budget.admit", "turn.begin", "budget.spend", "turn.settle",
+		"budget.admit", "turn.begin", "turn.record_event", "budget.spend", "turn.settle",
 		"task.complete", "lease.release",
 	}
 	if len(calls) != len(wantOrder) {
@@ -152,7 +154,17 @@ func TestHappyPathLifecycle(t *testing.T) {
 		}
 	}
 
-	admitP, beginP, spendP, settleP, compP := calls[4].Params, calls[5].Params, calls[6].Params, calls[7].Params, calls[8].Params
+	admitP, beginP, probeP, spendP, settleP, compP := calls[4].Params, calls[5].Params, calls[6].Params, calls[7].Params, calls[8].Params, calls[9].Params
+	if probeP["kind"] != "progress_probe" {
+		t.Fatalf("unexpected turn.record_event kind: %#v", probeP)
+	}
+	pp, _ := probeP["progress_probe"].(map[string]any)
+	if pp == nil || pp["action_key"] == "" || pp["result_key"] == "" {
+		t.Fatalf("missing progress_probe hashes: %#v", probeP)
+	}
+	if _, hasErrFam := pp["error_family"]; hasErrFam {
+		t.Fatalf("unexpected error_family on completed task: %#v", pp)
+	}
 	if admitP["reserve"] != true || admitP["units"].(float64) != 5 {
 		t.Fatalf("unexpected budget.admit params: %#v", admitP)
 	}
@@ -339,7 +351,7 @@ func TestHandoverPath(t *testing.T) {
 			return M{"tasks": []M{{"id": "t-ho", "goal_id": "g1", "title": "Huge prompt", "payload": M{"cmd": `echo "Error: maximum context length exceeded" >&2; exit 1`}, "status": "pending"}}}, nil
 		case "lease.acquire":
 			return M{"lease": M{"resource_key": params["resource_key"], "owner": params["owner"], "fencing_token": 3}}, nil
-		case "task.claim", "turn.begin", "turn.settle", "task.requeue", "lease.release":
+		case "task.claim", "turn.begin", "turn.record_event", "turn.settle", "task.requeue", "lease.release":
 			return M{"turn": M{"id": params["id"]}}, nil
 		default:
 			return nil, &RPCError{Code: "METHOD_NOT_FOUND", Message: method}
@@ -354,15 +366,15 @@ func TestHandoverPath(t *testing.T) {
 		t.Fatalf("Run failed: %v", err)
 	}
 	calls := ms.Calls()
-	want := []string{"goal.get", "task.list", "lease.acquire", "task.claim", "turn.begin", "turn.settle", "task.requeue", "lease.release"}
+	want := []string{"goal.get", "task.list", "lease.acquire", "task.claim", "turn.begin", "turn.record_event", "turn.settle", "task.requeue", "lease.release"}
 	if strings.Join(methodNames(calls), ",") != strings.Join(want, ",") {
 		t.Fatalf("got calls %v, want %v", methodNames(calls), want)
 	}
-	if calls[5].Params["status"] != "handover" || calls[5].Params["progress"] != true {
-		t.Fatalf("unexpected handover settle: %#v", calls[5].Params)
+	if calls[6].Params["status"] != "handover" || calls[6].Params["progress"] != true {
+		t.Fatalf("unexpected handover settle: %#v", calls[6].Params)
 	}
-	if calls[6].Params["handover"] != true || calls[6].Params["reason"] != "context_handover" {
-		t.Fatalf("unexpected task.requeue: %#v", calls[6].Params)
+	if calls[7].Params["handover"] != true || calls[7].Params["reason"] != "context_handover" {
+		t.Fatalf("unexpected task.requeue: %#v", calls[7].Params)
 	}
 }
 
