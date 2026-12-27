@@ -212,7 +212,7 @@ export function formatFrontierSummary(state, maxBytes = MAX_FRONTIER_BYTES) {
 
   const render = (kLimit, dLimit) => {
     const keptSlice = keptSorted.slice(0, kLimit);
-    const deadSlice = (state.dead_ends ?? []).slice(-dLimit);
+    const deadSlice = dLimit > 0 ? (state.dead_ends ?? []).slice(-dLimit) : [];
     const keptStr =
       keptSlice.length === 0
         ? "none"
@@ -220,7 +220,7 @@ export function formatFrontierSummary(state, maxBytes = MAX_FRONTIER_BYTES) {
     const deadOmitted = Math.max(0, (state.dead_ends ?? []).length - deadSlice.length);
     const deadStr =
       deadSlice.length === 0
-        ? "none"
+        ? (deadOmitted > 0 ? `+${deadOmitted}old` : "none")
         : (deadOmitted > 0 ? `+${deadOmitted}old; ` : "") +
           deadSlice
             .map((d) => `r${d.round}:${d.reason}${d.score !== null && d.score !== undefined ? `@${fmtNum(d.score)}` : ""}`)
@@ -615,7 +615,7 @@ export async function runExperimentRatchet(opts) {
       roundRecords.push(rec);
 
       if (client && goalId) {
-        if (candSha && gateId) {
+        if (candSha && gateId && reason !== "no_change") {
           await client.callOk("verify.record_result", {
             gate_id: gateId,
             goal_id: goalId,
@@ -720,6 +720,7 @@ export async function runSelfTest() {
     //   r2: 110 valid=true  -> REVERT (metric_regression)
     //   r3: 999 valid=false -> REVERT (verify_failed, fail-closed!)
     //   r4: 142 valid=true  -> KEEP (on top of r1, verified with ABBA)
+    //   r5: no-op           -> REVERT (no_change; must NOT clobber r4's verify.record_result!)
     const armScript = path.join(tmpDir, "arm.mjs");
     writeFileSync(
       armScript,
@@ -732,7 +733,9 @@ export async function runSelfTest() {
         "  3: { metric: 999, valid: false },",
         "  4: { metric: 142, valid: true },",
         "};",
-        'writeFileSync("candidate.json", JSON.stringify({ round: r, ...plan[r] }, null, 2) + "\\n");',
+        "if (plan[r]) {",
+        '  writeFileSync("candidate.json", JSON.stringify({ round: r, ...plan[r] }, null, 2) + "\\n");',
+        "}",
       ].join("\n"),
     );
 
@@ -748,7 +751,7 @@ export async function runSelfTest() {
       verifyCmd,
       benchCmd,
       candidateCmd: `${process.execPath} ${armScript}`,
-      rounds: 4,
+      rounds: 5,
       samples: 3,
       abba: true,
       minDelta: 1,
@@ -768,13 +771,14 @@ export async function runSelfTest() {
         [2, "REVERT", "metric_regression"],
         [3, "REVERT", "verify_failed"],
         [4, "KEEP", "improved_abba"],
+        [5, "REVERT", "no_change"],
       ],
     );
     assert.equal(result.best_score, 142);
     assert.equal(result.kept.length, 2);
-    assert.equal(result.dead_ends.length, 2);
+    assert.equal(result.dead_ends.length, 3);
 
-    // Promoted branch must point to round 4 SHA, whose parent is round 1 SHA (r2 & r3 never leaked!).
+    // Promoted branch must point to round 4 SHA, whose parent is round 1 SHA (r2, r3 & r5 never leaked!).
     const r1Sha = result.rounds[0].subject_sha;
     const r4Sha = result.rounds[3].subject_sha;
     assert.equal(result.best_sha, r4Sha);
@@ -788,11 +792,11 @@ export async function runSelfTest() {
       .filter((l) => l.startsWith("worktree "));
     assert.equal(wtList.length, 1, `leaked worktrees: ${wtList.join(", ")}`);
 
-    // Verify UDS board.post (< 1 KB) and verify.record_result (exact subject_sha & passed).
+    // Verify UDS board.post (< 1 KB) and verify.record_result (exact subject_sha & no_change does NOT clobber best_sha).
     const posts = mock.calls.filter((c) => c.method === "board.post");
     const records = mock.calls.filter((c) => c.method === "verify.record_result");
-    assert.equal(posts.length, 4);
-    assert.equal(records.length, 4);
+    assert.equal(posts.length, 5);
+    assert.equal(records.length, 4, "no_change round must not emit verify.record_result clobbering best_sha");
     for (const p of posts) {
       const body = p.params.body;
       const bytes = Buffer.byteLength(body, "utf8");
@@ -802,9 +806,10 @@ export async function runSelfTest() {
       assert.ok(body.includes("Top-K Kept Commits:"));
       assert.ok(body.includes("Ruled-Out Dead Ends:"));
     }
+    const evaluatedRounds = result.rounds.filter((r) => r.reason !== "no_change");
     assert.deepEqual(
       records.map((r) => [r.params.passed, r.params.subject_sha]),
-      result.rounds.map((r) => [r.decision === "KEEP", r.subject_sha]),
+      evaluatedRounds.map((r) => [r.decision === "KEEP", r.subject_sha]),
     );
 
     // 2. Test lower-is-better direction (higher_is_better: false).
@@ -863,12 +868,37 @@ export async function runSelfTest() {
     assert.ok(compactBytes < 1024, `stress frontier summary ${compactBytes} B >= 1024 B`);
     assert.ok(!compact.includes("\uFFFD"), "UTF-8 replacement char found in truncated Frontier Summary");
 
+    // 4. Regression test for dLim = 0 (oversized latest dead end must omit all dead ends as +Nold without re-injecting old ones).
+    const dLimZeroSummary = formatFrontierSummary({
+      baseline_sha: "1".repeat(40),
+      baseline_score: 100,
+      higher_is_better: true,
+      best_sha: "2".repeat(40),
+      best_score: 120,
+      promote_branch: "exp/best-so-far",
+      round: 4,
+      rounds: 4,
+      top_k: 3,
+      kept: [{ round: 1, sha: "2".repeat(40), score: 120, delta: 20 }],
+      dead_ends: [
+        { round: 2, sha: "aaaaaaaa", reason: "old_dead_end_1", score: 90, delta: -30 },
+        { round: 3, sha: "bbbbbbbb", reason: "old_dead_end_2", score: 80, delta: -40 },
+        { round: 4, sha: "cccccccc", reason: "x".repeat(900), score: 70, delta: -50 },
+      ],
+    });
+    const dLimZeroBytes = Buffer.byteLength(dLimZeroSummary, "utf8");
+    assert.ok(dLimZeroBytes < 1024, `dLim=0 frontier summary ${dLimZeroBytes} B >= 1024 B`);
+    assert.ok(dLimZeroSummary.includes("Ruled-Out Dead Ends: +3old"), `expected +3old summary, got:\n${dLimZeroSummary}`);
+    assert.ok(!dLimZeroSummary.includes("old_dead_end_1"), "dLim=0 leaked old_dead_end_1");
+    assert.ok(!dLimZeroSummary.includes("old_dead_end_2"), "dLim=0 leaked old_dead_end_2");
+
     return {
       passed: true,
       rounds_checked: result.rounds.length,
       best_score: result.best_score,
       frontier_bytes: result.frontier_bytes,
       stress_frontier_bytes: compactBytes,
+      dlim_zero_bytes: dLimZeroBytes,
       board_posts: posts.length,
       verify_records: records.length,
     };
