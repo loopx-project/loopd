@@ -19,7 +19,7 @@ function makeTempDir(prefix = "loopd-storage-test-"): string {
 }
 
 describe("loopd/storage WAL Group Commit Engine", () => {
-  it("activates SQLite WAL + required PRAGMAs and initializes all 14 primitive tables", async () => {
+  it("activates SQLite WAL + required PRAGMAs and initializes all 15 primitive tables", async () => {
     const dir = makeTempDir();
     const dbPath = join(dir, "nested", "loopd.sqlite");
     const engine = new WalEngine(dbPath, { readPoolSize: 4 });
@@ -108,6 +108,8 @@ describe("loopd/storage WAL Group Commit Engine", () => {
           "max_attempts",
           "not_before_ms",
           "last_failure_class",
+          "role",
+          "tags_json",
         ],
         task_deps: ["task_id", "depends_on_id"],
         leases: [
@@ -129,6 +131,7 @@ describe("loopd/storage WAL Group Commit Engine", () => {
           "settled_at_ms",
           "failure_class",
           "progress_made",
+          "runaway_state_json",
         ],
         ledger_events: [
           "seq",
@@ -178,6 +181,7 @@ describe("loopd/storage WAL Group Commit Engine", () => {
           "created_at_ms",
           "kind",
           "task_id",
+          "require_independent_reviewer",
         ],
         verifier_results: [
           "id",
@@ -191,6 +195,8 @@ describe("loopd/storage WAL Group Commit Engine", () => {
           "actor",
           "note",
           "effect_id",
+          "subject_sha",
+          "artifact_refs_json",
         ],
         idempotency_receipts: [
           "effect_id",
@@ -223,6 +229,15 @@ describe("loopd/storage WAL Group Commit Engine", () => {
           "body",
           "effect_id",
           "created_at_ms",
+        ],
+        auth_leases: [
+          "principal",
+          "generation",
+          "status",
+          "scopes_json",
+          "lease_token_sha256",
+          "expires_at_ms",
+          "updated_at_ms",
         ],
       };
 
@@ -591,14 +606,17 @@ describe("loopd/storage WAL Group Commit Engine", () => {
         db.prepare(
           "INSERT INTO board_messages (goal_id, channel, sender, mentions_json, kind, refs_json, artifacts_json, visibility, body, effect_id, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         ).run("g1", "main", "agent-a", '["all"]', "update", "[]", "[]", "public", "hello", "eff-msg-1", now);
-        return "all-14-tables";
+        db.prepare(
+          "INSERT INTO auth_leases (principal, generation, status, scopes_json, lease_token_sha256, expires_at_ms, updated_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        ).run("agent-a", 1, "active", '["read"]', sha256Hex("tok-1"), now + 60_000, now);
+        return "all-15-tables";
       }),
     ];
 
     // Close immediately without awaiting timer; close() must flush and checkpoint cleanly.
     await Promise.all([engine1.close(), engine1.close()]);
     const results = await Promise.all(pendingWrites);
-    assert.deepEqual(results, ["all-14-tables"]);
+    assert.deepEqual(results, ["all-15-tables"]);
     assert.equal(engine1.isClosed, true);
 
     // Closed engine rejects new writes and throws on reads.

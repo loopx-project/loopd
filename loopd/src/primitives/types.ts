@@ -54,6 +54,52 @@ export type BoardMessageKind = "brief" | "update" | "review" | "blocker" | "hand
 export const BOARD_MESSAGE_KINDS: readonly BoardMessageKind[] = ["brief", "update", "review", "blocker", "handoff", "done", "decision"] as const;
 export type BoardVisibility = "public" | "agent_only" | "quiet_for_people";
 export const BOARD_VISIBILITIES: readonly BoardVisibility[] = ["public", "agent_only", "quiet_for_people"] as const;
+export type BoardVisibilityFilter = "all" | "human" | "agent";
+export const BOARD_VISIBILITY_FILTERS: readonly BoardVisibilityFilter[] = ["all", "human", "agent"] as const;
+
+export type RunawaySignalKind =
+  | "exact_action_repeat" | "exact_result_repeat" | "same_error_family"
+  | "abab_action_cycle" | "polling_repeat" | "unchanged_progress_repeat";
+
+export interface ProgressProbe {
+  action_key?: string;
+  result_key?: string;
+  error_family?: string;
+  polling?: boolean;
+  cursor?: number;
+  state_changed?: boolean;
+  artifact_changed?: boolean;
+}
+
+export interface RunawaySignal {
+  triggered: boolean;
+  kind?: RunawaySignalKind;
+  streak?: number;
+}
+
+export type AuthLeaseStatus = "active" | "revoked" | "expired" | "none";
+
+export interface AuthStatusResult {
+  principal: string;
+  status: AuthLeaseStatus;
+  generation: number;
+  expires_at_ms: number | null;
+  scopes: string[];
+}
+
+export interface AuthLeaseResult {
+  principal: string;
+  lease_token: string;
+  generation: number;
+  expires_at_ms: number;
+  scopes: string[];
+}
+
+export interface AuthRevokeResult {
+  principal: string;
+  revoked: true;
+  generation: number;
+}
 
 export type BudgetReservationStatus = "active" | "settled" | "released";
 
@@ -82,6 +128,8 @@ export interface TaskRecord {
   max_attempts?: number;
   not_before_ms?: number;
   last_failure_class?: FailureClass | null;
+  role?: string;
+  tags?: string[];
 }
 
 export interface LeaseRecord {
@@ -126,6 +174,7 @@ export interface VerifierGateRecord {
   spec: Record<string, unknown>; created_at_ms: number;
   kind?: GateKind;
   task_id?: string | null;
+  require_independent_reviewer?: boolean;
 }
 
 export interface VerifierResultRecord {
@@ -135,6 +184,8 @@ export interface VerifierResultRecord {
   actor?: string | null;
   note?: string | null;
   effect_id?: string | null;
+  subject_sha?: string | null;
+  artifact_refs?: string[];
 }
 
 export interface VerifierGateEvaluation {
@@ -142,11 +193,14 @@ export interface VerifierGateEvaluation {
   latest_result_id: string | null; latest_passed: boolean | null; latest_recorded_at_ms: number | null;
   kind?: GateKind;
   task_id?: string | null;
+  require_independent_reviewer?: boolean;
+  latest_subject_sha?: string | null;
+  stale?: boolean;
 }
 
 export interface VerifierEvaluationRecord {
   goal_id: string; passed: boolean; required_total: number; required_passed: number;
-  missing_gates: string[]; failed_gates: string[]; gates: VerifierGateEvaluation[];
+  missing_gates: string[]; failed_gates: string[]; stale_gates?: string[]; gates: VerifierGateEvaluation[];
 }
 
 export interface BoardMemberRecord {
@@ -161,10 +215,12 @@ export interface BoardMessageRecord {
 }
 export interface BoardCommitNotice {
   type: "board.posted"; seq: number; goal_id: string; channel: string; sender: string; mentions: readonly string[];
+  visibility?: BoardVisibility;
 }
 export interface BoardWatchParams {
   goal_id: string; agent_id: string; channels: readonly string[]; after_seq: number;
   mentions_only: boolean; timeout_ms: number; limit: number;
+  visibility_filter?: BoardVisibilityFilter;
 }
 export interface BoardWatchResult { messages: BoardMessageRecord[]; head_seq: number; timed_out: boolean; }
 export interface WatchParams { goal_id?: string | null; after_seq: number; timeout_ms: number; kinds?: readonly string[]; limit: number; }

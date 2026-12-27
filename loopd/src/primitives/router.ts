@@ -1,3 +1,4 @@
+import { createAuthHandlers } from "./auth.ts";
 import { createBoardHandlers } from "./board.ts";
 import { createBudgetHandlers } from "./budget.ts";
 import { LoopdError, toLoopdError } from "./errors.ts";
@@ -27,8 +28,9 @@ export const PRIMITIVE_METHODS = [
   "lease.acquire", "lease.renew", "lease.release", "lease.sweep_expired",
   "turn.begin", "turn.record_event", "turn.settle", "turn.recover", "turn.ledger", "turn.watch",
   "budget.configure", "budget.admit", "budget.spend", "budget.void", "budget.release", "budget.status",
-  "verify.register_gate", "verify.record_result", "verify.decide_human", "verify.evaluate",
+  "verify.register_gate", "verify.record_result", "verify.decide_human", "verify.list_results", "verify.evaluate",
   "board.register", "board.post", "board.read", "board.watch", "board.snapshot",
+  "auth.status", "auth.lease", "auth.revoke",
 ] as const;
 
 export type PrimitiveMethodName = (typeof PRIMITIVE_METHODS)[number];
@@ -54,6 +56,7 @@ export function createPrimitivesRouter(
       ...createBudgetHandlers(storage, clock),
       ...createVerifyHandlers(storage, clock),
       ...createBoardHandlers(storage, clock, watchHub),
+      ...createAuthHandlers(storage, clock),
     }),
   );
   const methodList: readonly string[] = Object.freeze([...PRIMITIVE_METHODS]);

@@ -1,7 +1,12 @@
+export {
+  DEFAULT_AUTH_LEASE_TTL_MS, MAX_AUTH_LEASE_TTL_MS, MAX_AUTH_MIN_VALIDITY_MS,
+  createAuthHandlers,
+} from "./auth.ts";
 export { createBoardHandlers } from "./board.ts";
 export { createBudgetHandlers, type BudgetSpendResult } from "./budget.ts";
 export {
-  LoopdError, isLoopdError, optionalEnum, requireEnum, toLoopdError,
+  ARTIFACT_URI_RE, LoopdError, isLoopdError, normalizeStringList, optionalEnum,
+  optionalTrimmedString, requireEnum, toLoopdError, validateArtifactRefs,
   type LoopdErrorCode, type SerializedLoopdError,
 } from "./errors.ts";
 export { GOAL_STATUSES, GOAL_TRANSITIONS, createGoalHandlers } from "./goal.ts";
@@ -10,6 +15,11 @@ export {
   PRIMITIVE_METHODS, createPrimitivesRouter,
   type PrimitiveMethodName, type PrimitivesRouterOptions, type RpcHandler, type RpcRouter,
 } from "./router.ts";
+export {
+  advanceRunawayState, createRunawayState, isRunawayTriggered,
+  parseProgressProbe, parseRunawayState,
+  type RunawayState,
+} from "./runaway.ts";
 export { TASK_STATUSES, assertNoCycle, createTaskHandlers } from "./task.ts";
 export { createTurnHandlers, type TurnSettleResult } from "./turn.ts";
 export {
@@ -19,17 +29,19 @@ export {
   type SupersedeTaskInTxParams, type SupersedeTaskInTxResult,
 } from "./tx_helpers.ts";
 export {
-  BOARD_MEMBER_STATES, BOARD_MESSAGE_KINDS, BOARD_VISIBILITIES,
+  BOARD_MEMBER_STATES, BOARD_MESSAGE_KINDS, BOARD_VISIBILITIES, BOARD_VISIBILITY_FILTERS,
   CIRCUIT_BREAKER_ACTIONS, FAILURE_CLASSES, GATE_KINDS, HUMAN_DECISIONS,
   appendLedgerEvent, canonicalJson, checkIdempotencyReceipt, codePointCompare,
   parseJsonObject, requireGoalExists, sha256Hex, storeIdempotencyReceipt,
+  type AuthLeaseResult, type AuthLeaseStatus, type AuthRevokeResult, type AuthStatusResult,
   type BoardCommitNotice, type BoardMemberRecord, type BoardMemberState,
-  type BoardMessageKind, type BoardMessageRecord, type BoardVisibility,
+  type BoardMessageKind, type BoardMessageRecord, type BoardVisibility, type BoardVisibilityFilter,
   type BoardWatchParams, type BoardWatchResult,
   type BudgetEntryRecord, type BudgetReservation, type BudgetReservationRecord,
   type BudgetReservationStatus, type BudgetStatusRecord, type CircuitBreakerAction,
   type Clock, type FailureClass, type GateKind, type GoalRecord, type GoalStatus,
-  type HumanDecision, type LeaseRecord, type LedgerEventRecord, type StorageBackend,
+  type HumanDecision, type LeaseRecord, type LedgerEventRecord, type ProgressProbe,
+  type RunawaySignal, type RunawaySignalKind, type StorageBackend,
   type TaskRecord, type TaskStatus, type TurnRecord, type TurnStatus,
   type VerifierEvaluationRecord, type VerifierGateEvaluation, type VerifierGateRecord,
   type VerifierResultRecord, type WaitSpec, type WatchHub, type WatchParams, type WatchResult,

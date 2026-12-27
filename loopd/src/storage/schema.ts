@@ -1,12 +1,12 @@
 import type { DatabaseSync } from "node:sqlite";
 
-export const SCHEMA_VERSION = 3 as const;
+export const SCHEMA_VERSION = 4 as const;
 
 export const SCHEMA_TABLES = [
   "goals", "tasks", "task_deps", "leases", "turns", "ledger_events",
   "budgets", "budget_entries", "budget_reservations",
   "verifier_gates", "verifier_results", "idempotency_receipts",
-  "board_members", "board_messages",
+  "board_members", "board_messages", "auth_leases",
 ] as const;
 
 export type SchemaTableName = (typeof SCHEMA_TABLES)[number];
@@ -42,6 +42,18 @@ CREATE TABLE IF NOT EXISTS board_messages (
 );
 `;
 
+const AUTH_LEASES_DDL = `
+CREATE TABLE IF NOT EXISTS auth_leases (
+  principal TEXT PRIMARY KEY,
+  generation INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'active',
+  scopes_json TEXT NOT NULL DEFAULT '[]',
+  lease_token_sha256 TEXT,
+  expires_at_ms INTEGER,
+  updated_at_ms INTEGER NOT NULL
+);
+`;
+
 const SCHEMA_TABLES_DDL = `
 CREATE TABLE IF NOT EXISTS goals (
   id TEXT PRIMARY KEY,
@@ -72,7 +84,9 @@ CREATE TABLE IF NOT EXISTS tasks (
   attempt_count INTEGER NOT NULL DEFAULT 0,
   max_attempts INTEGER NOT NULL DEFAULT 3,
   not_before_ms INTEGER NOT NULL DEFAULT 0,
-  last_failure_class TEXT
+  last_failure_class TEXT,
+  role TEXT NOT NULL DEFAULT '',
+  tags_json TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE TABLE IF NOT EXISTS task_deps (
@@ -100,7 +114,8 @@ CREATE TABLE IF NOT EXISTS turns (
   started_at_ms INTEGER NOT NULL,
   settled_at_ms INTEGER,
   failure_class TEXT,
-  progress_made INTEGER NOT NULL DEFAULT 1
+  progress_made INTEGER NOT NULL DEFAULT 1,
+  runaway_state_json TEXT
 );
 
 CREATE TABLE IF NOT EXISTS ledger_events (
@@ -143,7 +158,8 @@ CREATE TABLE IF NOT EXISTS verifier_gates (
   spec_json TEXT NOT NULL DEFAULT '{}',
   created_at_ms INTEGER NOT NULL,
   kind TEXT NOT NULL DEFAULT 'automated',
-  task_id TEXT
+  task_id TEXT,
+  require_independent_reviewer INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS verifier_results (
@@ -157,7 +173,9 @@ CREATE TABLE IF NOT EXISTS verifier_results (
   decision TEXT,
   actor TEXT,
   note TEXT,
-  effect_id TEXT
+  effect_id TEXT,
+  subject_sha TEXT,
+  artifact_refs_json TEXT NOT NULL DEFAULT '[]'
 );
 
 CREATE TABLE IF NOT EXISTS idempotency_receipts (
@@ -166,7 +184,7 @@ CREATE TABLE IF NOT EXISTS idempotency_receipts (
   response_json TEXT NOT NULL,
   created_at_ms INTEGER NOT NULL
 );
-${BOARD_TABLES_DDL}`;
+${BOARD_TABLES_DDL}${AUTH_LEASES_DDL}`;
 
 const V2_INDEXES_DDL = `
 CREATE UNIQUE INDEX IF NOT EXISTS idx_verifier_results_effect_id ON verifier_results (effect_id) WHERE effect_id IS NOT NULL;
@@ -181,6 +199,11 @@ CREATE INDEX IF NOT EXISTS idx_board_messages_goal_channel_seq ON board_messages
 CREATE INDEX IF NOT EXISTS idx_board_messages_goal_seq ON board_messages (goal_id, seq);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_board_messages_effect_id ON board_messages (effect_id) WHERE effect_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_board_members_goal_state ON board_members (goal_id, state);
+`;
+
+const V4_INDEXES_DDL = `
+CREATE INDEX IF NOT EXISTS idx_tasks_goal_role ON tasks (goal_id, role);
+CREATE INDEX IF NOT EXISTS idx_auth_leases_status_expires ON auth_leases (status, expires_at_ms);
 `;
 
 const SCHEMA_INDEXES_DDL = `
@@ -199,7 +222,7 @@ CREATE INDEX IF NOT EXISTS idx_budget_entries_replan ON budget_entries (replan_i
 CREATE INDEX IF NOT EXISTS idx_verifier_gates_goal ON verifier_gates (goal_id, required);
 CREATE INDEX IF NOT EXISTS idx_verifier_results_gate_created ON verifier_results (gate_id, created_at_ms DESC);
 CREATE INDEX IF NOT EXISTS idx_verifier_results_goal_created ON verifier_results (goal_id, created_at_ms DESC);
-${V2_INDEXES_DDL}${V3_INDEXES_DDL}`;
+${V2_INDEXES_DDL}${V3_INDEXES_DDL}${V4_INDEXES_DDL}`;
 
 export const SCHEMA_DDL = `${SCHEMA_TABLES_DDL}${SCHEMA_INDEXES_DDL}`;
 
@@ -215,27 +238,34 @@ const V2_COLUMN_MIGRATIONS: ReadonlyArray<readonly [string, ReadonlyArray<readon
     ["max_attempts", "ALTER TABLE tasks ADD COLUMN max_attempts INTEGER NOT NULL DEFAULT 3"],
     ["not_before_ms", "ALTER TABLE tasks ADD COLUMN not_before_ms INTEGER NOT NULL DEFAULT 0"],
     ["last_failure_class", "ALTER TABLE tasks ADD COLUMN last_failure_class TEXT"],
+    ["role", "ALTER TABLE tasks ADD COLUMN role TEXT NOT NULL DEFAULT ''"],
+    ["tags_json", "ALTER TABLE tasks ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'"],
   ]],
   ["turns", [
     ["failure_class", "ALTER TABLE turns ADD COLUMN failure_class TEXT"],
     ["progress_made", "ALTER TABLE turns ADD COLUMN progress_made INTEGER NOT NULL DEFAULT 1"],
+    ["runaway_state_json", "ALTER TABLE turns ADD COLUMN runaway_state_json TEXT"],
   ]],
   ["verifier_gates", [
     ["kind", "ALTER TABLE verifier_gates ADD COLUMN kind TEXT NOT NULL DEFAULT 'automated'"],
     ["task_id", "ALTER TABLE verifier_gates ADD COLUMN task_id TEXT"],
+    ["require_independent_reviewer", "ALTER TABLE verifier_gates ADD COLUMN require_independent_reviewer INTEGER NOT NULL DEFAULT 0"],
   ]],
   ["verifier_results", [
     ["decision", "ALTER TABLE verifier_results ADD COLUMN decision TEXT"],
     ["actor", "ALTER TABLE verifier_results ADD COLUMN actor TEXT"],
     ["note", "ALTER TABLE verifier_results ADD COLUMN note TEXT"],
     ["effect_id", "ALTER TABLE verifier_results ADD COLUMN effect_id TEXT"],
+    ["subject_sha", "ALTER TABLE verifier_results ADD COLUMN subject_sha TEXT"],
+    ["artifact_refs_json", "ALTER TABLE verifier_results ADD COLUMN artifact_refs_json TEXT NOT NULL DEFAULT '[]'"],
   ]],
 ];
 
-/** Idempotently upgrades a v0.1/v0.2 database in-place to Schema v3 without data loss. */
+/** Idempotently upgrades a v0.1/v0.2/v0.3 database in-place to Schema v4 without data loss. */
 export function migrateSchema(db: DatabaseSync): void {
   db.exec(BUDGET_RESERVATIONS_DDL);
   db.exec(BOARD_TABLES_DDL);
+  db.exec(AUTH_LEASES_DDL);
   for (const [table, columns] of V2_COLUMN_MIGRATIONS) {
     const infoRows = db.prepare(`PRAGMA table_info(${table})`).all() as unknown as Array<{ name: string }>;
     if (infoRows.length === 0) continue;
@@ -249,9 +279,10 @@ export function migrateSchema(db: DatabaseSync): void {
   }
   db.exec(V2_INDEXES_DDL);
   db.exec(V3_INDEXES_DDL);
+  db.exec(V4_INDEXES_DDL);
 }
 
-/** Idempotently initializes all 14 tables, v1/v2->v3 migrations, and secondary indexes. */
+/** Idempotently initializes all 15 tables, v1/v2/v3->v4 migrations, and secondary indexes. */
 export function initSchema(db: DatabaseSync): void {
   db.exec(SCHEMA_TABLES_DDL);
   migrateSchema(db);

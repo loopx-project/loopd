@@ -140,9 +140,9 @@ function makeMemoryV2Db(): DatabaseSync {
   return db;
 }
 
-test("schema v3: lossless idempotent upgrade from v0.1 DB matches fresh v3 schema", async () => {
-  assert.equal(SCHEMA_VERSION, 3);
-  assert.equal(SCHEMA_TABLES.length, 14);
+test("schema v4: lossless idempotent upgrade from v0.1 DB matches fresh v4 schema", async () => {
+  assert.equal(SCHEMA_VERSION, 4);
+  assert.equal(SCHEMA_TABLES.length, 15);
 
   const dir = makeTempDir();
   const dbPath = path.join(dir, "v1_upgrade.sqlite");
@@ -580,12 +580,12 @@ test("LedgerWatchHub: zero missed wakeups, MAX(seq) gating, 512 capacity cap, ti
   assert.equal(hub2.activeCount, 0);
 });
 
-test("UdsServer & daemon: health exposes schema_version=3 and onShuttingDown aborts parked watchers immediately", async () => {
+test("UdsServer & daemon: health exposes schema_version=4 and onShuttingDown aborts parked watchers immediately", async () => {
   const dir = makeTempDir();
   const socketPath = path.join(dir, "loopd.sock");
   const dbPath = path.join(dir, "loopd.sqlite");
   try {
-    // 1. Live daemon health check exposes schema_version: 3 and protocol_version: "v1".
+    // 1. Live daemon health check exposes schema_version: 4 and protocol_version: "v1".
     const daemon = await startDaemon({
       socketPath,
       dbPath,
@@ -596,12 +596,13 @@ test("UdsServer & daemon: health exposes schema_version=3 and onShuttingDown abo
       help: false,
     });
     try {
-      const healthResp = await callUdsRpc({ socketPath, method: "system.health", id: "h-v3" });
+      const healthResp = await callUdsRpc({ socketPath, method: "system.health", id: "h-v4" });
       assert.equal(healthResp.ok, true);
       if (healthResp.ok) {
         const res = healthResp.result as Record<string, unknown>;
         assert.equal(res["protocol_version"], PROTOCOL_VERSION);
-        assert.equal(res["schema_version"], 3);
+        assert.equal(res["schema_version"], 4);
+        assert.equal(res["sweep_interval_ms"], 5000);
       }
 
       // Live WalEngine -> watchHub commit notification end-to-end.

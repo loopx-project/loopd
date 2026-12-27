@@ -135,3 +135,52 @@ export function optionalEnum<T extends string>(
 ): T | undefined {
   return value === undefined || value === null ? undefined : requireEnum(value, field, allowed);
 }
+
+export const ARTIFACT_URI_RE = /^artifact:\/\/sha256\/[0-9a-f]{64}(?:\/[A-Za-z0-9._-]+)?$/;
+
+/** Validates optional string array and enforces strict artifact://sha256/<64hex>[/<name>] URIs when prefixed with artifact://. */
+export function validateArtifactRefs(value: unknown, field: string): string[] {
+  const items = optionalStringArray(value, field);
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i]!;
+    if (item.startsWith("artifact://") && !ARTIFACT_URI_RE.test(item)) {
+      throw new LoopdError(
+        "INVALID_ARGUMENT",
+        `${field}[${i}] must match ^artifact://sha256/[0-9a-f]{64}(?:/[A-Za-z0-9._-]+)?$`,
+        { field, index: i, value: item },
+      );
+    }
+  }
+  return items;
+}
+
+/** Normalizes an optional string to trimmed value, treating null/undefined/blank as empty string. */
+export function optionalTrimmedString(value: unknown, field: string): string {
+  if (value === undefined || value === null) return "";
+  if (typeof value !== "string") {
+    throw new LoopdError("INVALID_ARGUMENT", `${field} must be a string`, { field });
+  }
+  return value.trim();
+}
+
+/** Normalizes an optional string array into unique trimmed non-empty strings. */
+export function normalizeStringList(value: unknown, field: string): string[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) {
+    throw new LoopdError("INVALID_ARGUMENT", `${field} must be an array of strings`, { field });
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (let i = 0; i < value.length; i++) {
+    const raw = value[i];
+    if (typeof raw !== "string") {
+      throw new LoopdError("INVALID_ARGUMENT", `${field}[${i}] must be a string`, { field, index: i });
+    }
+    const trimmed = raw.trim();
+    if (trimmed.length > 0 && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
