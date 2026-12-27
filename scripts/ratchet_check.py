@@ -44,12 +44,15 @@ SVG_HARD_CAPS = {
     "max_svg_files": HARD_MAX_SVG_FILES,
     "max_svg_bytes_each": HARD_MAX_SVG_BYTES_EACH,
 }
-HARD_MAX_ROADMAP_BYTES = 16384
-HARD_MAX_ROADMAP_LINES = 260
-ROADMAP_HARD_CAPS = {
-    "max_roadmap_bytes": HARD_MAX_ROADMAP_BYTES,
-    "max_roadmap_lines": HARD_MAX_ROADMAP_LINES,
-}
+HARD_MAX_ROADMAP_BYTES, HARD_MAX_ROADMAP_LINES = 16384, 260
+HARD_MAX_README_ZH_BYTES, HARD_MAX_README_ZH_LINES = 12288, 200
+HARD_MAX_ROADMAP_ZH_BYTES, HARD_MAX_ROADMAP_ZH_LINES = 18432, 260
+BOUNDED_DOCS = (
+    ("ROADMAP.md", "roadmap", "max_roadmap_bytes", "max_roadmap_lines", HARD_MAX_ROADMAP_BYTES, HARD_MAX_ROADMAP_LINES),
+    ("README.zh-CN.md", "readme_zh", "max_readme_zh_bytes", "max_readme_zh_lines", HARD_MAX_README_ZH_BYTES, HARD_MAX_README_ZH_LINES),
+    ("ROADMAP.zh-CN.md", "roadmap_zh", "max_roadmap_zh_bytes", "max_roadmap_zh_lines", HARD_MAX_ROADMAP_ZH_BYTES, HARD_MAX_ROADMAP_ZH_LINES),
+)
+DOC_HARD_CAPS = {k: (tag, cap) for _, tag, bk, lk, hb, hl in BOUNDED_DOCS for k, cap in ((bk, hb), (lk, hl))}
 SVG_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("<script", re.compile(r"<\s*script\b", re.IGNORECASE)),
     ("<foreignObject", re.compile(r"<\s*foreignobject\b", re.IGNORECASE)),
@@ -61,17 +64,10 @@ SVG_FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 DEFAULT_KERNEL_MILESTONE = "v0.1"
 MILESTONE_RE = re.compile(r"^v(\d+)\.(\d+)$")
 MONOTONIC_KEYS = (
-    "max_readme_bytes",
-    "max_readme_lines",
-    "max_roadmap_bytes",
-    "max_roadmap_lines",
-    "max_total_loc",
-    "max_total_bytes",
-    "max_loopd_core_loc",
-    "max_eval_suite_loc",
-    "max_eval_suite_bytes",
-    "max_svg_files",
-    "max_svg_bytes_each",
+    "max_readme_bytes", "max_readme_lines", "max_readme_zh_bytes", "max_readme_zh_lines",
+    "max_roadmap_bytes", "max_roadmap_lines", "max_roadmap_zh_bytes", "max_roadmap_zh_lines",
+    "max_total_loc", "max_total_bytes", "max_loopd_core_loc",
+    "max_eval_suite_loc", "max_eval_suite_bytes", "max_svg_files", "max_svg_bytes_each",
 )
 
 
@@ -129,10 +125,15 @@ def check_readme(repo: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[
     return check_doc_budget(repo, "README.md", "readme", cfg, "max_readme_bytes", "max_readme_lines")
 
 
-def check_roadmap(repo: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    if "max_roadmap_bytes" not in cfg and "max_roadmap_lines" not in cfg:
-        return {}, []
-    return check_doc_budget(repo, "ROADMAP.md", "roadmap", cfg, "max_roadmap_bytes", "max_roadmap_lines", ROADMAP_HARD_CAPS)
+def check_bounded_docs(repo: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    metrics: dict[str, Any] = {}
+    violations: list[dict[str, Any]] = []
+    for fn, tag, bk, lk, hb, hl in BOUNDED_DOCS:
+        if bk in cfg or lk in cfg:
+            dm, dv = check_doc_budget(repo, fn, tag, cfg, bk, lk, {bk: hb, lk: hl})
+            metrics.update(dm)
+            violations.extend(dv)
+    return metrics, violations
 
 
 def scan_code_hygiene(repo: Path, pathspecs: tuple[str, ...]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
@@ -182,11 +183,10 @@ def scan_repo(repo: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[dic
     binaries: list[dict[str, str]] = []
     dir_hits: dict[str, int] = {}
     file_hits: list[str] = []
-    roadmap_bounded = (
-        "max_roadmap_bytes" in cfg and "max_roadmap_lines" in cfg
-        and 0 < int(cfg["max_roadmap_bytes"]) <= HARD_MAX_ROADMAP_BYTES
-        and 0 < int(cfg["max_roadmap_lines"]) <= HARD_MAX_ROADMAP_LINES
-    )
+    bounded_doc_paths = {
+        fn for fn, _, bk, lk, hb, hl in BOUNDED_DOCS
+        if bk in cfg and lk in cfg and 0 < int(cfg[bk]) <= hb and 0 < int(cfg[lk]) <= hl
+    }
     total_loc = total_bytes = loopd_loc = eval_suite_loc = eval_suite_bytes = 0
 
     for rel in tracked:
@@ -226,7 +226,7 @@ def scan_repo(repo: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[dic
                 disallowed_svgs.append(rel)
         if not is_ext_bin:
             lines = count_lines(raw)
-            if rel == "ROADMAP.md" and roadmap_bounded:
+            if rel in bounded_doc_paths:
                 continue
             if rel.startswith(EVAL_SUITE_PREFIXES):
                 eval_suite_bytes += len(raw)
@@ -370,11 +370,11 @@ def check_base_ref(repo: Path, cfg_rel: str, cfg: dict[str, Any], base_ref: str,
                     violations.append({"check": "svg_hard_cap", "key": k, "current": int(cfg[k]),
                                        "hard_cap": SVG_HARD_CAPS[k],
                                        "message": f"refusing newly introduced {k}={cfg[k]} exceeding hard cap ({SVG_HARD_CAPS[k]})"})
-            elif k in ROADMAP_HARD_CAPS and k in cfg:
-                if int(cfg[k]) <= 0 or int(cfg[k]) > ROADMAP_HARD_CAPS[k]:
-                    violations.append({"check": "roadmap_hard_cap", "key": k, "current": int(cfg[k]),
-                                       "hard_cap": ROADMAP_HARD_CAPS[k],
-                                       "message": f"refusing newly introduced {k}={cfg[k]} outside 1..{ROADMAP_HARD_CAPS[k]}"})
+            elif k in DOC_HARD_CAPS and k in cfg:
+                tag, hard_cap = DOC_HARD_CAPS[k]
+                if int(cfg[k]) <= 0 or int(cfg[k]) > hard_cap:
+                    violations.append({"check": f"{tag}_hard_cap", "key": k, "current": int(cfg[k]), "hard_cap": hard_cap,
+                                       "message": f"refusing newly introduced {k}={cfg[k]} outside 1..{hard_cap}"})
             continue
         if k not in cfg:
             violations.append({"check": "ratchet_monotonicity", "key": k, "base": int(base_cfg[k]), "current": None,
@@ -437,9 +437,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.base_ref:
             violations.extend(check_base_ref(repo, cfg_rel, cfg, args.base_ref, ("max_readme_bytes", "max_readme_lines")))
     else:
-        rm_metrics, rm_violations = check_roadmap(repo, cfg)
-        metrics.update(rm_metrics)
-        violations.extend(rm_violations)
+        doc_metrics, doc_violations = check_bounded_docs(repo, cfg)
+        metrics.update(doc_metrics)
+        violations.extend(doc_violations)
         repo_metrics, repo_violations = scan_repo(repo, cfg)
         metrics.update(repo_metrics)
         violations.extend(repo_violations)
@@ -456,12 +456,11 @@ def main(argv: list[str] | None = None) -> int:
         "kernel_milestone": milestone_str, "hard_kernel_cap_loc": HARD_KERNEL_CAP_LOC,
         "hard_total_cap_loc": HARD_TOTAL_CAP_LOC,
         "hard_total_cap_bytes": HARD_TOTAL_CAP_BYTES,
-        "hard_eval_suite_cap_loc": HARD_EVAL_SUITE_CAP_LOC,
-        "hard_eval_suite_cap_bytes": HARD_EVAL_SUITE_CAP_BYTES,
-        "hard_max_svg_files": HARD_MAX_SVG_FILES,
-        "hard_max_svg_bytes_each": HARD_MAX_SVG_BYTES_EACH,
-        "hard_max_roadmap_bytes": HARD_MAX_ROADMAP_BYTES,
-        "hard_max_roadmap_lines": HARD_MAX_ROADMAP_LINES,
+        "hard_eval_suite_cap_loc": HARD_EVAL_SUITE_CAP_LOC, "hard_eval_suite_cap_bytes": HARD_EVAL_SUITE_CAP_BYTES,
+        "hard_max_svg_files": HARD_MAX_SVG_FILES, "hard_max_svg_bytes_each": HARD_MAX_SVG_BYTES_EACH,
+        "hard_max_roadmap_bytes": HARD_MAX_ROADMAP_BYTES, "hard_max_roadmap_lines": HARD_MAX_ROADMAP_LINES,
+        "hard_max_readme_zh_bytes": HARD_MAX_README_ZH_BYTES, "hard_max_readme_zh_lines": HARD_MAX_README_ZH_LINES,
+        "hard_max_roadmap_zh_bytes": HARD_MAX_ROADMAP_ZH_BYTES, "hard_max_roadmap_zh_lines": HARD_MAX_ROADMAP_ZH_LINES,
         "metrics": metrics, "ceilings": {k: int(cfg[k]) for k in MONOTONIC_KEYS if k in cfg},
         "ceiling_updates": ceiling_updates, "violation_count": len(violations), "violations": violations,
     }
