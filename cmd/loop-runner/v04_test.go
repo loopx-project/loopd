@@ -926,3 +926,63 @@ func TestCompiledRunnerCLIFlagsAndDefaults(t *testing.T) {
 		t.Fatalf("expected default .loopd/artifacts directory to be created in CWD")
 	}
 }
+
+func TestDogfoodHardeningFixes(t *testing.T) {
+	// 1. LOOP_CODEX_MODEL and LOOP_CLAUDE_MODEL overrides.
+	t.Setenv("LOOP_CODEX_MODEL", "gpt-5.6-luna")
+	codexArgs, _, err := BuildAdapterCmd("codex", "/tmp/work", "", Task{Title: "T"})
+	if err != nil || !strings.Contains(strings.Join(codexArgs, " "), "-m gpt-5.6-luna") {
+		t.Fatalf("expected -m gpt-5.6-luna in codex args, got %v (err=%v)", codexArgs, err)
+	}
+	t.Setenv("LOOP_CLAUDE_MODEL", "claude-opus-4-6")
+	claudeArgs, _, err := BuildAdapterCmd("claude", "/tmp/work", "", Task{Title: "T"})
+	if err != nil || !strings.Contains(strings.Join(claudeArgs, " "), "--model claude-opus-4-6") {
+		t.Fatalf("expected --model claude-opus-4-6 in claude args, got %v (err=%v)", claudeArgs, err)
+	}
+
+	// 2. Host OAuth expired & unsupported model classify as fatal_host_error.
+	for _, msg := range []string{
+		"Failed to authenticate: OAuth session expired and could not be refreshed",
+		"The model gpt-6.1-sol is not supported with this account",
+	} {
+		o := ClassifyOutcome(ProcResult{ExitCode: 1, Stderr: msg})
+		if o.Status != "failed" || o.FailureClass != "fatal" || o.Reason != "fatal_host_error" {
+			t.Fatalf("expected fatal_host_error for %q, got %+v", msg, o)
+		}
+	}
+
+	// 3. boardPost retries with strict_mentions=false on INVALID_ARGUMENT instead of silently dropping,
+	//    and boardPostOutcome prefers ReviewVerdict.Summary over raw NDJSON stdout.
+	var posts []map[string]any
+	ms := startMockUDS(t, func(method string, params map[string]any) (any, *RPCError) {
+		if method == "board.post" {
+			posts = append(posts, params)
+			if len(posts) == 1 && params["strict_mentions"] == nil {
+				return nil, &RPCError{Code: "INVALID_ARGUMENT", Message: "unregistered mention"}
+			}
+			return M{"message": M{"seq": 1}}, nil
+		}
+		return M{"ok": true}, nil
+	})
+	r := &Runner{
+		Cfg:    Config{Socket: ms.sock, GoalID: "g-df", Owner: "rev-1", NotifyOnDone: "owner-1"},
+		Client: &Client{Socket: ms.sock},
+	}
+	r.boardPostOutcome(
+		"t-df", "turn-df",
+		Outcome{Status: "completed", Reason: "ok", Output: `{"type":"thread.started","thread_id":"abc"}`},
+		EvidenceResult{SubjectSHA: "deadbeef"},
+		&ReviewVerdict{Passed: true, Summary: "All unit tests pass cleanly"},
+		[]string{"artifact://sha256/" + strings.Repeat("a", 64) + "/manifest.json"},
+	)
+	if len(posts) != 2 {
+		t.Fatalf("expected 2 board.post attempts (strict + fallback), got %d", len(posts))
+	}
+	if posts[1]["strict_mentions"] != false {
+		t.Fatalf("expected strict_mentions=false on retry, got %#v", posts[1]["strict_mentions"])
+	}
+	body, _ := posts[1]["body"].(string)
+	if !strings.Contains(body, "All unit tests pass cleanly") || strings.Contains(body, "thread.started") {
+		t.Fatalf("expected review summary instead of raw NDJSON in board body, got %q", body)
+	}
+}

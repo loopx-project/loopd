@@ -3,6 +3,7 @@ package main
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -114,10 +115,25 @@ func (r *Runner) boardPost(kind, effectID, body, mentionsRaw string, artifacts [
 	if len(artifacts) > 0 {
 		p["artifacts"] = artifacts
 	}
-	_ = r.Client.Call(context.Background(), 5*time.Second, "board.post", p, nil)
+	if err := r.Client.Call(context.Background(), 5*time.Second, "board.post", p, nil); err != nil {
+		if r.Log != nil {
+			r.Log.Printf("board.post failed (kind=%s): %v", kind, err)
+		}
+		var re *RPCError
+		if errors.As(err, &re) && re.Code == "INVALID_ARGUMENT" && p["mentions"] != nil {
+			p["strict_mentions"] = false
+			if err2 := r.Client.Call(context.Background(), 5*time.Second, "board.post", p, nil); err2 != nil && r.Log != nil {
+				r.Log.Printf("board.post retry (strict_mentions=false) failed (kind=%s): %v", kind, err2)
+			}
+		}
+	}
 }
 func (r *Runner) boardPostOutcome(taskID, turnID string, out Outcome, ev EvidenceResult, reviewVerdict *ReviewVerdict, fallbackArtifacts []string) {
-	s := []rune(strings.TrimSpace(strings.ReplaceAll(lineBreakReplacer.Replace(cmp.Or(out.Output, out.Reason, out.Stderr)), "\n", " ")))
+	snippetSrc := cmp.Or(out.Output, out.Reason, out.Stderr)
+	if reviewVerdict != nil && strings.TrimSpace(reviewVerdict.Summary) != "" {
+		snippetSrc = reviewVerdict.Summary
+	}
+	s := []rune(strings.TrimSpace(strings.ReplaceAll(lineBreakReplacer.Replace(snippetSrc), "\n", " ")))
 	if len(s) > 200 {
 		s = append(s[:200], '.', '.', '.')
 	}

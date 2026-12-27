@@ -34,7 +34,7 @@ var (
 		st, fc, rsn string
 	}{
 		{regexp.MustCompile(`(?i)context_length|maximum context length|max_tokens|output_budget_exhausted`), "handover", "retryable", "context_handover"},
-		{regexp.MustCompile(`(?i)\b401\b|invalid_api_key|insufficient_quota|usage_limit_exceeded|unsupported_model`), "failed", "fatal", "fatal_host_error"},
+		{regexp.MustCompile(`(?i)\b401\b|invalid_api_key|insufficient_quota|usage_limit_exceeded|unsupported_model|failed to authenticate|oauth.*expired|model.*is not supported`), "failed", "fatal", "fatal_host_error"},
 		{regexp.MustCompile(`(?i)\b429\b|rate[ _]limit|too many requests`), "failed", "retryable", "rate_limited"},
 		{regexp.MustCompile(`(?i)\b50[0-4]\b|-32001|overloaded|at capacity|stream_disconnected|executor_timeout|timed? ?out`), "failed", "retryable", "transient_host_error"},
 	}
@@ -49,9 +49,17 @@ func BuildAdapterCmd(adapter, dir, cmdTpl string, task Task) ([]string, string, 
 	prompt := strings.TrimSpace(task.Title + "\n\n" + p)
 	switch adapter {
 	case "codex":
-		return []string{"codex", "exec", "--sandbox", cmp.Or(os.Getenv("LOOP_CODEX_SANDBOX"), "workspace-write"), "-C", dir, "--json", "--ephemeral", "-"}, prompt, nil
+		args := []string{"codex", "exec", "--sandbox", cmp.Or(os.Getenv("LOOP_CODEX_SANDBOX"), "workspace-write"), "-C", dir}
+		if m := strings.TrimSpace(os.Getenv("LOOP_CODEX_MODEL")); m != "" {
+			args = append(args, "-m", m)
+		}
+		return append(args, "--json", "--ephemeral", "-"), prompt, nil
 	case "claude":
-		return []string{"claude", "-p", "--output-format", "json", "--no-session-persistence", "--permission-mode", "acceptEdits"}, prompt, nil
+		args := []string{"claude", "-p", "--output-format", "json", "--no-session-persistence", "--permission-mode", "acceptEdits"}
+		if m := strings.TrimSpace(os.Getenv("LOOP_CLAUDE_MODEL")); m != "" {
+			args = append(args, "--model", m)
+		}
+		return args, prompt, nil
 	case "cmd":
 		if c, _ := task.Payload["cmd"].(string); strings.TrimSpace(cmp.Or(c, cmdTpl)) != "" {
 			return []string{"sh", "-c", strings.TrimSpace(cmp.Or(c, cmdTpl))}, prompt, nil
