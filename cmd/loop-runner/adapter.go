@@ -15,10 +15,13 @@ import (
 
 type Task struct {
 	ID, Title, Status, Role string
-	GoalID                  string   `json:"goal_id"`
-	Tags                    []string `json:"tags"`
-	AttemptCount            int      `json:"attempt_count"`
-	Payload                 M
+	GoalID                  string             `json:"goal_id"`
+	Tags                    []string           `json:"tags"`
+	DependsOn               []string           `json:"depends_on"`
+	AttemptCount            int                `json:"attempt_count"`
+	Payload                 M                  `json:"payload"`
+	Result                  M                  `json:"result"`
+	Candidate               *CandidateManifest `json:"candidate"`
 }
 type Outcome struct {
 	Status, FailureClass, Reason, Output, Stderr string
@@ -40,6 +43,20 @@ var (
 		{regexp.MustCompile(`(?i)(?:http(?:/\d(?:\.\d)?)?\s+50[0-4]\b|status(?:\s+code)?\s*[:=]?\s*50[0-4]\b)|-32001|overloaded|at capacity|stream_disconnected|executor_timeout|timed? ?out`), "failed", "retryable", "transient_host_error"},
 	}
 )
+
+// sanitizedSubprocessEnv copies os.Environ() while stripping daemon/client credential variables.
+func sanitizedSubprocessEnv(extra ...string) []string {
+	base := os.Environ()
+	env := make([]string, 0, len(base)+len(extra))
+	for _, kv := range base {
+		k, _, _ := strings.Cut(kv, "=")
+		if k == "LOOPD_AUTH_TOKEN" || k == "LOOPD_ADMIN_TOKEN" {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env, extra...)
+}
 
 func BuildAdapterCmd(adapter, dir, cmdTpl string, task Task) ([]string, string, error) {
 	p, _ := task.Payload["prompt"].(string)

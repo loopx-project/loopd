@@ -26,9 +26,10 @@ var requestSeq atomic.Uint64
 
 // Request is a single NDJSON RPC request frame sent over UDS.
 type Request struct {
-	ID     string          `json:"id"`
-	Method string          `json:"method"`
-	Params json.RawMessage `json:"params"`
+	ID        string          `json:"id"`
+	Method    string          `json:"method"`
+	AuthToken string          `json:"auth_token,omitempty"`
+	Params    json.RawMessage `json:"params"`
 }
 
 // RPCError represents a structured ok:false error returned by loopd.
@@ -105,7 +106,16 @@ func (e *UsageError) Error() string { return e.Msg }
 // Client speaks NDJSON-over-UDS directly to loopd with zero external dependencies.
 type Client struct {
 	SocketPath string
+	AuthToken  string
 	Timeout    time.Duration
+}
+
+// ResolveAuthToken returns --auth-token, else $LOOPD_AUTH_TOKEN (never reads LOOPD_ADMIN_TOKEN).
+func ResolveAuthToken(flagVal string) string {
+	if v := strings.TrimSpace(flagVal); v != "" {
+		return v
+	}
+	return strings.TrimSpace(os.Getenv("LOOPD_AUTH_TOKEN"))
 }
 
 // NewClient constructs a UDS client with sensible defaults.
@@ -179,9 +189,10 @@ func (c *Client) CallRaw(ctx context.Context, method string, rawParams json.RawM
 
 	reqID := fmt.Sprintf("ctl-%d-%d", os.Getpid(), requestSeq.Add(1))
 	frame, err := json.Marshal(Request{
-		ID:     reqID,
-		Method: method,
-		Params: trimmed,
+		ID:        reqID,
+		Method:    method,
+		AuthToken: strings.TrimSpace(c.AuthToken),
+		Params:    trimmed,
 	})
 	if err != nil {
 		return nil, &UsageError{Msg: fmt.Sprintf("encode request: %v", err)}
@@ -212,7 +223,10 @@ func (c *Client) CallRaw(ctx context.Context, method string, rawParams json.RawM
 	if err := conn.SetDeadline(deadline); err != nil {
 		return nil, &TransportError{Op: "set deadline", Err: err}
 	}
-	stopCancel := context.AfterFunc(cctx, func() { _ = conn.SetDeadline(time.Now()) })
+	stopCancel := context.AfterFunc(cctx, func() {
+		_ = conn.SetDeadline(time.Now())
+		_ = conn.Close()
+	})
 	defer stopCancel()
 
 	if err := writeAll(conn, frame); err != nil {

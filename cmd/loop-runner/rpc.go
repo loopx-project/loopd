@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -10,8 +12,14 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"time"
+)
+
+const (
+	maxRequestBytes  = 4 << 20
+	maxResponseBytes = 8 << 20
 )
 
 type M = map[string]any
@@ -20,12 +28,14 @@ type RPCError struct {
 	Details       json.RawMessage
 }
 type Client struct {
-	Socket  string
-	Timeout time.Duration
-	seq     atomic.Uint64
+	Socket    string
+	AuthToken string
+	Timeout   time.Duration
+	seq       atomic.Uint64
 }
 
 func (e *RPCError) Error() string { return e.Code + ": " + e.Message }
+
 func rpcCode(err error) string {
 	var re *RPCError
 	if errors.As(err, &re) {
@@ -33,31 +43,66 @@ func rpcCode(err error) string {
 	}
 	return ""
 }
+
 func ResolveSocket(flagVal string) (string, error) {
-	if s := cmp.Or(flagVal, os.Getenv("LOOPD_SOCKET")); s != "" {
+	if s := cmp.Or(strings.TrimSpace(flagVal), strings.TrimSpace(os.Getenv("LOOPD_SOCKET"))); s != "" {
 		return s, nil
 	}
 	home, err := os.UserHomeDir()
 	return filepath.Join(home, ".loopd", "loopd.sock"), err
 }
+
+// ResolveAuthToken resolves --auth-token, else LOOPD_AUTH_TOKEN. Never reads LOOPD_ADMIN_TOKEN.
+func ResolveAuthToken(flagVal string) string {
+	return cmp.Or(strings.TrimSpace(flagVal), strings.TrimSpace(os.Getenv("LOOPD_AUTH_TOKEN")))
+}
+
 func (c *Client) Call(ctx context.Context, timeout time.Duration, method string, params, out any) error {
 	id := fmt.Sprintf("run-%d-%d", os.Getpid(), c.seq.Add(1))
-	frame, err := json.Marshal(M{"id": id, "method": method, "params": params})
+	req := M{"id": id, "method": method, "params": params}
+	if tok := strings.TrimSpace(c.AuthToken); tok != "" {
+		req["auth_token"] = tok
+	}
+	frame, err := json.Marshal(req)
 	if err != nil {
 		return err
-	} else if frame = append(frame, '\n'); len(frame) > 4<<20 {
+	}
+	frame = append(frame, '\n')
+	if len(frame) > maxRequestBytes {
 		return errors.New("request exceeds 4 MiB")
 	}
 	cctx, cancel := context.WithTimeout(ctx, cmp.Or(timeout, c.Timeout, 10*time.Second))
 	defer cancel()
 	conn, err := (&net.Dialer{}).DialContext(cctx, "unix", c.Socket)
 	if err != nil {
-		return cmp.Or(ctx.Err(), err)
+		return cmp.Or(ctx.Err(), cctx.Err(), err)
 	}
 	defer conn.Close()
-	defer context.AfterFunc(cctx, func() { _ = conn.SetDeadline(time.Now()) })()
+	if dl, ok := cctx.Deadline(); ok {
+		_ = conn.SetDeadline(dl)
+	}
+	stopCancel := context.AfterFunc(cctx, func() {
+		_ = conn.SetDeadline(time.Now())
+		_ = conn.Close()
+	})
+	defer stopCancel()
+
 	if _, err := conn.Write(frame); err != nil {
-		return cmp.Or(ctx.Err(), err)
+		return cmp.Or(ctx.Err(), cctx.Err(), err)
+	}
+
+	limited := io.LimitReader(conn, maxResponseBytes+1)
+	line, err := bufio.NewReaderSize(limited, 4096).ReadBytes('\n')
+	if err != nil {
+		if ctxErr := cmp.Or(ctx.Err(), cctx.Err()); ctxErr != nil {
+			return ctxErr
+		}
+		if !(errors.Is(err, io.EOF) && len(bytes.TrimSpace(line)) > 0) {
+			return err
+		}
+	}
+	if len(line) > maxResponseBytes {
+		return errors.New("response exceeds 8 MiB")
 	}
 	w := struct {
 		ID     string
@@ -65,8 +110,8 @@ func (c *Client) Call(ctx context.Context, timeout time.Duration, method string,
 		Result any
 		Error  *RPCError
 	}{Result: out}
-	if err := json.NewDecoder(io.LimitReader(conn, 8<<20)).Decode(&w); err != nil {
-		return cmp.Or(ctx.Err(), err)
+	if err := json.Unmarshal(bytes.TrimSpace(line), &w); err != nil {
+		return cmp.Or(ctx.Err(), cctx.Err(), err)
 	} else if w.ID != "" && w.ID != id {
 		return fmt.Errorf("response id mismatch: want %q got %q", id, w.ID)
 	} else if !w.OK {

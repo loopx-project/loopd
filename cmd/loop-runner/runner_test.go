@@ -142,8 +142,8 @@ func TestHappyPathLifecycle(t *testing.T) {
 	calls := ms.Calls()
 	wantOrder := []string{
 		"goal.get", "task.list", "lease.acquire", "task.claim",
-		"budget.admit", "turn.begin", "turn.record_event", "budget.spend", "turn.settle",
-		"task.complete", "lease.release",
+		"turn.begin", "budget.admit", "budget.spend", "turn.record_event", "turn.settle",
+		"task.complete",
 	}
 	if len(calls) != len(wantOrder) {
 		t.Fatalf("got %d calls (%v), want %d (%v)", len(calls), methodNames(calls), len(wantOrder), wantOrder)
@@ -154,7 +154,7 @@ func TestHappyPathLifecycle(t *testing.T) {
 		}
 	}
 
-	admitP, beginP, probeP, spendP, settleP, compP := calls[4].Params, calls[5].Params, calls[6].Params, calls[7].Params, calls[8].Params, calls[9].Params
+	beginP, admitP, spendP, probeP, settleP, compP := calls[4].Params, calls[5].Params, calls[6].Params, calls[7].Params, calls[8].Params, calls[9].Params
 	if probeP["kind"] != "progress_probe" {
 		t.Fatalf("unexpected turn.record_event kind: %#v", probeP)
 	}
@@ -173,6 +173,9 @@ func TestHappyPathLifecycle(t *testing.T) {
 	}
 	if admitP["turn_id"] != beginP["id"] || spendP["turn_id"] != beginP["id"] || settleP["turn_id"] != beginP["id"] {
 		t.Fatalf("turn_id mismatch across admit/begin/spend/settle")
+	}
+	if !strings.HasPrefix(fmt.Sprint(beginP["effect_id"]), "v05:") || !strings.HasSuffix(fmt.Sprint(compP["effect_id"]), ":task.complete") {
+		t.Fatalf("expected v05:<turn_id>:<method> effect_ids, got begin=%v complete=%v", beginP["effect_id"], compP["effect_id"])
 	}
 	if settleP["status"] != "completed" || settleP["progress"] != true {
 		t.Fatalf("unexpected turn.settle params: %#v", settleP)
@@ -300,6 +303,7 @@ func TestLeaseLossLateOutcomeNonClobbering(t *testing.T) {
 				}
 			})
 
+			var stderrBuf strings.Builder
 			start := time.Now()
 			r := &Runner{
 				Cfg: Config{
@@ -312,9 +316,10 @@ func TestLeaseLossLateOutcomeNonClobbering(t *testing.T) {
 					KillGrace:  100 * time.Millisecond,
 				},
 				Client: &Client{Socket: ms.sock},
+				Stderr: &stderrBuf,
 			}
-			if err := r.Run(context.Background()); err != nil {
-				t.Fatalf("Run returned error: %v", err)
+			if err := r.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "lease_lost") {
+				t.Fatalf("expected lease_lost error (exit 1) after lease loss, got %v", err)
 			}
 			if time.Since(start) > 4*time.Second {
 				t.Fatalf("lease loss took too long to abort child: %v", time.Since(start))
@@ -323,20 +328,14 @@ func TestLeaseLossLateOutcomeNonClobbering(t *testing.T) {
 			assertPIDsDead(t, pidFile)
 
 			calls := ms.Calls()
-			var settled *rpcRecord
 			for i := range calls {
 				switch calls[i].Method {
-				case "turn.settle":
-					settled = &calls[i]
-				case "task.complete", "task.fail", "task.requeue", "lease.release", "budget.spend":
-					t.Fatalf("forbidden clobbering RPC %q called after lease loss (all=%v)", calls[i].Method, methodNames(calls))
+				case "turn.settle", "task.complete", "task.fail", "task.requeue", "lease.release", "budget.spend", "verify.record_result":
+					t.Fatalf("forbidden mutation RPC %q called after lease loss (all=%v)", calls[i].Method, methodNames(calls))
 				}
 			}
-			if settled == nil {
-				t.Fatalf("expected turn.settle(late_outcome:true), got calls=%v", methodNames(calls))
-			}
-			if settled.Params["late_outcome"] != true || settled.Params["status"] != "outcome_unknown" || settled.Params["failure_class"] != "outcome_unknown" {
-				t.Fatalf("unexpected late_outcome settle payload: %#v", settled.Params)
+			if !strings.Contains(stderrBuf.String(), `"event":"recovery_required"`) || !strings.Contains(stderrBuf.String(), `"failure_class":"lease_lost"`) {
+				t.Fatalf("expected recovery_required lease_lost stderr JSON, got %q", stderrBuf.String())
 			}
 		})
 	}
@@ -366,7 +365,7 @@ func TestHandoverPath(t *testing.T) {
 		t.Fatalf("Run failed: %v", err)
 	}
 	calls := ms.Calls()
-	want := []string{"goal.get", "task.list", "lease.acquire", "task.claim", "turn.begin", "turn.record_event", "turn.settle", "task.requeue", "lease.release"}
+	want := []string{"goal.get", "task.list", "lease.acquire", "task.claim", "turn.begin", "turn.record_event", "turn.settle", "task.requeue"}
 	if strings.Join(methodNames(calls), ",") != strings.Join(want, ",") {
 		t.Fatalf("got calls %v, want %v", methodNames(calls), want)
 	}
@@ -452,8 +451,8 @@ func TestRetryableFailAndFatalEndToEnd(t *testing.T) {
 				}
 			})
 			r := &Runner{Cfg: Config{Socket: ms.sock, GoalID: "g1", Owner: "r1", Adapter: "cmd", LeaseTTLMs: 60000, Once: true}, Client: &Client{Socket: ms.sock}}
-			if err := r.Run(context.Background()); err != nil {
-				t.Fatalf("Run failed: %v", err)
+			if err := r.Run(context.Background()); err == nil {
+				t.Fatalf("expected non-nil error (exit 1) for failed --once task %s", tc.name)
 			}
 			var failRec *rpcRecord
 			for _, c := range ms.Calls() {
@@ -672,7 +671,7 @@ func TestContextCancelUnblocksWatchAndKillsChild(t *testing.T) {
 		assertPIDsDead(t, pidFile)
 		calls := methodNames(ms.Calls())
 		joined := strings.Join(calls, ",")
-		if !strings.Contains(joined, "turn.settle") || !strings.Contains(joined, "task.fail") || !strings.Contains(joined, "lease.release") {
+		if !strings.Contains(joined, "turn.settle") || !strings.Contains(joined, "task.fail") {
 			t.Fatalf("expected clean settlement on interrupt, got %v", calls)
 		}
 	})

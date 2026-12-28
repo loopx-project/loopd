@@ -4,10 +4,7 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"fmt"
-	"os"
 	"os/exec"
-	"path/filepath"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -50,7 +47,7 @@ func RunProcess(ctx context.Context, argv []string, opts ProcOpts) ProcResult {
 		return ProcResult{ExitCode: -1, Killed: true, Err: err}
 	}
 	capB := cmp.Or(opts.OutputCap, 64<<10)
-	grace := cmp.Or(opts.KillGrace, 5*time.Second)
+	grace := cmp.Or(opts.KillGrace, 2*time.Second)
 	waitDelay := cmp.Or(opts.WaitDelay, 100*time.Millisecond)
 	outBuf, errBuf := &cappedBuf{cap: capB}, &cappedBuf{cap: capB}
 	cmd := exec.Command(argv[0], argv[1:]...)
@@ -126,24 +123,4 @@ func killGroup(pgid int, grace time.Duration, reaped *atomic.Bool) {
 			}
 		}
 	}
-}
-
-func PrepareWorkdir(ctx context.Context, repo, workdir string, noWorktree bool, _ string) (string, func(), error) {
-	if repo == "" || noWorktree {
-		return cmp.Or(workdir, repo, "."), func() {}, nil
-	}
-	base, err := os.MkdirTemp("", "loop-runner-wt-*")
-	if err != nil {
-		return "", nil, err
-	}
-	wt := filepath.Join(base, "wt")
-	if out, err := exec.CommandContext(ctx, "git", "-C", repo, "worktree", "add", "--detach", wt, "HEAD").CombinedOutput(); err != nil {
-		_ = exec.Command("git", "-C", repo, "worktree", "remove", "--force", wt).Run()
-		_ = os.RemoveAll(base)
-		return "", nil, fmt.Errorf("git worktree add: %v: %s", err, strings.TrimSpace(string(out)))
-	}
-	return wt, func() {
-		_ = exec.Command("git", "-C", repo, "worktree", "remove", "--force", wt).Run()
-		_ = os.RemoveAll(base)
-	}, nil
 }

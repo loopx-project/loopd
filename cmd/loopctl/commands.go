@@ -17,7 +17,7 @@ import (
 	"time"
 )
 
-const Version = "0.4.0"
+const Version = "0.5.0"
 
 const (
 	DefaultWatchTimeoutMS    = 25000
@@ -31,10 +31,11 @@ const (
 )
 
 type globalConfig struct {
-	socket   string
-	timeout  time.Duration
-	pretty   bool
-	envelope bool
+	socket    string
+	authToken string
+	timeout   time.Duration
+	pretty    bool
+	envelope  bool
 }
 
 type optInt64 struct {
@@ -156,6 +157,7 @@ func (d *durationFlag) Set(s string) error {
 func registerGlobalFlags(fs *flag.FlagSet, cfg *globalConfig) {
 	fs.StringVar(&cfg.socket, "socket", cfg.socket, "Unix domain socket path")
 	fs.StringVar(&cfg.socket, "s", cfg.socket, "Unix domain socket path")
+	fs.StringVar(&cfg.authToken, "auth-token", cfg.authToken, "Bearer auth token (default $LOOPD_AUTH_TOKEN)")
 	fs.Var(&durationFlag{target: &cfg.timeout}, "timeout", "Dial/read timeout duration")
 	fs.Var(&durationFlag{target: &cfg.timeout}, "t", "Dial/read timeout duration")
 	fs.BoolVar(&cfg.pretty, "pretty", cfg.pretty, "Pretty-print JSON output")
@@ -264,6 +266,7 @@ Usage:
 
 Global flags:
   --socket, -s <path>    UDS path (default $LOOPD_SOCKET or ~/.loopd/loopd.sock)
+  --auth-token <token>   Auth credential token (default $LOOPD_AUTH_TOKEN)
   --timeout, -t <dur>    RPC timeout (default 5s)
   --pretty               Pretty-print JSON output
   --envelope, --raw      Emit full NDJSON response envelope
@@ -387,7 +390,9 @@ func makeClient(cfg *globalConfig) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return NewClient(sock, cfg.timeout), nil
+	c := NewClient(sock, cfg.timeout)
+	c.AuthToken = ResolveAuthToken(cfg.authToken)
+	return c, nil
 }
 
 func executeRPC(cfg *globalConfig, method string, params any, stdout, stderr io.Writer) int {
@@ -642,12 +647,15 @@ func resolveDaemonScript(explicit string) (string, error) {
 
 func runDaemonStart(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 	fs := newSubFlagSet("loopctl daemon start", cfg)
-	var dbFlag, scriptFlag, nodeFlag, logFlag string
+	var dbFlag, scriptFlag, nodeFlag, logFlag, authModeFlag, adminTokenFlag, syncFlag string
 	var flushMS, maxBatch, sweepIntervalMS optInt64
 	fs.StringVar(&dbFlag, "db", "", "SQLite WAL database path")
 	fs.StringVar(&scriptFlag, "daemon-script", "", "Path to compiled daemon.js")
 	fs.StringVar(&nodeFlag, "node", "", "Node.js binary (default $LOOPD_NODE_BIN or node)")
 	fs.StringVar(&logFlag, "log", "", "Log file for detached daemon output")
+	fs.StringVar(&authModeFlag, "auth-mode", "", "Daemon auth mode (trusted_local|enforce)")
+	fs.StringVar(&adminTokenFlag, "admin-token", "", "Bootstrap admin token for --auth-mode enforce")
+	fs.StringVar(&syncFlag, "sync", "", "SQLite synchronous mode (normal|full)")
 	fs.Var(&flushMS, "flush-ms", "Group commit flush delay in ms")
 	fs.Var(&maxBatch, "max-batch", "Group commit max batch size")
 	fs.Var(&sweepIntervalMS, "sweep-interval-ms", "Periodic expired-lease sweep interval in ms (0 disables)")
@@ -655,7 +663,7 @@ func runDaemonStart(cfg *globalConfig, args []string, stdout, stderr io.Writer) 
 	pos, err := parseFlexible(fs, args)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
-			fmt.Fprintln(stdout, "Usage: loopctl daemon start [--socket <path>] [--db <path>] [--daemon-script <path>] [--node <bin>] [--flush-ms <n>] [--max-batch <n>] [--sweep-interval-ms <n>] [--log <path>]")
+			fmt.Fprintln(stdout, "Usage: loopctl daemon start [--socket <path>] [--db <path>] [--daemon-script <path>] [--node <bin>] [--auth-mode trusted_local|enforce] [--admin-token <hex>] [--sync normal|full] [--flush-ms <n>] [--max-batch <n>] [--sweep-interval-ms <n>] [--log <path>]")
 			return ExitOK
 		}
 		fmt.Fprintf(stderr, "loopctl daemon start: %v\n", err)
@@ -668,6 +676,18 @@ func runDaemonStart(cfg *globalConfig, args []string, stdout, stderr io.Writer) 
 	if err := validateNonNegative("sweep-interval-ms", sweepIntervalMS); err != nil {
 		fmt.Fprintf(stderr, "loopctl daemon start: %v\n", err)
 		return ExitUsageConn
+	}
+	if authModeFlag != "" {
+		if err := validateEnum("auth-mode", authModeFlag, "trusted_local", "enforce"); err != nil {
+			fmt.Fprintf(stderr, "loopctl daemon start: %v\n", err)
+			return ExitUsageConn
+		}
+	}
+	if syncFlag != "" {
+		if err := validateEnum("sync", syncFlag, "normal", "full"); err != nil {
+			fmt.Fprintf(stderr, "loopctl daemon start: %v\n", err)
+			return ExitUsageConn
+		}
 	}
 
 	sockPath, err := ResolveSocketPath(cfg.socket)
@@ -711,6 +731,15 @@ func runDaemonStart(cfg *globalConfig, args []string, stdout, stderr io.Writer) 
 	}
 
 	daemonArgs := []string{scriptPath, "--socket", sockPath, "--db", dbPath}
+	if authModeFlag != "" {
+		daemonArgs = append(daemonArgs, "--auth-mode", authModeFlag)
+	}
+	if adminTokenFlag != "" {
+		daemonArgs = append(daemonArgs, "--admin-token", adminTokenFlag)
+	}
+	if syncFlag != "" {
+		daemonArgs = append(daemonArgs, "--sync", syncFlag)
+	}
 	if flushMS.set {
 		daemonArgs = append(daemonArgs, "--flush-ms", strconv.FormatInt(flushMS.val, 10))
 	}
@@ -813,11 +842,12 @@ func runDaemonStop(cfg *globalConfig, args []string, stdout, stderr io.Writer) i
 		return ExitUsageConn
 	}
 
-	sockPath, err := ResolveSocketPath(cfg.socket)
+	client, err := makeClient(cfg)
 	if err != nil {
 		return handleError(err, stderr)
 	}
-	resp, err := NewClient(sockPath, cfg.timeout).Call(context.Background(), "system.shutdown", nil)
+	sockPath := client.SocketPath
+	resp, err := client.Call(context.Background(), "system.shutdown", nil)
 	if err != nil {
 		return handleError(err, stderr)
 	}
@@ -851,11 +881,12 @@ func runDaemonStatus(cfg *globalConfig, args []string, stdout, stderr io.Writer)
 		return ExitUsageConn
 	}
 
-	sockPath, err := ResolveSocketPath(cfg.socket)
+	client, err := makeClient(cfg)
 	if err != nil {
 		return handleError(err, stderr)
 	}
-	resp, err := NewClient(sockPath, cfg.timeout).Call(context.Background(), "system.health", nil)
+	sockPath := client.SocketPath
+	resp, err := client.Call(context.Background(), "system.health", nil)
 	if err != nil {
 		var rpcErr *RPCError
 		if errors.As(err, &rpcErr) {
@@ -974,9 +1005,9 @@ func runGoal(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 				}, stdout, stderr)
 		},
 		"transition": func(a []string) int {
-			var id, toStatus, reason, condition, gateID string
+			var id, toStatus, reason, condition, gateID, expectedBaseSHA, expectedSubjectSHA, candidateStr string
 			var expectedVersion, resumeAtMS, ifLedgerSeq optInt64
-			return runSubRPC(cfg, "goal transition", "loopctl goal transition <id> <status> [--expected-version <n>] [--reason <text>] [--resume-at-ms <n>] [--condition <str>] [--gate-id <id>] [--if-ledger-seq <n>]", "goal.transition", a,
+			return runSubRPC(cfg, "goal transition", "loopctl goal transition <id> <status> [--expected-version <n>] [--reason <text>] [--resume-at-ms <n>] [--condition <str>] [--gate-id <id>] [--expected-base-sha <sha>] [--expected-subject-sha <sha>] [--candidate <json>] [--if-ledger-seq <n>]", "goal.transition", a,
 				func(fs *flag.FlagSet) {
 					bindStr(fs, &id, "Goal ID", "id")
 					bindStr(fs, &toStatus, "Target status", "to", "status")
@@ -985,6 +1016,9 @@ func runGoal(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					bindInt(fs, &resumeAtMS, "Resume timestamp in epoch ms", "resume-at-ms")
 					bindStr(fs, &condition, "External wait condition", "condition")
 					bindStr(fs, &gateID, "Associated gate ID", "gate-id", "gate")
+					bindStr(fs, &expectedBaseSHA, "Expected delivery base SHA", "expected-base-sha")
+					bindStr(fs, &expectedSubjectSHA, "Expected delivery subject SHA", "expected-subject-sha")
+					bindStr(fs, &candidateStr, "Integrated candidate manifest JSON", "candidate")
 					bindInt(fs, &ifLedgerSeq, "Freshness gate max ledger sequence", "if-ledger-seq")
 				},
 				func(pos []string) (map[string]any, error) {
@@ -1013,6 +1047,19 @@ func runGoal(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 							waitSpec["reason"] = reason
 						}
 						p["wait_spec"] = waitSpec
+					}
+					if s := strings.TrimSpace(expectedBaseSHA); s != "" {
+						p["expected_base_sha"] = s
+					}
+					if s := strings.TrimSpace(expectedSubjectSHA); s != "" {
+						p["expected_subject_sha"] = s
+					}
+					if candidateStr != "" {
+						raw, err := parseJSONArg("candidate", candidateStr)
+						if err != nil {
+							return nil, err
+						}
+						p["candidate"] = raw
 					}
 					if ifLedgerSeq.set {
 						p["if_ledger_seq"] = ifLedgerSeq.val
@@ -1189,13 +1236,15 @@ func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 				}, stdout, stderr)
 		},
 		"complete": func(a []string) int {
-			var id, owner, resultStr string
+			var id, owner, resultStr, candidateStr, effectID string
 			var fencingToken, expectedVersion, ifLedgerSeq optInt64
-			return runSubRPC(cfg, "task complete", "loopctl task complete <id> [--owner <owner>] [--fencing-token <n>] [--expected-version <n>] [--if-ledger-seq <n>] [--result <json>]", "task.complete", a,
+			return runSubRPC(cfg, "task complete", "loopctl task complete <id> [--owner <owner>] [--fencing-token <n>] [--expected-version <n>] [--if-ledger-seq <n>] [--effect-id <id>] [--result <json>] [--candidate <json>]", "task.complete", a,
 				func(fs *flag.FlagSet) {
 					bindStr(fs, &id, "Task ID", "id")
 					bindStr(fs, &owner, "Owner ID", "owner")
 					bindStr(fs, &resultStr, "JSON result", "result")
+					bindStr(fs, &candidateStr, "Leaf candidate manifest JSON", "candidate")
+					bindStr(fs, &effectID, "Idempotency effect ID", "effect-id")
 					bindInt(fs, &fencingToken, "Lease fencing token", "fencing-token", "token")
 					bindInt(fs, &expectedVersion, "Expected CAS version", "expected-version")
 					bindInt(fs, &ifLedgerSeq, "Freshness gate max ledger sequence", "if-ledger-seq")
@@ -1213,6 +1262,9 @@ func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					p := map[string]any{"id": id}
 					if owner != "" {
 						p["owner"] = owner
+					}
+					if effectID != "" {
+						p["effect_id"] = effectID
 					}
 					if fencingToken.set {
 						p["fencing_token"] = fencingToken.val
@@ -1230,19 +1282,27 @@ func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 						}
 						p["result"] = raw
 					}
+					if candidateStr != "" {
+						raw, err := parseJSONArg("candidate", candidateStr)
+						if err != nil {
+							return nil, err
+						}
+						p["candidate"] = raw
+					}
 					return p, nil
 				}, stdout, stderr)
 		},
 		"fail": func(a []string) int {
-			var id, owner, errVal, failureClass string
+			var id, owner, errVal, failureClass, effectID string
 			var fencingToken, expectedVersion, delayMS, notBeforeMS, ifLedgerSeq optInt64
 			var autoRequeue optBool
-			return runSubRPC(cfg, "task fail", "loopctl task fail <id> [--owner <owner>] [--error <text|json>] [--failure-class retryable|fatal|outcome_unknown] [--auto-requeue] [--delay-ms <n>] [--fencing-token <n>] [--expected-version <n>] [--if-ledger-seq <n>]", "task.fail", a,
+			return runSubRPC(cfg, "task fail", "loopctl task fail <id> [--owner <owner>] [--error <text|json>] [--failure-class <class>] [--effect-id <id>] [--auto-requeue] [--delay-ms <n>] [--fencing-token <n>] [--expected-version <n>] [--if-ledger-seq <n>]", "task.fail", a,
 				func(fs *flag.FlagSet) {
 					bindStr(fs, &id, "Task ID", "id")
 					bindStr(fs, &owner, "Owner ID", "owner")
 					bindStr(fs, &errVal, "Failure error or reason", "error", "reason")
-					bindStr(fs, &failureClass, "Failure class (retryable|fatal|outcome_unknown)", "failure-class")
+					bindStr(fs, &failureClass, "Failure class", "failure-class")
+					bindStr(fs, &effectID, "Idempotency effect ID", "effect-id")
 					fs.Var(&autoRequeue, "auto-requeue", "Automatically requeue retryable failure if attempts remain")
 					bindInt(fs, &delayMS, "Retry backoff delay in ms", "delay-ms")
 					bindInt(fs, &notBeforeMS, "Earliest retry epoch ms", "not-before-ms")
@@ -1258,7 +1318,13 @@ func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 						return nil, &UsageError{Msg: "task id is required"}
 					}
 					if failureClass != "" {
-						if err := validateEnum("failure-class", failureClass, "retryable", "fatal", "outcome_unknown"); err != nil {
+						if err := validateEnum("failure-class", failureClass,
+							"retryable", "fatal", "outcome_unknown",
+							"preserve_failed", "lease_lost", "subject_unresolved", "subject_mismatch",
+							"artifact_invalid", "invalid_verdict", "review_rejected", "review_exec_failed",
+							"task_timeout", "task_wait", "task_requeue", "task_fail", "lease_expired",
+							"begin_rejected", "admit_rejected", "spend_rejected", "settle_rejected",
+							"verification_rejected", "rpc_outcome_unknown"); err != nil {
 							return nil, err
 						}
 					}
@@ -1274,6 +1340,9 @@ func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					p := map[string]any{"id": id}
 					if owner != "" {
 						p["owner"] = owner
+					}
+					if effectID != "" {
+						p["effect_id"] = effectID
 					}
 					if errVal != "" {
 						trimmed := strings.TrimSpace(errVal)
@@ -1709,15 +1778,16 @@ func runTurn(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 		"event":        eventFn,
 		"record_event": eventFn,
 		"settle": func(a []string) int {
-			var turnID, effectID, status, failureClass, resultStr string
+			var turnID, effectID, status, failureClass, resultStr, worktreePath string
 			var fencingToken, ifLedgerSeq optInt64
 			var lateOutcome, noProgress optBool
-			return runSubRPC(cfg, "turn settle", "loopctl turn settle --turn <turn_id> --effect-id <id> [--status completed|failed|canceled|handover|outcome_unknown] [--failure-class retryable|fatal|outcome_unknown] [--late-outcome] [--no-progress] [--fencing-token <n>] [--if-ledger-seq <n>] [--result <json>]", "turn.settle", a,
+			return runSubRPC(cfg, "turn settle", "loopctl turn settle --turn <turn_id> --effect-id <id> [--status completed|failed|canceled|handover|outcome_unknown] [--failure-class <class>] [--worktree-path <path>] [--late-outcome] [--no-progress] [--fencing-token <n>] [--if-ledger-seq <n>] [--result <json>]", "turn.settle", a,
 				func(fs *flag.FlagSet) {
 					bindStr(fs, &turnID, "Turn ID", "turn", "turn-id", "id")
 					bindStr(fs, &effectID, "Idempotency effect ID", "effect-id")
 					fs.StringVar(&status, "status", "completed", "Settlement status")
-					bindStr(fs, &failureClass, "Failure class (retryable|fatal|outcome_unknown)", "failure-class")
+					bindStr(fs, &failureClass, "Failure class", "failure-class")
+					bindStr(fs, &worktreePath, "Recoverable absolute worktree path", "worktree-path")
 					fs.Var(&lateOutcome, "late-outcome", "Record non-clobbering late outcome if turn is already settled")
 					fs.Var(&noProgress, "no-progress", "Mark turn as making no forward progress (increments circuit breaker streak)")
 					bindInt(fs, &fencingToken, "Lease fencing token", "fencing-token", "token")
@@ -1732,7 +1802,13 @@ func runTurn(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 						return nil, &UsageError{Msg: "--turn and --effect-id are required"}
 					}
 					if failureClass != "" {
-						if err := validateEnum("failure-class", failureClass, "retryable", "fatal", "outcome_unknown"); err != nil {
+						if err := validateEnum("failure-class", failureClass,
+							"retryable", "fatal", "outcome_unknown",
+							"preserve_failed", "lease_lost", "subject_unresolved", "subject_mismatch",
+							"artifact_invalid", "invalid_verdict", "review_rejected", "review_exec_failed",
+							"task_timeout", "task_wait", "task_requeue", "task_fail", "lease_expired",
+							"begin_rejected", "admit_rejected", "spend_rejected", "settle_rejected",
+							"verification_rejected", "rpc_outcome_unknown"); err != nil {
 							return nil, err
 						}
 					}
@@ -1742,6 +1818,9 @@ func runTurn(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					p := map[string]any{"turn_id": turnID, "effect_id": effectID, "status": status}
 					if failureClass != "" {
 						p["failure_class"] = failureClass
+					}
+					if worktreePath != "" {
+						p["worktree_path"] = worktreePath
 					}
 					if lateOutcome.set {
 						p["late_outcome"] = lateOutcome.val
@@ -2121,11 +2200,11 @@ func runVerify(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 	}
 
 	recordFn := func(a []string) int {
-		var id, gateID, goalID, turnID, evidenceStr, subjectSHA, actor string
+		var id, gateID, goalID, turnID, evidenceStr, subjectSHA, actor, candidateStr, effectID string
 		var artifacts stringList
 		var passed, allowSelfReview optBool
 		var ifLedgerSeq optInt64
-		return runSubRPC(cfg, "verify record", "loopctl verify record-result --gate <gate_id> --goal <goal_id> --passed=true|false [--turn <id>] [--subject-sha <sha>] [--actor <name>] [--artifacts <uri1,uri2>] [--allow-self-review] [--evidence <json>] [--if-ledger-seq <n>]", "verify.record_result", a,
+		return runSubRPC(cfg, "verify record", "loopctl verify record-result --gate <gate_id> --goal <goal_id> --passed=true|false [--turn <id>] [--subject-sha <sha>] [--actor <name>] [--artifacts <uri1,uri2>] [--candidate <json>] [--effect-id <id>] [--allow-self-review] [--evidence <json>] [--if-ledger-seq <n>]", "verify.record_result", a,
 			func(fs *flag.FlagSet) {
 				bindStr(fs, &id, "Result ID", "id")
 				bindStr(fs, &gateID, "Gate ID", "gate", "gate-id")
@@ -2137,6 +2216,8 @@ func runVerify(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 				fs.Var(&artifacts, "artifacts", "Comma-separated artifact URIs")
 				fs.Var(&artifacts, "artifact-refs", "Comma-separated artifact URIs")
 				fs.Var(&artifacts, "artifact", "Artifact URI (comma-separated or repeatable)")
+				bindStr(fs, &candidateStr, "Candidate manifest JSON", "candidate")
+				bindStr(fs, &effectID, "Idempotency effect ID", "effect-id")
 				fs.Var(&allowSelfReview, "allow-self-review", "Explicitly allow task author to record verification")
 				bindStr(fs, &evidenceStr, "JSON evidence", "evidence")
 				bindInt(fs, &ifLedgerSeq, "Freshness gate max ledger sequence", "if-ledger-seq")
@@ -2158,6 +2239,9 @@ func runVerify(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 				if turnID != "" {
 					p["turn_id"] = turnID
 				}
+				if effectID != "" {
+					p["effect_id"] = effectID
+				}
 				if s := strings.TrimSpace(subjectSHA); s != "" {
 					p["subject_sha"] = s
 				}
@@ -2166,6 +2250,13 @@ func runVerify(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 				}
 				if len(artifacts) > 0 {
 					p["artifact_refs"] = []string(artifacts)
+				}
+				if candidateStr != "" {
+					raw, err := parseJSONArg("candidate", candidateStr)
+					if err != nil {
+						return nil, err
+					}
+					p["candidate"] = raw
 				}
 				if allowSelfReview.set {
 					p["allow_self_review"] = allowSelfReview.val
@@ -2285,13 +2376,15 @@ func runVerify(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 	}
 
 	evalFn := func(a []string) int {
-		var goalID, taskID, expectedSubjectSHA string
+		var goalID, taskID, expectedBaseSHA, expectedSubjectSHA, candidateStr string
 		var strict optBool
-		return runSubRPC(cfg, "verify eval", "loopctl verify evaluate <goal_id> [--task-id <id>] [--expected-subject-sha <sha>] [--strict]", "verify.evaluate", a,
+		return runSubRPC(cfg, "verify eval", "loopctl verify evaluate <goal_id> [--task-id <id>] [--expected-base-sha <sha>] [--expected-subject-sha <sha>] [--candidate <json>] [--strict]", "verify.evaluate", a,
 			func(fs *flag.FlagSet) {
 				bindStr(fs, &goalID, "Goal ID", "goal", "goal-id")
 				bindStr(fs, &taskID, "Optional task ID filter", "task-id", "task")
+				bindStr(fs, &expectedBaseSHA, "Expected delivery base SHA", "expected-base-sha")
 				bindStr(fs, &expectedSubjectSHA, "Expected verified subject SHA (stale results fail)", "expected-subject-sha")
+				bindStr(fs, &candidateStr, "Candidate manifest JSON", "candidate")
 				fs.Var(&strict, "strict", "Fail with GATE_FAILED when required gates fail")
 			},
 			func(pos []string) (map[string]any, error) {
@@ -2305,8 +2398,18 @@ func runVerify(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 				if taskID != "" {
 					p["task_id"] = taskID
 				}
+				if s := strings.TrimSpace(expectedBaseSHA); s != "" {
+					p["expected_base_sha"] = s
+				}
 				if s := strings.TrimSpace(expectedSubjectSHA); s != "" {
 					p["expected_subject_sha"] = s
+				}
+				if candidateStr != "" {
+					raw, err := parseJSONArg("candidate", candidateStr)
+					if err != nil {
+						return nil, err
+					}
+					p["candidate"] = raw
 				}
 				if strict.set {
 					p["strict"] = strict.val

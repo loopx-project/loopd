@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -27,10 +29,19 @@ const (
 	maxGitMetaOutputBytes = 4 << 20
 	maxGitStderrBytes     = 16 << 10
 	maxRPCFilesChanged    = 500
-	keepRecoverySentinel  = "KEEP_RECOVERY"
+	runStateFilename      = "state.json"
 )
 
-var ErrLeaseLostDuringPreserve = errors.New("lease lost before worktree preservation completed")
+var (
+	ErrLeaseLostDuringPreserve = errors.New("lease lost before worktree preservation completed")
+
+	reRepoID          = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._/:-]{0,127}$`)
+	reVerifierVersion = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:+-]{0,63}$`)
+	reTaskID          = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$`)
+	reGitOID40        = regexp.MustCompile(`^[0-9a-f]{40}$`)
+	reGitOID64        = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	reSHA256Hex       = regexp.MustCompile(`^[0-9a-f]{64}$`)
+)
 
 type TargetRefError struct {
 	Ref string
@@ -43,45 +54,57 @@ func (e *TargetRefError) Error() string {
 
 func (e *TargetRefError) Unwrap() error { return e.Err }
 
-type EvidenceResult struct {
-	BaseSHA           string   `json:"base_sha,omitempty"`
-	SubjectSHA        string   `json:"subject_sha,omitempty"`
-	Branch            string   `json:"branch,omitempty"`
-	RecoveryRef       string   `json:"recovery_ref,omitempty"`
-	RecoverablePath   string   `json:"recoverable_path,omitempty"`
-	FilesChanged      []string `json:"files_changed,omitempty"`
-	FilesChangedTotal int      `json:"files_changed_total,omitempty"`
-	BundleDir         string   `json:"bundle_dir,omitempty"`
-	ArtifactRefs      []string `json:"artifact_refs,omitempty"`
-	DiffBytes         int64    `json:"-"`
-	StateChanged      bool     `json:"-"`
-	ArtChanged        bool     `json:"-"`
-	PreserveErr       string   `json:"preserve_err,omitempty"`
-	PreserveConfirmed bool     `json:"-"`
-	WorktreeDir       string   `json:"-"`
+type IntegrationInput struct {
+	CandidateSHA string `json:"candidate_sha"`
+	TaskID       string `json:"task_id"`
 }
 
+type CandidateManifest struct {
+	ArtifactDigest  string             `json:"artifact_digest"`
+	BaseSHA         string             `json:"base_sha"`
+	CandidateSHA    string             `json:"candidate_sha"`
+	IntegrationOf   []IntegrationInput `json:"integration_of,omitempty"`
+	RepoID          string             `json:"repo_id"`
+	VerifierVersion string             `json:"verifier_version"`
+}
+
+// EvidenceManifest is serialized as canonical JSON (lexicographical key order, no extra whitespace, single LF).
 type EvidenceManifest struct {
-	TaskID       string            `json:"task_id"`
-	TurnID       string            `json:"turn_id"`
-	Branch       string            `json:"branch"`
-	BaseSHA      string            `json:"base_sha"`
-	SubjectSHA   string            `json:"subject_sha"`
-	ExitCode     int               `json:"exit_code"`
-	FilesChanged []string          `json:"files_changed"`
-	SHA256       map[string]string `json:"sha256"`
+	BaseSHA         string             `json:"base_sha"`
+	CandidateSHA    string             `json:"candidate_sha"`
+	DiffBytes       int64              `json:"diff_bytes"`
+	DiffSHA256      string             `json:"diff_sha256"`
+	Format          int                `json:"format"`
+	IntegrationOf   []IntegrationInput `json:"integration_of,omitempty"`
+	RepoID          string             `json:"repo_id"`
+	VerifierVersion string             `json:"verifier_version"`
 }
 
-type worktreeMeta struct {
-	PID         int    `json:"pid"`
-	Repo        string `json:"repo"`
-	Worktree    string `json:"worktree"`
-	BaseDir     string `json:"base_dir"`
-	GoalID      string `json:"goal_id,omitempty"`
-	TaskID      string `json:"task_id,omitempty"`
-	TurnID      string `json:"turn_id,omitempty"`
-	Owner       string `json:"owner,omitempty"`
-	CreatedAtMS int64  `json:"created_at_ms"`
+type EvidenceResult struct {
+	BaseSHA           string             `json:"base_sha,omitempty"`
+	SubjectSHA        string             `json:"subject_sha,omitempty"`
+	RecoveryRef       string             `json:"recovery_ref,omitempty"`
+	RecoverablePath   string             `json:"recoverable_path,omitempty"`
+	FilesChanged      []string           `json:"files_changed,omitempty"`
+	FilesChangedTotal int                `json:"files_changed_total,omitempty"`
+	BundleDir         string             `json:"bundle_dir,omitempty"`
+	ArtifactDigest    string             `json:"artifact_digest,omitempty"`
+	ArtifactRefs      []string           `json:"artifact_refs,omitempty"`
+	Candidate         *CandidateManifest `json:"-"`
+	DiffBytes         int64              `json:"-"`
+	StateChanged      bool               `json:"-"`
+	ArtChanged        bool               `json:"-"`
+	PreserveErr       string             `json:"preserve_err,omitempty"`
+	PreserveConfirmed bool               `json:"-"`
+	WorktreeDir       string             `json:"-"`
+}
+
+type runStateMarker struct {
+	PID            int    `json:"pid"`
+	TaskID         string `json:"task_id"`
+	TurnID         string `json:"turn_id"`
+	WorktreePath   string `json:"worktree_path"`
+	CleanupAllowed bool   `json:"cleanup_allowed"`
 }
 
 type WorkSessionOpts struct {
@@ -89,69 +112,278 @@ type WorkSessionOpts struct {
 	Workdir          string
 	NoWorktree       bool
 	StartRef         string
-	ExpectedSHA      string
-	RequireTargetRef bool
-	GoalID           string
+	RequireExactSHA  bool
 	TaskID           string
 	TurnID           string
-	Owner            string
-	TempRoot         string
 }
 
 type PreserveOpts struct {
-	PreservePrefix string
-	ArtifactDir    string
-	TaskID         string
-	TurnID         string
-	Attempt        int
-	CreateBranch   bool
-	IsLeaseValid   func() bool
+	ArtifactDir     string
+	RepoID          string
+	VerifierVersion string
+	TaskID          string
+	TurnID          string
+	Attempt         int
+	IsBuilder       bool
+	IsLeaseValid    func() bool
 }
 
 type workSession struct {
-	Dir         string
-	Repo        string
-	BaseDir     string
-	BaseSHA     string
-	VerifiedSHA string
-	Isolated    bool
-	Keep        bool
-	repoMu      *sync.Mutex
-	mu          sync.Mutex
-	cleaned     bool
+	Dir            string
+	Repo           string
+	GitCommonDir   string
+	RunDir         string
+	RunKey         string
+	TaskID         string
+	TurnID         string
+	BaseSHA        string
+	VerifiedSHA    string
+	Isolated       bool
+	CleanupAllowed bool
+	repoMu         *sync.Mutex
+	mu             sync.Mutex
+	cleaned        bool
 }
 
-func (ws *workSession) MarkKeepForRecovery() {
-	if ws == nil {
-		return
+func ValidateRepoID(s string) error {
+	if !reRepoID.MatchString(s) {
+		return fmt.Errorf("invalid repo_id %q", s)
+	}
+	return nil
+}
+
+func ValidateVerifierVersion(s string) error {
+	if !reVerifierVersion.MatchString(s) {
+		return fmt.Errorf("invalid verifier_version %q", s)
+	}
+	return nil
+}
+
+func ValidateGitOID(s string) error {
+	if !reGitOID40.MatchString(s) && !reGitOID64.MatchString(s) {
+		return fmt.Errorf("invalid git OID %q (must be 40 or 64 lowercase hex)", s)
+	}
+	if strings.Trim(s, "0") == "" {
+		return fmt.Errorf("git OID must be nonzero: %q", s)
+	}
+	return nil
+}
+
+func ValidateSHA256Hex(s string) error {
+	if !reSHA256Hex.MatchString(s) {
+		return fmt.Errorf("invalid sha256 hex %q", s)
+	}
+	return nil
+}
+
+func ValidateIntegrationInputs(inputs []IntegrationInput, oidWidth int) error {
+	if len(inputs) == 0 || len(inputs) > 256 {
+		return fmt.Errorf("integration_of must contain 1..256 entries (got %d)", len(inputs))
+	}
+	for i, in := range inputs {
+		if !reTaskID.MatchString(in.TaskID) {
+			return fmt.Errorf("invalid integration_of[%d].task_id %q", i, in.TaskID)
+		}
+		if err := ValidateGitOID(in.CandidateSHA); err != nil {
+			return fmt.Errorf("invalid integration_of[%d].candidate_sha: %w", i, err)
+		}
+		if len(in.CandidateSHA) != oidWidth {
+			return fmt.Errorf("integration_of[%d].candidate_sha width %d != %d", i, len(in.CandidateSHA), oidWidth)
+		}
+		if i > 0 && in.TaskID <= inputs[i-1].TaskID {
+			return fmt.Errorf("integration_of must be strictly ascending unique ASCII task_id (%q <= %q)", in.TaskID, inputs[i-1].TaskID)
+		}
+	}
+	return nil
+}
+
+func ValidateCandidateManifest(m CandidateManifest, allowIntegrated bool) error {
+	if err := ValidateRepoID(m.RepoID); err != nil {
+		return err
+	}
+	if err := ValidateGitOID(m.BaseSHA); err != nil {
+		return fmt.Errorf("base_sha: %w", err)
+	}
+	if err := ValidateGitOID(m.CandidateSHA); err != nil {
+		return fmt.Errorf("candidate_sha: %w", err)
+	}
+	if len(m.BaseSHA) != len(m.CandidateSHA) {
+		return fmt.Errorf("base_sha and candidate_sha OID widths differ (%d vs %d)", len(m.BaseSHA), len(m.CandidateSHA))
+	}
+	if err := ValidateSHA256Hex(m.ArtifactDigest); err != nil {
+		return fmt.Errorf("artifact_digest: %w", err)
+	}
+	if err := ValidateVerifierVersion(m.VerifierVersion); err != nil {
+		return err
+	}
+	if len(m.IntegrationOf) > 0 {
+		if !allowIntegrated {
+			return errors.New("integration_of is forbidden on leaf candidate")
+		}
+		if err := ValidateIntegrationInputs(m.IntegrationOf, len(m.CandidateSHA)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// SerializeCanonicalManifest encodes EvidenceManifest as canonical JSON (sorted keys,
+// no insignificant whitespace, UTF-8, single trailing LF).
+func SerializeCanonicalManifest(m EvidenceManifest) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(m); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// ComputeRunKey returns lowercase hex SHA256(UTF8(task_id) || 0x00 || UTF8(turn_id)).
+func ComputeRunKey(taskID, turnID string) string {
+	h := sha256.New()
+	_, _ = h.Write([]byte(taskID))
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(turnID))
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func RecoveryRefName(runKey string) string {
+	return "refs/loopd/recovery/" + runKey
+}
+
+func ResolveGitCommonDir(ctx context.Context, repo string) (string, error) {
+	out, stderr, err := gitRunStdout(ctx, repo, "rev-parse", "--git-common-dir")
+	if err != nil || out == "" {
+		return "", fmt.Errorf("git rev-parse --git-common-dir: %v: %s", err, stderr)
+	}
+	if !filepath.IsAbs(out) {
+		out = filepath.Join(repo, out)
+	}
+	return canonicalPath(out), nil
+}
+
+func ResolveArtifactDir(ctx context.Context, repo, explicitDir string) (string, error) {
+	if d := strings.TrimSpace(explicitDir); d != "" {
+		return filepath.Abs(d)
+	}
+	if r := strings.TrimSpace(repo); r != "" {
+		g, err := ResolveGitCommonDir(ctx, r)
+		if err != nil {
+			return "", err
+		}
+		return filepath.Join(g, "loopd", "artifacts"), nil
+	}
+	return "", nil
+}
+
+func canonicalPath(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	if eval, err := filepath.EvalSymlinks(abs); err == nil {
+		return eval
+	}
+	return abs
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmpPath := filepath.Join(dir, ".tmp-"+strings.ToLower(rand.Text()[:12]))
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
+}
+
+func writeRunStateMarker(runDir string, marker runStateMarker) error {
+	b, err := json.Marshal(marker)
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(filepath.Join(runDir, runStateFilename), append(b, '\n'), 0o644)
+}
+
+func (ws *workSession) setCleanupAllowed(allowed bool) error {
+	if ws == nil || !ws.Isolated {
+		return nil
 	}
 	ws.mu.Lock()
-	ws.Keep = true
-	baseDir := ws.BaseDir
-	ws.mu.Unlock()
-	if ws.Isolated && baseDir != "" {
-		_ = os.WriteFile(filepath.Join(baseDir, keepRecoverySentinel), []byte("keep\n"), 0o644)
+	ws.CleanupAllowed = allowed
+	runDir := ws.RunDir
+	marker := runStateMarker{
+		PID:            os.Getpid(),
+		TaskID:         ws.TaskID,
+		TurnID:         ws.TurnID,
+		WorktreePath:   ws.Dir,
+		CleanupAllowed: allowed,
 	}
+	ws.mu.Unlock()
+	if runDir == "" {
+		return nil
+	}
+	return writeRunStateMarker(runDir, marker)
 }
 
 func (ws *workSession) AllowCleanup() {
-	if ws == nil {
-		return
-	}
-	ws.mu.Lock()
-	ws.Keep = false
-	ws.mu.Unlock()
+	_ = ws.setCleanupAllowed(true)
 }
 
+func (ws *workSession) ForbidCleanup() {
+	_ = ws.setCleanupAllowed(false)
+}
+
+// Cleanup removes the managed worktree ONLY when cleanup_allowed is positively true
+// both in memory and in state.json AND the worktree contains no unpreserved changes.
 func (ws *workSession) Cleanup() error {
 	if ws == nil || !ws.Isolated {
 		return nil
 	}
 	ws.mu.Lock()
 	defer ws.mu.Unlock()
-	if ws.Keep || ws.cleaned {
+	if !ws.CleanupAllowed || ws.cleaned {
 		return nil
 	}
+	raw, err := os.ReadFile(filepath.Join(ws.RunDir, runStateFilename))
+	if err != nil {
+		return fmt.Errorf("refusing cleanup without readable state.json: %w", err)
+	}
+	var marker runStateMarker
+	if err := json.Unmarshal(raw, &marker); err != nil || !marker.CleanupAllowed {
+		return errors.New("refusing cleanup: state.json cleanup_allowed is not true")
+	}
+	if _, statErr := os.Stat(ws.Dir); statErr == nil {
+		stCtx, stCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		stOut, stStderr, stErr := gitRunStdout(stCtx, ws.Dir, "status", "--porcelain")
+		stCancel()
+		if stErr != nil {
+			return fmt.Errorf("refusing cleanup: git status failed: %v: %s", stErr, stStderr)
+		}
+		if strings.TrimSpace(stOut) != "" {
+			return errors.New("refusing cleanup: worktree has unpreserved dirty files")
+		}
+	}
+
 	if ws.repoMu != nil {
 		ws.repoMu.Lock()
 	}
@@ -166,229 +398,231 @@ func (ws *workSession) Cleanup() error {
 			return fmt.Errorf("git worktree remove %s: %v: %s", ws.Dir, rmErr, stderr)
 		}
 	}
-	if err := os.RemoveAll(ws.BaseDir); err != nil {
-		return fmt.Errorf("remove worktree base %s: %w", ws.BaseDir, err)
+	if err := os.RemoveAll(ws.RunDir); err != nil {
+		return fmt.Errorf("remove run dir %s: %w", ws.RunDir, err)
 	}
 	ws.cleaned = true
 	return nil
 }
 
-func canonicalPath(p string) string {
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		return filepath.Clean(p)
-	}
-	if eval, err := filepath.EvalSymlinks(abs); err == nil {
-		return eval
-	}
-	return abs
-}
-
-func writeWorktreeMeta(base, repo, wt string, opts WorkSessionOpts) error {
-	meta := worktreeMeta{
-		PID:         os.Getpid(),
-		Repo:        canonicalPath(repo),
-		Worktree:    wt,
-		BaseDir:     base,
-		GoalID:      opts.GoalID,
-		TaskID:      opts.TaskID,
-		TurnID:      opts.TurnID,
-		Owner:       opts.Owner,
-		CreatedAtMS: time.Now().UnixMilli(),
-	}
-	b, err := json.MarshalIndent(meta, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(base, "meta.json"), append(b, '\n'), 0o644)
-}
-
-// SweepOrphanWorktrees removes ONLY confirmed dead-PID orphan worktrees belonging to repo
-// that are not marked KEEP_RECOVERY, using targeted git worktree remove (never global prune).
-func SweepOrphanWorktrees(ctx context.Context, repo, tempRoot string, logger *log.Logger) (int, error) {
+// SweepOrphanWorktrees reaps ONLY dead-PID, positively cleanup_allowed, clean worktrees
+// under <git-common-dir>/loopd/runs/. Missing, corrupt, ambiguous, dirty, live-PID, or
+// unconfirmed markers are ALWAYS retained and reported.
+func SweepOrphanWorktrees(ctx context.Context, repo string, logger *log.Logger) (int, error) {
 	if strings.TrimSpace(repo) == "" {
 		return 0, nil
 	}
-	if strings.TrimSpace(tempRoot) == "" {
-		tempRoot = os.TempDir()
-	}
-	entries, err := os.ReadDir(tempRoot)
+	g, err := ResolveGitCommonDir(ctx, repo)
 	if err != nil {
 		return 0, err
 	}
-	wantRepo := canonicalPath(repo)
+	runsRoot := filepath.Join(g, "loopd", "runs")
+	entries, err := os.ReadDir(runsRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, err
+	}
 	selfPID := os.Getpid()
 	swept := 0
 	var errs []error
 	for _, entry := range entries {
-		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "loop-runner-wt-") {
+		runDir := filepath.Join(runsRoot, entry.Name())
+		lst, lErr := os.Lstat(runDir)
+		if lErr != nil || !lst.IsDir() || lst.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
-		base := filepath.Join(tempRoot, entry.Name())
-		if _, err := os.Stat(filepath.Join(base, keepRecoverySentinel)); err == nil {
+		statePath := filepath.Join(runDir, runStateFilename)
+		stInfo, stErr := os.Lstat(statePath)
+		if stErr != nil || !stInfo.Mode().IsRegular() {
 			if logger != nil {
-				logger.Printf("orphan sweep: preserving recovery worktree %s", base)
+				logger.Printf("startup sweep: retaining run dir without valid state.json: %s", runDir)
 			}
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(base, "meta.json"))
+		raw, err := os.ReadFile(statePath)
 		if err != nil {
+			if logger != nil {
+				logger.Printf("startup sweep: retaining unreadable run dir %s: %v", runDir, err)
+			}
 			continue
 		}
-		var meta worktreeMeta
-		if err := json.Unmarshal(raw, &meta); err != nil {
+		var marker runStateMarker
+		if err := json.Unmarshal(raw, &marker); err != nil {
+			if logger != nil {
+				logger.Printf("startup sweep: retaining corrupt state.json in %s", runDir)
+			}
 			continue
 		}
-		if meta.PID <= 0 || meta.PID == selfPID || meta.Repo != wantRepo {
+		if !marker.CleanupAllowed {
+			if logger != nil {
+				logger.Printf("startup sweep: retaining unconfirmed/recovery worktree %s (task=%s turn=%s)", marker.WorktreePath, marker.TaskID, marker.TurnID)
+			}
 			continue
 		}
-		if !errors.Is(syscall.Kill(meta.PID, 0), syscall.ESRCH) {
+		if marker.PID <= 0 || marker.PID == selfPID || !errors.Is(syscall.Kill(marker.PID, 0), syscall.ESRCH) {
 			continue
 		}
-		wtPath := cmp.Or(meta.Worktree, filepath.Join(base, "wt"))
-		rctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		_, stderr, rmErr := gitRunStdout(rctx, repo, "worktree", "remove", "--force", wtPath)
-		cancel()
-		if rmErr != nil {
-			if _, statErr := os.Stat(wtPath); !errors.Is(statErr, os.ErrNotExist) {
-				errs = append(errs, fmt.Errorf("sweep %s (pid %d): %v: %s", wtPath, meta.PID, rmErr, stderr))
+		expectedWT := filepath.Join(runDir, "worktree")
+		if marker.WorktreePath != expectedWT {
+			if logger != nil {
+				logger.Printf("startup sweep: retaining ambiguous worktree_path %q (want %q)", marker.WorktreePath, expectedWT)
+			}
+			continue
+		}
+		wtInfo, wtStatErr := os.Lstat(expectedWT)
+		if wtStatErr == nil {
+			if !wtInfo.IsDir() || wtInfo.Mode()&os.ModeSymlink != 0 {
 				continue
 			}
+			sctx, scancel := context.WithTimeout(ctx, 10*time.Second)
+			stOut, _, gitStErr := gitRunStdout(sctx, expectedWT, "status", "--porcelain")
+			scancel()
+			if gitStErr != nil || strings.TrimSpace(stOut) != "" {
+				if logger != nil {
+					logger.Printf("startup sweep: retaining dirty or unreadable worktree %s", expectedWT)
+				}
+				continue
+			}
+			rctx, rcancel := context.WithTimeout(ctx, 10*time.Second)
+			_, stderr, rmErr := gitRunStdout(rctx, repo, "worktree", "remove", "--force", expectedWT)
+			rcancel()
+			if rmErr != nil {
+				if _, e := os.Stat(expectedWT); !errors.Is(e, os.ErrNotExist) {
+					errs = append(errs, fmt.Errorf("sweep %s: %v: %s", expectedWT, rmErr, stderr))
+					continue
+				}
+			}
+		} else if !errors.Is(wtStatErr, os.ErrNotExist) {
+			continue
 		}
-		if err := os.RemoveAll(base); err != nil {
-			errs = append(errs, fmt.Errorf("sweep remove %s: %w", base, err))
+		if err := os.RemoveAll(runDir); err != nil {
+			errs = append(errs, fmt.Errorf("sweep remove %s: %w", runDir, err))
 			continue
 		}
 		swept++
 		if logger != nil {
-			logger.Printf("orphan sweep: removed dead-pid=%d worktree %s (task=%s turn=%s)", meta.PID, wtPath, meta.TaskID, meta.TurnID)
+			logger.Printf("startup sweep: removed clean dead-pid=%d worktree %s", marker.PID, expectedWT)
 		}
 	}
 	return swept, errors.Join(errs...)
 }
 
-func shaMatchesExpected(resolved, expected string) bool {
-	r := strings.ToLower(strings.TrimSpace(resolved))
-	e := strings.ToLower(strings.TrimSpace(expected))
-	if e == "" {
-		return true
-	}
-	return r == e || (len(e) >= 7 && len(e) < len(r) && strings.HasPrefix(r, e))
-}
-
 func prepareWorkSession(ctx context.Context, repoMu *sync.Mutex, opts WorkSessionOpts) (*workSession, error) {
 	ref := strings.TrimSpace(opts.StartRef)
-	needTarget := opts.RequireTargetRef || ref != ""
 	repo := strings.TrimSpace(opts.Repo)
 	workdir := strings.TrimSpace(opts.Workdir)
 
-	if needTarget {
-		gitDir := cmp.Or(repo, workdir)
-		if gitDir == "" {
+	if opts.RequireExactSHA {
+		if err := ValidateGitOID(ref); err != nil {
+			return nil, &TargetRefError{Ref: ref, Err: err}
+		}
+		if repo == "" {
 			return nil, &TargetRefError{Ref: ref, Err: errors.New("no git repository configured (--repo)")}
 		}
-		if repoMu != nil && repo != "" {
-			repoMu.Lock()
+		if opts.NoWorktree {
+			return nil, &TargetRefError{Ref: ref, Err: errors.New("formal review requires isolated Git worktree")}
 		}
-		resolvedSHA, stderr, err := gitRunStdout(ctx, gitDir, "rev-parse", "--verify", ref+"^{commit}")
-		if err != nil {
-			if repoMu != nil && repo != "" {
-				repoMu.Unlock()
-			}
-			return nil, &TargetRefError{Ref: ref, Err: fmt.Errorf("%v: %s", err, stderr)}
-		}
-		if !shaMatchesExpected(resolvedSHA, opts.ExpectedSHA) {
-			if repoMu != nil && repo != "" {
-				repoMu.Unlock()
-			}
-			return nil, &TargetRefError{Ref: ref, Err: fmt.Errorf("resolved %s does not match expected %s", resolvedSHA, opts.ExpectedSHA)}
-		}
-		if repo == "" || opts.NoWorktree {
-			if repoMu != nil && repo != "" {
-				repoMu.Unlock()
-			}
-			dir := cmp.Or(workdir, repo, ".")
-			actualHEAD, headStderr, headErr := gitRunStdout(ctx, dir, "rev-parse", "HEAD")
-			if headErr != nil {
-				return nil, &TargetRefError{Ref: ref, Err: fmt.Errorf("read workdir HEAD: %v: %s", headErr, headStderr)}
-			}
-			if actualHEAD != resolvedSHA {
-				return nil, &TargetRefError{Ref: ref, Err: fmt.Errorf("workdir HEAD %s != required %s", actualHEAD, resolvedSHA)}
-			}
-			return &workSession{Dir: dir, Repo: repo, BaseSHA: actualHEAD, VerifiedSHA: resolvedSHA, Isolated: false}, nil
-		}
-
-		base, mkErr := os.MkdirTemp(opts.TempRoot, "loop-runner-wt-*")
-		if mkErr != nil {
-			if repoMu != nil {
-				repoMu.Unlock()
-			}
-			return nil, mkErr
-		}
-		wt := filepath.Join(base, "wt")
-		_ = writeWorktreeMeta(base, repo, wt, opts)
-		_, addStderr, addErr := gitRunStdout(ctx, repo, "worktree", "add", "--detach", wt, resolvedSHA)
-		if repoMu != nil {
-			repoMu.Unlock()
-		}
-		if addErr != nil {
-			cleanupFailedWorktreeAdd(repoMu, repo, wt, base)
-			return nil, fmt.Errorf("git worktree add: %v: %s", addErr, addStderr)
-		}
-		actualHEAD, headStderr, headErr := gitRunStdout(ctx, wt, "rev-parse", "HEAD")
-		if headErr != nil || actualHEAD != resolvedSHA {
-			cleanupFailedWorktreeAdd(repoMu, repo, wt, base)
-			return nil, fmt.Errorf("worktree HEAD verification failed: got %q want %s (err=%v %s)", actualHEAD, resolvedSHA, headErr, headStderr)
-		}
-		return &workSession{
-			Dir:         wt,
-			Repo:        repo,
-			BaseDir:     base,
-			BaseSHA:     actualHEAD,
-			VerifiedSHA: resolvedSHA,
-			Isolated:    true,
-			Keep:        true,
-			repoMu:      repoMu,
-		}, nil
 	}
 
 	if repo == "" || opts.NoWorktree {
 		return &workSession{Dir: cmp.Or(workdir, repo, "."), Repo: repo, Isolated: false}, nil
 	}
-	base, err := os.MkdirTemp(opts.TempRoot, "loop-runner-wt-*")
+
+	gitCommonDir, err := ResolveGitCommonDir(ctx, repo)
 	if err != nil {
+		if opts.RequireExactSHA {
+			return nil, &TargetRefError{Ref: ref, Err: err}
+		}
 		return nil, err
 	}
-	wt := filepath.Join(base, "wt")
-	_ = writeWorktreeMeta(base, repo, wt, opts)
+
+	targetCommit := "HEAD"
+	if opts.RequireExactSHA {
+		if repoMu != nil {
+			repoMu.Lock()
+		}
+		resolvedSHA, stderr, rErr := gitRunStdout(ctx, repo, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+		if repoMu != nil {
+			repoMu.Unlock()
+		}
+		if rErr != nil || resolvedSHA != ref {
+			return nil, &TargetRefError{Ref: ref, Err: fmt.Errorf("commit unresolved or mismatched (got %q err=%v %s)", resolvedSHA, rErr, stderr)}
+		}
+		targetCommit = resolvedSHA
+	} else if ref != "" {
+		if repoMu != nil {
+			repoMu.Lock()
+		}
+		resolvedSHA, stderr, rErr := gitRunStdout(ctx, repo, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
+		if repoMu != nil {
+			repoMu.Unlock()
+		}
+		if rErr != nil || resolvedSHA == "" {
+			return nil, &TargetRefError{Ref: ref, Err: fmt.Errorf("%v: %s", rErr, stderr)}
+		}
+		targetCommit = resolvedSHA
+	}
+
+	runKey := ComputeRunKey(opts.TaskID, opts.TurnID)
+	runDir := filepath.Join(gitCommonDir, "loopd", "runs", runKey)
+	wt := filepath.Join(runDir, "worktree")
+	if err := os.MkdirAll(runDir, 0o755); err != nil {
+		return nil, fmt.Errorf("mkdir run dir %s: %w", runDir, err)
+	}
+	if err := writeRunStateMarker(runDir, runStateMarker{
+		PID:            os.Getpid(),
+		TaskID:         opts.TaskID,
+		TurnID:         opts.TurnID,
+		WorktreePath:   wt,
+		CleanupAllowed: false,
+	}); err != nil {
+		return nil, fmt.Errorf("write run state marker: %w", err)
+	}
+
 	if repoMu != nil {
 		repoMu.Lock()
 	}
-	_, stderr, err := gitRunStdout(ctx, repo, "worktree", "add", "--detach", wt, "HEAD")
+	_, stderr, addErr := gitRunStdout(ctx, repo, "worktree", "add", "--detach", wt, targetCommit)
 	if repoMu != nil {
 		repoMu.Unlock()
 	}
-	if err != nil {
-		cleanupFailedWorktreeAdd(repoMu, repo, wt, base)
-		return nil, fmt.Errorf("git worktree add: %v: %s", err, stderr)
+	if addErr != nil {
+		cleanupFailedWorktreeAdd(repoMu, repo, wt, runDir)
+		return nil, fmt.Errorf("git worktree add: %v: %s", addErr, stderr)
 	}
-	baseSHA, headStderr, shaErr := gitRunStdout(ctx, wt, "rev-parse", "HEAD")
-	if shaErr != nil || baseSHA == "" {
-		cleanupFailedWorktreeAdd(repoMu, repo, wt, base)
-		return nil, fmt.Errorf("git rev-parse HEAD in worktree: %v: %s", shaErr, headStderr)
+
+	actualHEAD, headStderr, headErr := gitRunStdout(ctx, wt, "rev-parse", "HEAD")
+	if headErr != nil || actualHEAD == "" {
+		cleanupFailedWorktreeAdd(repoMu, repo, wt, runDir)
+		return nil, fmt.Errorf("git rev-parse HEAD in worktree: %v: %s", headErr, headStderr)
+	}
+	if opts.RequireExactSHA && actualHEAD != targetCommit {
+		cleanupFailedWorktreeAdd(repoMu, repo, wt, runDir)
+		return nil, fmt.Errorf("worktree HEAD mismatch: got %s want %s", actualHEAD, targetCommit)
+	}
+	verifiedSHA := ""
+	if opts.RequireExactSHA {
+		verifiedSHA = actualHEAD
 	}
 	return &workSession{
-		Dir:      wt,
-		Repo:     repo,
-		BaseDir:  base,
-		BaseSHA:  baseSHA,
-		Isolated: true,
-		Keep:     true,
-		repoMu:   repoMu,
+		Dir:            wt,
+		Repo:           repo,
+		GitCommonDir:   gitCommonDir,
+		RunDir:         runDir,
+		RunKey:         runKey,
+		TaskID:         opts.TaskID,
+		TurnID:         opts.TurnID,
+		BaseSHA:        actualHEAD,
+		VerifiedSHA:    verifiedSHA,
+		Isolated:       true,
+		CleanupAllowed: false,
+		repoMu:         repoMu,
 	}, nil
 }
 
-func cleanupFailedWorktreeAdd(repoMu *sync.Mutex, repo, wt, base string) {
+func cleanupFailedWorktreeAdd(repoMu *sync.Mutex, repo, wt, runDir string) {
 	if repoMu != nil {
 		repoMu.Lock()
 	}
@@ -398,7 +632,7 @@ func cleanupFailedWorktreeAdd(repoMu *sync.Mutex, repo, wt, base string) {
 	if repoMu != nil {
 		repoMu.Unlock()
 	}
-	_ = os.RemoveAll(base)
+	_ = os.RemoveAll(runDir)
 }
 
 func commitDirtyWorktree(ctx context.Context, dir, taskID, turnID string, attempt int) (string, error) {
@@ -438,106 +672,66 @@ func commitDirtyWorktree(ctx context.Context, dir, taskID, turnID string, attemp
 	return headSHA, nil
 }
 
-// recoverLostLeaseWorktree preserves uncommitted/committed work ONLY to an isolated per-turn recovery
-// ref (refs/loopd-recovery/<task>-<turn>) via create-only CAS or leaves the worktree intact on disk.
-// It NEVER updates any shared refs/heads/* branch.
-func recoverLostLeaseWorktree(ws *workSession, repoMu *sync.Mutex, opts PreserveOpts, ev EvidenceResult) (EvidenceResult, error) {
-	ev.PreserveErr = ErrLeaseLostDuringPreserve.Error()
-	if ws == nil || !ws.Isolated {
-		return ev, ErrLeaseLostDuringPreserve
+// createPrivateRecoveryRef creates refs/loopd/recovery/<K> using strict create-only CAS
+// (git update-ref --no-deref R <sha> <ZERO_OID>) and independently verifies the resulting OID.
+// Existing ref is acceptable ONLY if already equal to <sha>; a collision with a different SHA FAILS.
+func createPrivateRecoveryRef(ctx context.Context, repoMu *sync.Mutex, repo, runKey, candidateSHA string) (string, error) {
+	if err := ValidateGitOID(candidateSHA); err != nil {
+		return "", fmt.Errorf("invalid candidate_sha for recovery ref: %w", err)
 	}
-	rctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
+	recRef := RecoveryRefName(runKey)
+	zeroOID := strings.Repeat("0", len(candidateSHA))
 
-	headSHA, _, headErr := gitRunStdout(rctx, ws.Dir, "rev-parse", "HEAD")
-	stOut, _, stErr := gitRunStdout(rctx, ws.Dir, "status", "--porcelain")
-	if headErr != nil || stErr != nil {
-		ws.MarkKeepForRecovery()
-		ev.RecoverablePath = ws.Dir
-		ev.PreserveConfirmed = false
-		return ev, ErrLeaseLostDuringPreserve
+	if repoMu != nil {
+		repoMu.Lock()
 	}
-	ev.SubjectSHA = headSHA
-	hasDirty := strings.TrimSpace(stOut) != ""
-	headMoved := ev.BaseSHA != "" && headSHA != "" && headSHA != ev.BaseSHA
-	if !hasDirty && !headMoved {
-		// Worktree has zero uncommitted or committed changes; safe to remove.
-		ev.PreserveConfirmed = true
-		return ev, ErrLeaseLostDuringPreserve
-	}
-	if hasDirty {
-		newSHA, err := commitDirtyWorktree(rctx, ws.Dir, opts.TaskID, opts.TurnID, opts.Attempt)
-		if err != nil {
-			ws.MarkKeepForRecovery()
-			ev.RecoverablePath = ws.Dir
-			ev.PreserveErr = fmt.Sprintf("%s (recovery commit failed: %v)", ErrLeaseLostDuringPreserve, err)
-			ev.PreserveConfirmed = false
-			return ev, ErrLeaseLostDuringPreserve
-		}
-		ev.SubjectSHA = newSHA
-	}
-	if ev.SubjectSHA != "" && ev.SubjectSHA != ev.BaseSHA {
-		recRef := "refs/loopd-recovery/" + sanitizeRefPart(opts.TaskID) + "-" + sanitizeRefPart(opts.TurnID)
-		zeroOID := strings.Repeat("0", len(ev.SubjectSHA))
-		if repoMu != nil {
-			repoMu.Lock()
-		}
-		_, refStderr, refErr := gitRunStdout(rctx, ws.Repo, "update-ref", recRef, ev.SubjectSHA, zeroOID)
+	defer func() {
 		if repoMu != nil {
 			repoMu.Unlock()
 		}
-		if refErr != nil {
-			ws.MarkKeepForRecovery()
-			ev.RecoverablePath = ws.Dir
-			ev.PreserveErr = fmt.Sprintf("%s (recovery ref failed: %v: %s)", ErrLeaseLostDuringPreserve, refErr, refStderr)
-			ev.PreserveConfirmed = false
-			return ev, ErrLeaseLostDuringPreserve
+	}()
+
+	_, refStderr, refErr := gitRunStdout(ctx, repo, "update-ref", "--no-deref", recRef, candidateSHA, zeroOID)
+	if refErr != nil {
+		// Acceptable ONLY if independently read and already equal to the exact intended commit.
+		existing, _, rErr := gitRunStdout(ctx, repo, "rev-parse", "--verify", "--quiet", recRef)
+		if rErr == nil && existing == candidateSHA {
+			return recRef, nil
 		}
-		ev.RecoveryRef = recRef
-		ev.PreserveConfirmed = true
+		return "", fmt.Errorf("git update-ref --no-deref %s failed (existing=%q): %v: %s", recRef, existing, refErr, refStderr)
+	}
+	verified, vStderr, vErr := gitRunStdout(ctx, repo, "rev-parse", "--verify", "--quiet", recRef)
+	if vErr != nil || verified != candidateSHA {
+		return "", fmt.Errorf("verify recovery ref %s: got %q want %s (%v %s)", recRef, verified, candidateSHA, vErr, vStderr)
+	}
+	return recRef, nil
+}
+
+// recoverLostLeaseWorktree cancels shared work and NEVER deletes the worktree or mutates shared refs.
+// If an exact committed OID is already known, bounded recovery creates only the private ref R;
+// otherwise the worktree is retained untouched.
+func recoverLostLeaseWorktree(ws *workSession, repoMu *sync.Mutex, ev EvidenceResult) (EvidenceResult, error) {
+	ev.PreserveErr = ErrLeaseLostDuringPreserve.Error()
+	ev.PreserveConfirmed = false
+	if ws == nil || !ws.Isolated {
 		return ev, ErrLeaseLostDuringPreserve
 	}
-	ws.MarkKeepForRecovery()
+	ws.ForbidCleanup()
 	ev.RecoverablePath = ws.Dir
-	ev.PreserveConfirmed = false
+
+	if ev.SubjectSHA != "" && ValidateGitOID(ev.SubjectSHA) == nil {
+		rctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		recRef, err := createPrivateRecoveryRef(rctx, repoMu, ws.Repo, ws.RunKey, ev.SubjectSHA)
+		cancel()
+		if err == nil {
+			ev.RecoveryRef = recRef
+		}
+	}
 	return ev, ErrLeaseLostDuringPreserve
 }
 
-func updateBranchCAS(ctx context.Context, repo, baseBranch, turnID, subjectSHA string) (string, error) {
-	zeroOID := strings.Repeat("0", len(subjectSHA))
-	fullRef := "refs/heads/" + baseBranch
-
-	existingSHA, _, existsErr := gitRunStdout(ctx, repo, "rev-parse", "--verify", "--quiet", fullRef)
-	if existsErr != nil {
-		// Create-only CAS: old-value must be zero OID.
-		_, refStderr, refErr := gitRunStdout(ctx, repo, "update-ref", fullRef, subjectSHA, zeroOID)
-		if refErr == nil {
-			return baseBranch, nil
-		}
-		// Re-check for race: if another writer created exact same SHA, treat as idempotent.
-		if racedSHA, _, rErr := gitRunStdout(ctx, repo, "rev-parse", "--verify", "--quiet", fullRef); rErr == nil && racedSHA == subjectSHA {
-			return baseBranch, nil
-		}
-		// Existing branch now exists with a different SHA or race occurred; try turn-scoped branch.
-		turnBranch := baseBranch + "-" + sanitizeRefPart(turnID)
-		if _, tStderr, tErr := gitRunStdout(ctx, repo, "update-ref", "refs/heads/"+turnBranch, subjectSHA, zeroOID); tErr != nil {
-			return "", fmt.Errorf("git update-ref %s: %v (%s); fallback %s: %v (%s)", fullRef, refErr, refStderr, turnBranch, tErr, tStderr)
-		}
-		return turnBranch, nil
-	}
-	if existingSHA == subjectSHA {
-		return baseBranch, nil
-	}
-	// Existing branch points to a different commit SHA: preserve existing ref and create turn-scoped branch via CAS.
-	turnBranch := baseBranch + "-" + sanitizeRefPart(turnID)
-	turnRef := "refs/heads/" + turnBranch
-	if _, tStderr, tErr := gitRunStdout(ctx, repo, "update-ref", turnRef, subjectSHA, zeroOID); tErr != nil {
-		if racedSHA, _, rErr := gitRunStdout(ctx, repo, "rev-parse", "--verify", "--quiet", turnRef); rErr == nil && racedSHA == subjectSHA {
-			return turnBranch, nil
-		}
-		return "", fmt.Errorf("git update-ref %s (create-only CAS): %v: %s", turnRef, tErr, tStderr)
-	}
-	return turnBranch, nil
+func canonicalDiffArgs(baseSHA, candidateSHA string) []string {
+	return []string{"diff", "--binary", "--full-index", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", baseSHA, candidateSHA, "--"}
 }
 
 func preserveWorktreeAndBundle(ctx context.Context, ws *workSession, repoMu *sync.Mutex, opts PreserveOpts, out Outcome) (EvidenceResult, error) {
@@ -556,182 +750,203 @@ func preserveWorktreeAndBundle(ctx context.Context, ws *workSession, repoMu *syn
 
 	failPreserve := func(err error) (EvidenceResult, error) {
 		if opts.IsLeaseValid != nil && !opts.IsLeaseValid() {
-			return recoverLostLeaseWorktree(ws, repoMu, opts, ev)
+			return recoverLostLeaseWorktree(ws, repoMu, ev)
 		}
 		ev.PreserveErr = err.Error()
 		ev.PreserveConfirmed = false
 		if ws != nil && ws.Isolated {
-			ws.MarkKeepForRecovery()
+			ws.ForbidCleanup()
 			ev.RecoverablePath = ws.Dir
 		}
 		return ev, err
 	}
 
-	var diffArgs, nameArgs []string
-	var allFilesChanged []string
+	if ws == nil || !ws.Isolated {
+		ev.PreserveConfirmed = true
+		return ev, nil
+	}
 
-	if ws != nil && ws.Isolated {
+	if !leaseOK() {
+		return recoverLostLeaseWorktree(ws, repoMu, ev)
+	}
+
+	headSHA, hStderr, err := gitRunStdout(pctx, ws.Dir, "rev-parse", "HEAD")
+	if err != nil || ValidateGitOID(headSHA) != nil {
+		return failPreserve(fmt.Errorf("git rev-parse HEAD: %v: %s", err, hStderr))
+	}
+	ev.SubjectSHA = headSHA
+
+	statusOut, stStderr, statusErr := gitRunStdout(pctx, ws.Dir, "status", "--porcelain")
+	if statusErr != nil {
+		return failPreserve(fmt.Errorf("git status --porcelain: %v: %s", statusErr, stStderr))
+	}
+	hasDirty := strings.TrimSpace(statusOut) != ""
+
+	if !opts.IsBuilder {
+		// Reviewer mode never creates builder commits or recovery refs.
+		ev.PreserveConfirmed = !hasDirty
+		if hasDirty {
+			return failPreserve(errors.New("reviewer worktree was dirtied during execution"))
+		}
+		return ev, nil
+	}
+
+	if hasDirty {
 		if !leaseOK() {
-			return recoverLostLeaseWorktree(ws, repoMu, opts, ev)
+			return recoverLostLeaseWorktree(ws, repoMu, ev)
 		}
-		headSHA, hStderr, err := gitRunStdout(pctx, ws.Dir, "rev-parse", "HEAD")
+		newSHA, err := commitDirtyWorktree(pctx, ws.Dir, opts.TaskID, opts.TurnID, opts.Attempt)
 		if err != nil {
-			return failPreserve(fmt.Errorf("git rev-parse HEAD: %v: %s", err, hStderr))
+			return failPreserve(err)
 		}
-		ev.SubjectSHA = headSHA
-
-		statusOut, stStderr, statusErr := gitRunStdout(pctx, ws.Dir, "status", "--porcelain")
-		if statusErr != nil {
-			return failPreserve(fmt.Errorf("git status --porcelain: %v: %s", statusErr, stStderr))
-		}
-		hasDirty := strings.TrimSpace(statusOut) != ""
-
-		if hasDirty && opts.CreateBranch {
-			if !leaseOK() {
-				return recoverLostLeaseWorktree(ws, repoMu, opts, ev)
-			}
-			newSHA, err := commitDirtyWorktree(pctx, ws.Dir, opts.TaskID, opts.TurnID, opts.Attempt)
-			if err != nil {
-				return failPreserve(err)
-			}
-			ev.SubjectSHA = newSHA
-			hasDirty = false
-		}
-
-		committedPastBase := ev.BaseSHA != "" && ev.SubjectSHA != "" && ev.SubjectSHA != ev.BaseSHA
-		if committedPastBase && opts.CreateBranch && opts.PreservePrefix != "" {
-			if !leaseOK() {
-				return recoverLostLeaseWorktree(ws, repoMu, opts, ev)
-			}
-			baseBranch := opts.PreservePrefix + sanitizeRefPart(opts.TaskID) + "-a" + strconv.Itoa(max(opts.Attempt, 1))
-			if repoMu != nil {
-				repoMu.Lock()
-			}
-			if !leaseOK() {
-				if repoMu != nil {
-					repoMu.Unlock()
-				}
-				return recoverLostLeaseWorktree(ws, repoMu, opts, ev)
-			}
-			branch, refErr := updateBranchCAS(pctx, ws.Repo, baseBranch, opts.TurnID, ev.SubjectSHA)
-			if repoMu != nil {
-				repoMu.Unlock()
-			}
-			if refErr != nil {
-				return failPreserve(refErr)
-			}
-			ev.Branch = branch
-		}
-
-		if hasDirty && !opts.CreateBranch {
-			ev.StateChanged = true
-			if _, addStderr, err := gitRunStdout(pctx, ws.Dir, "add", "-A"); err != nil {
-				return failPreserve(fmt.Errorf("git add -A (diff capture): %v: %s", err, addStderr))
-			}
-			if ev.BaseSHA != "" {
-				diffArgs = []string{"diff", "--cached", ev.BaseSHA}
-				nameArgs = []string{"diff", "--cached", "--name-only", ev.BaseSHA}
-			}
-		} else if committedPastBase {
-			ev.StateChanged = true
-			diffArgs = []string{"diff", ev.BaseSHA + ".." + ev.SubjectSHA}
-			nameArgs = []string{"diff", "--name-only", ev.BaseSHA + ".." + ev.SubjectSHA}
-		}
-
-		if len(nameArgs) > 0 {
-			files, err := gitRunLines(pctx, ws.Dir, nameArgs...)
-			if err != nil {
-				return failPreserve(fmt.Errorf("git %s: %w", strings.Join(nameArgs, " "), err))
-			}
-			slices.Sort(files)
-			allFilesChanged = files
-			ev.FilesChangedTotal = len(files)
-			if len(files) > maxRPCFilesChanged {
-				ev.FilesChanged = append([]string(nil), files[:maxRPCFilesChanged]...)
-			} else {
-				ev.FilesChanged = files
-			}
-		}
+		ev.SubjectSHA = newSHA
+		hasDirty = false
 	}
 
-	if strings.TrimSpace(opts.ArtifactDir) != "" {
-		bundleDir := filepath.Join(opts.ArtifactDir, sanitizeRefPart(opts.TaskID)+"-"+sanitizeRefPart(opts.TurnID))
-		if err := os.MkdirAll(bundleDir, 0o755); err != nil {
-			return failPreserve(fmt.Errorf("mkdir artifact bundle %s: %w", bundleDir, err))
-		}
+	if !leaseOK() {
+		return recoverLostLeaseWorktree(ws, repoMu, ev)
+	}
 
-		diffPath := filepath.Join(bundleDir, "diff.patch")
-		var diffSHA string
-		var diffBytes int64
-		if ws != nil && ws.Isolated && len(diffArgs) > 0 {
-			var err error
-			diffSHA, diffBytes, err = streamGitDiffToFile(pctx, ws.Dir, diffArgs, diffPath)
-			if err != nil {
-				return failPreserve(fmt.Errorf("stream diff.patch: %w", err))
-			}
+	// Create private immutable recovery ref R = refs/loopd/recovery/<K> via --no-deref ZERO_OID CAS.
+	// Runner NEVER updates refs/heads/loopd-work/* in v0.5.
+	recRef, err := createPrivateRecoveryRef(pctx, repoMu, ws.Repo, ws.RunKey, ev.SubjectSHA)
+	if err != nil {
+		return failPreserve(err)
+	}
+	ev.RecoveryRef = recRef
+
+	committedPastBase := ev.BaseSHA != "" && ev.SubjectSHA != "" && ev.SubjectSHA != ev.BaseSHA
+	var allFilesChanged []string
+	if committedPastBase {
+		ev.StateChanged = true
+		files, err := gitRunLines(pctx, ws.Dir, "diff", "--name-only", ev.BaseSHA, ev.SubjectSHA, "--")
+		if err != nil {
+			return failPreserve(fmt.Errorf("git diff --name-only: %w", err))
+		}
+		slices.Sort(files)
+		allFilesChanged = files
+		ev.FilesChangedTotal = len(files)
+		if len(files) > maxRPCFilesChanged {
+			ev.FilesChanged = append([]string(nil), files[:maxRPCFilesChanged]...)
 		} else {
-			if err := os.WriteFile(diffPath, nil, 0o644); err != nil {
-				return failPreserve(fmt.Errorf("write diff.patch: %w", err))
-			}
-			diffSHA = sha256HexBytes(nil)
+			ev.FilesChanged = files
 		}
-		ev.DiffBytes = diffBytes
-
-		stdoutBytes := []byte(out.Output)
-		stderrBytes := []byte(out.Stderr)
-		stdoutSHA := sha256HexBytes(stdoutBytes)
-		stderrSHA := sha256HexBytes(stderrBytes)
-
-		if err := os.WriteFile(filepath.Join(bundleDir, "stdout.log"), stdoutBytes, 0o644); err != nil {
-			return failPreserve(fmt.Errorf("write stdout.log: %w", err))
-		}
-		if err := os.WriteFile(filepath.Join(bundleDir, "stderr.log"), stderrBytes, 0o644); err != nil {
-			return failPreserve(fmt.Errorf("write stderr.log: %w", err))
-		}
-
-		filesChanged := allFilesChanged
-		if filesChanged == nil {
-			filesChanged = []string{}
-		}
-		manifest := EvidenceManifest{
-			TaskID:       opts.TaskID,
-			TurnID:       opts.TurnID,
-			Branch:       ev.Branch,
-			BaseSHA:      ev.BaseSHA,
-			SubjectSHA:   ev.SubjectSHA,
-			ExitCode:     out.ExitCode,
-			FilesChanged: filesChanged,
-			SHA256: map[string]string{
-				"diff.patch": diffSHA,
-				"stdout.log": stdoutSHA,
-				"stderr.log": stderrSHA,
-			},
-		}
-		manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
-		if err != nil {
-			return failPreserve(fmt.Errorf("marshal manifest.json: %w", err))
-		}
-		manifestBytes = append(manifestBytes, '\n')
-		manifestSHA := sha256HexBytes(manifestBytes)
-		if err := os.WriteFile(filepath.Join(bundleDir, "manifest.json"), manifestBytes, 0o644); err != nil {
-			return failPreserve(fmt.Errorf("write manifest.json: %w", err))
-		}
-		ev.BundleDir = bundleDir
-		ev.ArtifactRefs = []string{
-			"artifact://sha256/" + manifestSHA + "/manifest.json",
-			"artifact://sha256/" + diffSHA + "/diff.patch",
-		}
-	} else if ws != nil && ws.Isolated && len(diffArgs) > 0 {
-		_, diffBytes, err := streamGitDiffToWriter(pctx, ws.Dir, diffArgs, io.Discard)
-		if err != nil {
-			return failPreserve(fmt.Errorf("stream diff size: %w", err))
-		}
-		ev.DiffBytes = diffBytes
 	}
 
+	artRoot, err := ResolveArtifactDir(pctx, ws.Repo, opts.ArtifactDir)
+	if err != nil {
+		return failPreserve(fmt.Errorf("resolve artifact dir: %w", err))
+	}
+	if artRoot == "" {
+		return failPreserve(errors.New("artifact directory is empty"))
+	}
+
+	if !leaseOK() {
+		return recoverLostLeaseWorktree(ws, repoMu, ev)
+	}
+
+	manifestRepoID := cmp.Or(strings.TrimSpace(opts.RepoID), "local")
+	verVersion := cmp.Or(strings.TrimSpace(opts.VerifierVersion), "v1")
+	digest, bundleDir, diffBytes, err := publishArtifactBundle(pctx, ws.Repo, ws.Dir, artRoot, ev.BaseSHA, ev.SubjectSHA, manifestRepoID, verVersion)
+	if err != nil {
+		return failPreserve(err)
+	}
+	ev.ArtifactDigest = digest
+	ev.BundleDir = bundleDir
+	ev.DiffBytes = diffBytes
+	ev.ArtifactRefs = []string{"artifact://sha256/" + digest}
 	ev.ArtChanged = ev.DiffBytes > 0 || len(allFilesChanged) > 0
+	if strings.TrimSpace(opts.RepoID) != "" {
+		ev.Candidate = &CandidateManifest{
+			ArtifactDigest:  digest,
+			BaseSHA:         ev.BaseSHA,
+			CandidateSHA:    ev.SubjectSHA,
+			RepoID:          strings.TrimSpace(opts.RepoID),
+			VerifierVersion: verVersion,
+		}
+	}
+
+	// Final lease check before declaring preservation confirmed.
+	if !leaseOK() {
+		return recoverLostLeaseWorktree(ws, repoMu, ev)
+	}
 	ev.PreserveConfirmed = true
 	return ev, nil
+}
+
+// publishArtifactBundle writes diff.patch and canonical manifest.json into a private staging dir
+// on the same filesystem, syncs/closes/verifies all writes, and atomically publishes to
+// <artRoot>/sha256/<D>/ without ever overwriting an existing different bundle.
+func publishArtifactBundle(ctx context.Context, repo, wtDir, artRoot, baseSHA, candidateSHA, repoID, verifierVersion string) (string, string, int64, error) {
+	sha256Root := filepath.Join(artRoot, "sha256")
+	if err := os.MkdirAll(sha256Root, 0o755); err != nil {
+		return "", "", 0, fmt.Errorf("mkdir artifact sha256 root %s: %w", sha256Root, err)
+	}
+	stagingDir, err := os.MkdirTemp(sha256Root, ".staging-*")
+	if err != nil {
+		return "", "", 0, fmt.Errorf("mkdirtemp artifact staging: %w", err)
+	}
+	defer func() {
+		if stagingDir != "" {
+			_ = os.RemoveAll(stagingDir)
+		}
+	}()
+
+	diffPath := filepath.Join(stagingDir, "diff.patch")
+	diffSHA, diffBytes, err := streamGitDiffToFile(ctx, wtDir, canonicalDiffArgs(baseSHA, candidateSHA), diffPath)
+	if err != nil {
+		return "", "", 0, fmt.Errorf("stream diff.patch: %w", err)
+	}
+
+	manifest := EvidenceManifest{
+		BaseSHA:         baseSHA,
+		CandidateSHA:    candidateSHA,
+		DiffBytes:       diffBytes,
+		DiffSHA256:      diffSHA,
+		Format:          1,
+		RepoID:          repoID,
+		VerifierVersion: verifierVersion,
+	}
+	manifestBytes, err := SerializeCanonicalManifest(manifest)
+	if err != nil {
+		return "", "", 0, fmt.Errorf("serialize canonical manifest: %w", err)
+	}
+	digest := sha256HexBytes(manifestBytes)
+
+	manifestPath := filepath.Join(stagingDir, "manifest.json")
+	mf, err := os.OpenFile(manifestPath, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o644)
+	if err != nil {
+		return "", "", 0, fmt.Errorf("create manifest.json: %w", err)
+	}
+	if _, err := mf.Write(manifestBytes); err != nil {
+		_ = mf.Close()
+		return "", "", 0, fmt.Errorf("write manifest.json: %w", err)
+	}
+	if err := mf.Sync(); err != nil {
+		_ = mf.Close()
+		return "", "", 0, fmt.Errorf("sync manifest.json: %w", err)
+	}
+	if err := mf.Close(); err != nil {
+		return "", "", 0, fmt.Errorf("close manifest.json: %w", err)
+	}
+
+	finalDir := filepath.Join(sha256Root, digest)
+	if err := os.Rename(stagingDir, finalDir); err != nil {
+		// Target bundle already exists: NEVER replace it; independently verify it in full before reuse!
+		if _, statErr := os.Lstat(finalDir); statErr == nil {
+			if _, vErr := VerifyReviewBundle(ctx, repo, artRoot, candidateSHA, "artifact://sha256/"+digest, nil, repoID, baseSHA, verifierVersion); vErr != nil {
+				return "", "", 0, fmt.Errorf("existing bundle %s failed verification: %w", finalDir, vErr)
+			}
+			existingRaw, rErr := os.ReadFile(filepath.Join(finalDir, "manifest.json"))
+			if rErr != nil || !bytes.Equal(existingRaw, manifestBytes) {
+				return "", "", 0, fmt.Errorf("existing bundle %s manifest mismatch", finalDir)
+			}
+			return digest, finalDir, diffBytes, nil
+		}
+		return "", "", 0, fmt.Errorf("publish artifact bundle %s: %w", finalDir, err)
+	}
+	stagingDir = "" // published cleanly
+	return digest, finalDir, diffBytes, nil
 }
 
 type countingWriter struct {
@@ -751,10 +966,18 @@ func streamGitDiffToFile(ctx context.Context, dir string, args []string, destPat
 		return "", 0, err
 	}
 	shaHex, n, runErr := streamGitDiffToWriter(ctx, dir, args, f)
+	var syncErr error
+	if runErr == nil {
+		syncErr = f.Sync()
+	}
 	closeErr := f.Close()
 	if runErr != nil {
 		_ = os.Remove(destPath)
 		return "", 0, runErr
+	}
+	if syncErr != nil {
+		_ = os.Remove(destPath)
+		return "", 0, syncErr
 	}
 	if closeErr != nil {
 		_ = os.Remove(destPath)
@@ -833,24 +1056,13 @@ func (l *limitedBuffer) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func gitRun(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	stdout, stderr, err := gitRunStdout(ctx, dir, args...)
-	if err != nil && stderr != "" {
-		if stdout != "" {
-			return []byte(stdout + "\n" + stderr), err
-		}
-		return []byte(stderr), err
-	}
-	return []byte(stdout), err
-}
-
 func normalizeProbeArgv(argv []string, worktreeDir string) []string {
 	if worktreeDir == "" {
 		return argv
 	}
 	norm := make([]string, len(argv))
 	for i, a := range argv {
-		norm[i] = strings.ReplaceAll(a, worktreeDir, "<worktree>")
+		norm[i] = strings.ReplaceAll(a, worktreeDir, "$WORKTREE")
 	}
 	return norm
 }
@@ -883,17 +1095,18 @@ func sha256HexBytes(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func sha256HexFile(path string) (string, error) {
+func sha256HexFile(path string) (string, int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	defer f.Close()
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return "", err
+	n, err := io.Copy(h, f)
+	if err != nil {
+		return "", n, err
 	}
-	return hex.EncodeToString(h.Sum(nil)), nil
+	return hex.EncodeToString(h.Sum(nil)), n, nil
 }
 
 func splitNonEmptyLines(s string) []string {
@@ -904,21 +1117,4 @@ func splitNonEmptyLines(s string) []string {
 		}
 	}
 	return out
-}
-
-func sanitizeRefPart(s string) string {
-	mapped := strings.Map(func(r rune) rune {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
-			return r
-		}
-		return '-'
-	}, s)
-	for strings.Contains(mapped, "..") {
-		mapped = strings.ReplaceAll(mapped, "..", "-")
-	}
-	mapped = strings.Trim(mapped, ".-/")
-	if mapped == "" {
-		return "task"
-	}
-	return mapped
 }
