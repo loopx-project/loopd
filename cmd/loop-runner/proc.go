@@ -4,13 +4,39 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"os/exec"
-	"runtime"
-	"strings"
-	"sync/atomic"
-	"syscall"
+	"io"
+	"os"
 	"time"
 )
+
+func readBoundedUsage(r io.Reader, maxBytes int64) ([]byte, string) {
+	raw, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, "usage_file_read: " + err.Error()
+	}
+	if len(raw) == 0 {
+		return nil, "usage_file_empty"
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, "usage_file_too_large"
+	}
+	return raw, ""
+}
+
+func mkUsageDir(wsDir string) (string, error) {
+	for _, base := range []string{"", "/tmp"} {
+		cand, err := os.MkdirTemp(base, "loopd-usage-*")
+		if err != nil {
+			continue
+		}
+		if pathWithinDir(wsDir, cand) {
+			_ = os.RemoveAll(cand)
+			continue
+		}
+		return cand, nil
+	}
+	return "", errors.New("no temp dir outside worktree")
+}
 
 type cappedBuf struct {
 	buf       []byte
@@ -23,6 +49,7 @@ type ProcOpts struct {
 	OutputCap  int
 	KillGrace  time.Duration
 	WaitDelay  time.Duration
+	StdoutSink io.Writer
 }
 type ProcResult struct {
 	ExitCode          int
@@ -49,79 +76,19 @@ func RunProcess(ctx context.Context, argv []string, opts ProcOpts) ProcResult {
 	grace := cmp.Or(opts.KillGrace, 2*time.Second)
 	waitDelay := cmp.Or(opts.WaitDelay, 100*time.Millisecond)
 	outBuf, errBuf := &cappedBuf{cap: capB}, &cappedBuf{cap: capB}
-	cmd := exec.Command(argv[0], argv[1:]...)
+	var outW io.Writer = outBuf
+	if opts.StdoutSink != nil {
+		outW = io.MultiWriter(outBuf, opts.StdoutSink)
+	}
 	env := opts.Env
 	if env == nil {
 		env = sanitizedSubprocessEnv()
 	} else {
 		env = filterCredentialEnv(env)
 	}
-	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr, cmd.WaitDelay = opts.Dir, env, outBuf, errBuf, waitDelay
-	applySysProcAttr(cmd)
-	if opts.Stdin != "" {
-		cmd.Stdin = strings.NewReader(opts.Stdin)
-	}
-
-	// Lock the spawning OS thread until Wait completes so Linux Pdeathsig only fires if runner dies.
-	startCh := make(chan error, 1)
-	waitCh := make(chan error, 1)
-	var reaped atomic.Bool
-	go func() {
-		runtime.LockOSThread()
-		defer runtime.UnlockOSThread()
-		if err := cmd.Start(); err != nil {
-			startCh <- err
-			return
-		}
-		startCh <- nil
-		e := cmd.Wait()
-		reaped.Store(true)
-		waitCh <- e
-	}()
-	if err := <-startCh; err != nil {
-		return ProcResult{ExitCode: -1, Err: err}
-	}
-
-	pgid := cmd.Process.Pid
-	var err error
-	killed := false
-	select {
-	case err = <-waitCh:
-		if !errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH) {
-			killGroup(pgid, grace, &reaped)
-		}
-	case <-ctx.Done():
-		killed, err = true, ctx.Err()
-		killGroup(pgid, grace, &reaped)
-		<-waitCh
-	}
-
-	res := ProcResult{
-		Stdout:    string(outBuf.buf),
-		Stderr:    string(errBuf.buf),
-		Truncated: outBuf.truncated || errBuf.truncated,
-		Killed:    killed,
-		Err:       err,
-	}
-	if !killed && cmd.ProcessState != nil {
-		res.ExitCode = cmd.ProcessState.ExitCode()
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) && !errors.Is(err, exec.ErrWaitDelay) {
-			res.Err = nil
-		}
-	} else if err != nil {
-		res.ExitCode = -1
-	}
+	res := runProcessPlatform(ctx, argv, opts, env, grace, waitDelay, outW, errBuf)
+	res.Stdout = string(outBuf.buf)
+	res.Stderr = string(errBuf.buf)
+	res.Truncated = outBuf.truncated || errBuf.truncated
 	return res
-}
-
-func killGroup(pgid int, grace time.Duration, reaped *atomic.Bool) {
-	for i, sig := range [2]syscall.Signal{syscall.SIGTERM, syscall.SIGKILL} {
-		_ = syscall.Kill(-pgid, sig)
-		for dl := time.Now().Add([2]time.Duration{grace, 2 * time.Second}[i]); !time.Now().After(dl); time.Sleep(15 * time.Millisecond) {
-			if reaped.Load() && errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH) {
-				return
-			}
-		}
-	}
 }
