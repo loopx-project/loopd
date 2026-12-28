@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -128,37 +129,37 @@ func (p *poolState) markDone() bool {
 func main() {
 	host, _ := os.Hostname()
 	var cfg Config
-	flag.StringVar(&cfg.Socket, "socket", "", "loopd UDS socket path")
-	flag.StringVar(&cfg.AuthToken, "auth-token", "", "auth credential token (default $LOOPD_AUTH_TOKEN)")
+	flag.StringVar(&cfg.Socket, "socket", "", "loopd UDS socket")
+	flag.StringVar(&cfg.AuthToken, "auth-token", "", "auth token (default $LOOPD_AUTH_TOKEN)")
 	flag.StringVar(&cfg.GoalID, "goal", "", "goal ID (required)")
-	flag.StringVar(&cfg.Owner, "owner", "", "lease owner / agent ID (default <host>-<pid> when unauthenticated; server-stamped when --auth-token is set)")
+	flag.StringVar(&cfg.Owner, "owner", "", "lease owner / agent ID")
 	flag.StringVar(&cfg.Adapter, "adapter", "codex", "adapter: codex|claude|cmd")
-	flag.StringVar(&cfg.CmdTemplate, "cmd-template", "", "shell command for --adapter cmd")
-	flag.StringVar(&cfg.Repo, "repo", "", "git repo for detached worktree isolation")
+	flag.StringVar(&cfg.CmdTemplate, "cmd-template", "", "command for --adapter cmd")
+	flag.StringVar(&cfg.Repo, "repo", "", "git repo for worktree isolation")
 	flag.StringVar(&cfg.Workdir, "workdir", "", "working directory")
 	flag.BoolVar(&cfg.NoWorktree, "no-worktree", false, "disable worktree isolation")
-	flag.BoolVar(&cfg.AllowSharedWorkdir, "allow-shared-workdir", false, "explicitly allow --workers > 1 without worktree isolation")
+	flag.BoolVar(&cfg.AllowSharedWorkdir, "allow-shared-workdir", false, "allow --workers > 1 without worktree isolation")
 	flag.Int64Var(&cfg.LeaseTTLMs, "lease-ttl-ms", 60000, "lease TTL ms")
-	flag.DurationVar(&cfg.TaskTimeout, "task-timeout", defaultTaskTimeout, "per-task execution timeout (positive duration)")
+	flag.DurationVar(&cfg.TaskTimeout, "task-timeout", defaultTaskTimeout, "per-task timeout")
 	flag.IntVar(&cfg.ReserveUnits, "reserve-units", 0, "budget units per turn (0 = skip)")
 	flag.Int64Var(&cfg.WatchTimeoutMs, "watch-timeout-ms", 25000, "turn.watch timeout ms")
-	flag.BoolVar(&cfg.Once, "once", false, "claim at most 1 task across the process then exit")
+	flag.BoolVar(&cfg.Once, "once", false, "claim at most 1 task then exit")
 	flag.IntVar(&cfg.MaxTasks, "max-tasks", 0, "max tasks to run (0 = unlimited)")
-	flag.BoolVar(&cfg.DryRun, "dry-run", false, "print ready task without mutating loopd")
-	flag.BoolVar(&cfg.Board, "board", false, "enable opt-in board perception, registration, and posting")
-	flag.StringVar(&cfg.Channel, "channel", "main", "board channel name")
-	flag.StringVar(&cfg.Role, "role", "", "board member role (default: reviewer in reviewer mode; empty otherwise)")
-	flag.StringVar(&cfg.NotifyOnDone, "notify-on-done", "", "comma-separated board mention targets on task settle")
-	flag.IntVar(&cfg.MaxHops, "max-hops", 3, "max consecutive no-progress board-triggered rounds before escalating")
-	flag.IntVar(&cfg.Workers, "workers", 1, "number of concurrent worker goroutines (>= 1)")
-	flag.StringVar(&cfg.RoleFilter, "role-filter", "", "filter tasks by role in task.list and task.claim")
-	flag.StringVar(&cfg.TagFilter, "tag-filter", "", "filter tasks by tag in task.list")
-	flag.StringVar(&cfg.PreserveBranchPrefix, "preserve-branch-prefix", "", "deprecated legacy flag (v0.5 publishes only to private refs/loopd/recovery/<K>)")
-	flag.StringVar(&cfg.ArtifactDir, "artifact-dir", "", "artifact bundle root (default <git-common-dir>/loopd/artifacts)")
-	flag.StringVar(&cfg.RepoID, "repo-id", "", "repository identity enabling candidate delivery manifest on task.complete")
-	flag.StringVar(&cfg.VerifierVersion, "verifier-version", "v1", "candidate/verification contract version")
-	flag.StringVar(&cfg.Mode, "mode", "builder", "execution mode: builder|reviewer")
-	flag.StringVar(&cfg.GateID, "gate-id", "", "default verifier gate ID for reviewer mode")
+	flag.BoolVar(&cfg.DryRun, "dry-run", false, "preview without mutating loopd")
+	flag.BoolVar(&cfg.Board, "board", false, "enable board perception/posting")
+	flag.StringVar(&cfg.Channel, "channel", "main", "board channel")
+	flag.StringVar(&cfg.Role, "role", "", "board role")
+	flag.StringVar(&cfg.NotifyOnDone, "notify-on-done", "", "board mention targets on settle")
+	flag.IntVar(&cfg.MaxHops, "max-hops", 3, "max no-progress board wakes")
+	flag.IntVar(&cfg.Workers, "workers", 1, "concurrent workers (>= 1)")
+	flag.StringVar(&cfg.RoleFilter, "role-filter", "", "filter tasks by role")
+	flag.StringVar(&cfg.TagFilter, "tag-filter", "", "filter tasks by tag")
+	flag.StringVar(&cfg.PreserveBranchPrefix, "preserve-branch-prefix", "", "deprecated (v0.5 uses refs/loopd/recovery/<K>)")
+	flag.StringVar(&cfg.ArtifactDir, "artifact-dir", "", "artifact bundle root")
+	flag.StringVar(&cfg.RepoID, "repo-id", "", "repo identity for candidate manifest")
+	flag.StringVar(&cfg.VerifierVersion, "verifier-version", "v1", "verifier contract version")
+	flag.StringVar(&cfg.Mode, "mode", "builder", "mode: builder|reviewer")
+	flag.StringVar(&cfg.GateID, "gate-id", "", "default reviewer gate ID")
 	flag.Parse()
 
 	cfg.AuthToken = ResolveAuthToken(cfg.AuthToken)
@@ -276,13 +277,27 @@ func (r *Runner) rpc(ctx context.Context, timeout time.Duration, method string, 
 	return out, r.Client.Call(ctx, timeout, method, params, &out)
 }
 
+func pathWithinDir(dir, target string) bool {
+	d, e1 := filepath.Abs(dir)
+	t, e2 := filepath.Abs(target)
+	if e1 != nil || e2 != nil {
+		return true
+	}
+	if rd, err := filepath.EvalSymlinks(d); err == nil {
+		d = rd
+	}
+	if rt, err := filepath.EvalSymlinks(t); err == nil {
+		t = rt
+	}
+	rel, err := filepath.Rel(d, t)
+	return err != nil || rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
+}
+
 func isRPCError(err error) bool {
 	var re *RPCError
 	return errors.As(err, &re)
 }
 
-// isUnknownRPCError classifies ambiguous outcomes per Sec 4.7:
-// transport/framing/timeout errors, UNAVAILABLE, and INTERNAL_ERROR.
 func isUnknownRPCError(err error) bool {
 	if err == nil {
 		return false
@@ -321,7 +336,6 @@ func (r *Runner) addActorField(p M, key string) {
 
 var errLedgerIncomplete = errors.New("incomplete ledger scan")
 
-// scanLedgerEvents paginates turn.ledger strictly; fails closed if a full page lacks an advancing cursor.
 func (r *Runner) scanLedgerEvents(ctx context.Context, kind string, visit func(ev M)) error {
 	var afterSeq int64
 	for page := 0; page < 200; page++ {
@@ -346,7 +360,6 @@ func (r *Runner) scanLedgerEvents(ctx context.Context, kind string, visit func(e
 	return fmt.Errorf("%w: turn.ledger(%s) pagination limit exceeded", errLedgerIncomplete, kind)
 }
 
-// fetchCompletedTaskResult retrieves the latest authoritative task.completed payload.result for targetID.
 func (r *Runner) fetchCompletedTaskResult(ctx context.Context, targetID string) (M, error) {
 	var latest M
 	if err := r.scanLedgerEvents(ctx, "task.completed", func(ev M) {
@@ -364,7 +377,6 @@ func (r *Runner) fetchCompletedTaskResult(ctx context.Context, targetID string) 
 	return latest, nil
 }
 
-// fetchGateBinding verifies gateID is registered in the current goal and returns its bound task_id (if any).
 func (r *Runner) fetchGateBinding(ctx context.Context, gateID string) (string, bool, error) {
 	found := false
 	gateTaskID := ""
@@ -386,17 +398,11 @@ func (r *Runner) fetchGateBinding(ctx context.Context, gateID string) (string, b
 	return gateTaskID, gateTaskID != "", nil
 }
 
-// callReconciled gates every initial mutation AND retry on confirmed lease ownership.
-// On UNKNOWN outcome it replays the exact same method/params (including effect_id) up to
-// 2 additional attempts within a 5-second monotonic window started after the initial attempt fails.
 func (r *Runner) callReconciled(ctx context.Context, isLeaseValid func() bool, method string, params M, out any) (error, bool) {
 	err, unk, _ := r.callReconciledSplit(ctx, ctx, isLeaseValid, method, params, out)
 	return err, unk
 }
 
-// callReconciledSplit uses initCtx for attempt 0 and retryCtx for reconciliation retries (attempts 1..2).
-// canceledUnsent is true ONLY when attempt 0 itself failed before transmitting any byte while initCtx was canceled
-// (and lease remained valid); retries failing with PreTransmitError after a transmitted attempt 0 return canceledUnsent=false.
 func (r *Runner) callReconciledSplit(initCtx, retryCtx context.Context, isLeaseValid func() bool, method string, params M, out any) (error, bool, bool) {
 	backoffs := []time.Duration{0, 150 * time.Millisecond, 350 * time.Millisecond}
 	var deadline time.Time
@@ -651,8 +657,6 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 	leaseRef := M{"resource_key": resKey, "fencing_token": tok}
 	r.addActorField(leaseRef, "owner")
 
-	// Sec 4.2: Start dedicated heartbeat goroutine immediately upon acquire, scheduling
-	// at absolute monotonic lastRenew + TTL/2 (send time), continuing through terminal ack.
 	leaseCtx, cancelLease := context.WithCancel(context.Background())
 	hbCtx, stopHB := context.WithCancel(context.Background())
 	var leaseLost, terminalInFlight, terminalConfirmed, hbSawRelease atomic.Bool
@@ -932,7 +936,7 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 		}
 	}
 
-	// 4. Prepare isolated worktree (and for formal reviewer: authoritative target + SubjectSHA + artifact bundle + pre-run HEAD!)
+	// 4. Worktree setup + reviewer pre-checks
 	out := Outcome{Status: "failed", FailureClass: "fatal", ExitCode: -1}
 	var execArgv []string
 	var execPrompt string
@@ -1061,6 +1065,9 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 	}
 
 	var procRes ProcResult
+	var adapterStream AdapterStream
+	var usageAcct UsageAccounting
+	var hasUsageAcct, adapterStartFailed bool
 	if !preCheckFailed {
 		if argv, prompt, err := BuildAdapterCmd(r.Cfg.Adapter, ws.Dir, r.Cfg.CmdTemplate, task); err != nil {
 			out.Status, out.FailureClass, out.Reason = "failed", "fatal", err.Error()
@@ -1068,6 +1075,31 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 			extraEnv := []string{
 				"LOOP_GOAL_ID=" + r.Cfg.GoalID, "LOOP_TASK_ID=" + task.ID, "LOOP_TURN_ID=" + turnID,
 				"LOOP_TASK_TITLE=" + task.Title, "LOOP_MODE=" + cmp.Or(r.Cfg.Mode, "builder"), "LOOP_WORKTREE_PATH=" + ws.Dir,
+			}
+			var usageFilePath string
+			if r.Cfg.Adapter == "cmd" {
+				uDir := ""
+				for _, base := range []string{"", "/tmp"} {
+					cand, uErr := os.MkdirTemp(base, "loopd-usage-*")
+					if uErr != nil {
+						continue
+					}
+					if pathWithinDir(ws.Dir, cand) {
+						_ = os.RemoveAll(cand)
+						continue
+					}
+					uDir = cand
+					break
+				}
+				if uDir != "" {
+					defer os.RemoveAll(uDir)
+					uf := filepath.Join(uDir, "usage.json")
+					if f, fErr := os.OpenFile(uf, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600); fErr == nil {
+						_ = f.Close()
+						usageFilePath = uf
+						extraEnv = append(extraEnv, "LOOPD_USAGE_FILE="+uf)
+					}
+				}
 			}
 			if r.isReviewer() {
 				extraEnv = append(extraEnv,
@@ -1086,17 +1118,29 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 					r.boardAdvance(opCtx, snap.UnreadMessages, bs)
 				}
 			}
-			env := sanitizedSubprocessEnv(extraEnv...)
+			baseEnv := make([]string, 0, len(os.Environ()))
+			for _, kv := range os.Environ() {
+				if k, _, _ := strings.Cut(kv, "="); k != "LOOPD_USAGE_FILE" {
+					baseEnv = append(baseEnv, kv)
+				}
+			}
+			env := filterCredentialEnv(baseEnv, extraEnv...)
 			execArgv, execPrompt = argv, prompt
+			adapterStream = newAdapterStream(r.Cfg.Adapter)
 
 			taskTimeout := cmp.Or(r.Cfg.TaskTimeout, defaultTaskTimeout)
 			runCtx, cancelTaskTimeout := context.WithTimeout(opCtx, taskTimeout)
 			adapterRan = true
 			procRes = RunProcess(runCtx, argv, ProcOpts{
-				Dir: ws.Dir, Stdin: prompt, Env: env, KillGrace: r.Cfg.KillGrace,
+				Dir: ws.Dir, Stdin: prompt, Env: env, KillGrace: r.Cfg.KillGrace, StdoutSink: adapterStream,
 			})
+			if adapterStream != nil {
+				adapterStream.Finalize()
+			}
 			taskTimedOut := runCtx.Err() == context.DeadlineExceeded && opCtx.Err() == nil
 			cancelTaskTimeout()
+			adapterStartFailed = !procRes.Killed && procRes.ExitCode == -1 &&
+				(errors.Is(procRes.Err, exec.ErrNotFound) || errors.Is(procRes.Err, os.ErrNotExist) || errors.Is(procRes.Err, os.ErrPermission))
 			out = ClassifyOutcome(procRes)
 			if taskTimedOut {
 				out.Status = "failed"
@@ -1105,15 +1149,28 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 					autoRequeueOverride, hasAutoRequeueOverride = false, true
 				}
 			}
+			if !adapterStartFailed {
+				var au AdapterUsage
+				switch {
+				case taskTimedOut:
+					au = AdapterUsage{Reason: "task_timeout"}
+				case procRes.Killed:
+					au = AdapterUsage{Reason: "process_killed"}
+				case adapterStream != nil:
+					au = adapterStream.Usage()
+				default:
+					au = readCmdUsageFile(usageFilePath)
+				}
+				usageAcct = ResolveUsageAccounting(r.Cfg.Adapter, r.Cfg.ReserveUnits, au)
+				hasUsageAcct = true
+			}
 		}
 	}
 
-	// If lease was lost during execution, stop immediately: NO terminal mutations under lost fence, retain worktree!
 	if !isLeaseValid() {
 		return abortRecovery("lease_lost", "exec", errors.New("ownership lost"))
 	}
 
-	// 5. Preserve (builder) / Post-exec Step 9 verification (reviewer) while heartbeat is STILL running.
 	var ev EvidenceResult
 	var preserveErr, markerErr error
 	forbidWSMarker := func() {
@@ -1150,6 +1207,10 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 		return abortRecovery("lease_lost", "preserve", cmp.Or(preserveErr, errors.New("ownership lost")))
 	}
 
+	failNoRequeue := func(fc, reason string) {
+		out.Status, out.FailureClass, out.Reason = "failed", fc, reason
+		autoRequeueOverride, hasAutoRequeueOverride = false, true
+	}
 	preserveFailed := !r.isReviewer() && (preserveErr != nil || (adapterRan && ws != nil && ws.Isolated && !ev.PreserveConfirmed))
 	if preserveFailed {
 		forbidWSMarker()
@@ -1161,11 +1222,9 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 		if preserveErr != nil {
 			pMsg = "preserve_failed: " + preserveErr.Error()
 		}
-		out.Status, out.FailureClass, out.Reason = "failed", "preserve_failed", pMsg
-		autoRequeueOverride, hasAutoRequeueOverride = false, true
+		failNoRequeue("preserve_failed", pMsg)
 	}
 
-	// Reviewer Step 9 + Formal Verdict Parsing (Sec 4.5, 4.6)
 	var reviewVerdict *ReviewVerdict
 	reviewPostChecked := false
 	if r.isReviewer() && adapterRan && ws != nil && ws.Isolated {
@@ -1180,28 +1239,34 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 			ev.RecoverablePath = ws.Dir
 		}
 		if out.FailureClass == "task_timeout" {
-			// Retain worktree if !ev.PreserveConfirmed; preserve task_timeout classification.
 		} else if ctx.Err() != nil {
 			out.Status, out.FailureClass, out.Reason = "outcome_unknown", "outcome_unknown", "runner_interrupted"
 		} else if procRes.ExitCode != 0 || procRes.Err != nil || procRes.Killed || errors.Is(procRes.Err, exec.ErrWaitDelay) {
-			out.Status, out.FailureClass, out.Reason = "failed", "review_exec_failed", fmt.Sprintf("review_exec_failed: exit=%d err=%v", procRes.ExitCode, procRes.Err)
-			autoRequeueOverride, hasAutoRequeueOverride = false, true
+			failNoRequeue("review_exec_failed", fmt.Sprintf("review_exec_failed: exit=%d err=%v", procRes.ExitCode, procRes.Err))
 		} else if !headOK {
-			out.Status, out.FailureClass, out.Reason = "failed", "subject_mismatch", fmt.Sprintf("subject_mismatch: post-run HEAD=%q want=%s (%v %s)", postHEAD, reviewCtx.SubjectSHA, postErr, postStderr)
-			autoRequeueOverride, hasAutoRequeueOverride = false, true
+			failNoRequeue("subject_mismatch", fmt.Sprintf("subject_mismatch: post-run HEAD=%q want=%s (%v %s)", postHEAD, reviewCtx.SubjectSHA, postErr, postStderr))
 		} else if !cleanOK {
 			preserveFailed = true
-			out.Status, out.FailureClass, out.Reason = "failed", "preserve_failed", fmt.Sprintf("preserve_failed: reviewer dirtied worktree (%v %s)", postStErr, postStStderr)
-			autoRequeueOverride, hasAutoRequeueOverride = false, true
+			failNoRequeue("preserve_failed", fmt.Sprintf("preserve_failed: reviewer dirtied worktree (%v %s)", postStErr, postStStderr))
 		} else if _, reVerErr := VerifyReviewBundle(postCtx, r.Cfg.Repo, reviewArtRoot, reviewCtx.SubjectSHA, reviewCtx.ArtifactRefs[0], reviewCtx.Candidate, r.Cfg.RepoID, reviewCtx.BaseSHA, r.Cfg.VerifierVersion); reVerErr != nil {
-			out.Status, out.FailureClass, out.Reason = "failed", "artifact_invalid", "artifact_invalid: post-run recheck: "+reVerErr.Error()
-			autoRequeueOverride, hasAutoRequeueOverride = false, true
-		} else if v := ParseReviewVerdict(out); !v.Valid {
-			out.Status, out.FailureClass, out.Reason = "failed", "invalid_verdict", "invalid_verdict: "+v.ParseErr
-			autoRequeueOverride, hasAutoRequeueOverride = false, true
+			failNoRequeue("artifact_invalid", "artifact_invalid: post-run recheck: "+reVerErr.Error())
 		} else {
-			reviewVerdict = &v
-			reviewPostChecked = true
+			verdictOut := out
+			var extractErr error
+			if adapterStream != nil {
+				if payload, err := adapterStream.ReviewPayload(); err != nil {
+					extractErr = err
+				} else {
+					verdictOut.Output, verdictOut.Truncated = payload, false
+				}
+			}
+			if extractErr != nil {
+				failNoRequeue("invalid_verdict", "invalid_verdict: "+extractErr.Error())
+			} else if v := ParseReviewVerdict(verdictOut); !v.Valid {
+				failNoRequeue("invalid_verdict", "invalid_verdict: "+v.ParseErr)
+			} else {
+				reviewVerdict, reviewPostChecked = &v, true
+			}
 		}
 		cancelPost()
 	}
@@ -1232,12 +1297,17 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 	if reviewVerdict != nil {
 		resObj["review_verdict"] = M{"passed": reviewVerdict.Passed, "summary": reviewVerdict.Summary, "issues": reviewVerdict.Issues, "from_json": reviewVerdict.FromJSON, "valid": reviewVerdict.Valid}
 	}
+	if hasUsageAcct {
+		resObj["usage_accounting"] = usageAcct.ToMap()
+	}
 
-	nextRPCCtx := func() (context.Context, context.CancelFunc) {
+	callClean := func(m string, p M) (error, bool) {
 		if ctx.Err() != nil {
-			return context.WithTimeout(leaseCtx, cleanupGraceTimeout)
+			c, cancel := context.WithTimeout(leaseCtx, cleanupGraceTimeout)
+			defer cancel()
+			return r.callReconciled(c, isLeaseValid, m, p, nil)
 		}
-		return leaseCtx, func() {}
+		return r.callReconciled(leaseCtx, isLeaseValid, m, p, nil)
 	}
 	markReviewInterrupted := func() {
 		out.Status, out.FailureClass, out.Reason = "outcome_unknown", "outcome_unknown", "runner_interrupted"
@@ -1250,21 +1320,25 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 		}
 	}
 
-	// 6. budget.spend for known expenditure (Sec 4.2: BEFORE verify.record_result and turn.settle!)
-	if budgetReserved && adapterRan && (out.Status == "completed" || preserveFailed) {
-		spendParams := M{
-			"effect_id": effectID(turnID, "budget.spend"), "goal_id": r.Cfg.GoalID,
-			"units": r.Cfg.ReserveUnits, "turn_id": turnID, "reservation_effect_id": resEff,
+	if budgetReserved && adapterRan && !adapterStartFailed && !(ctx.Err() != nil && out.Status == "outcome_unknown") {
+		spendUnits := int64(r.Cfg.ReserveUnits)
+		spendParams := M{"effect_id": effectID(turnID, "budget.spend"), "goal_id": r.Cfg.GoalID, "units": spendUnits, "turn_id": turnID, "reservation_effect_id": resEff}
+		if hasUsageAcct {
+			spendUnits = usageAcct.ChargedUnits
+			spendParams["units"], spendParams["meta"] = spendUnits, usageAcct.ToMap()
 		}
-		sCtx, sCancel := nextRPCCtx()
-		spendErr, spendUnknown := r.callReconciled(sCtx, isLeaseValid, "budget.spend", spendParams, nil)
-		sCancel()
-		if spendErr != nil {
+		if spendErr, spendUnknown := callClean("budget.spend", spendParams); spendErr != nil {
 			if needsRecovery(spendErr, spendUnknown, false) {
 				return abortRecovery(resolveUnknownClass(preserveFailed, isMutationLeaseLossCode(rpcCode(spendErr))), "budget.spend", spendErr)
 			}
-			resObj["budget_spend_error"] = spendErr.Error()
-			if !preserveFailed {
+			if hasUsageAcct {
+				usageAcct.Unreconciled = true
+				resObj["usage_accounting"] = usageAcct.ToMap()
+			}
+			resObj["budget_spend_error"], resObj["unreconciled_spend"], resObj["unreconciled_units"] = spendErr.Error(), true, spendUnits
+			if preserveFailed {
+				out.Status = "outcome_unknown"
+			} else {
 				out.Status, out.FailureClass, out.Reason = "outcome_unknown", "spend_rejected", "spend_rejected: "+spendErr.Error()
 				resObj["reason"] = out.Reason
 				autoRequeueOverride, hasAutoRequeueOverride = false, true
@@ -1272,10 +1346,7 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 		}
 	}
 
-	// P1-03B: Recheck parent cancellation before initiating verify.record_result!
 	interruptReviewIfCanceled()
-
-	// 7. verify.record_result (ONLY after explicit post-checks, valid verdict, non-empty gate_id, and uncanceled ctx)
 	verifyRecorded := false
 	if r.isReviewer() && reviewPostChecked && reviewVerdict != nil && reviewCtx.GateID != "" && out.Status == "completed" {
 		if !isLeaseValid() {
@@ -1299,26 +1370,21 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 				return abortRecovery(resolveUnknownClass(false, isMutationLeaseLossCode(rpcCode(vErr))), "verify.record_result", vErr)
 			}
 			resObj["verify_error"] = vErr.Error()
-			out.Status, out.FailureClass, out.Reason = "failed", "verification_rejected", "verification_rejected: "+vErr.Error()
+			failNoRequeue("verification_rejected", "verification_rejected: "+vErr.Error())
 			resObj["reason"] = out.Reason
-			autoRequeueOverride, hasAutoRequeueOverride = false, true
 		} else {
-			verifyRecorded = true
-			resObj["verify_recorded"] = true
+			verifyRecorded, resObj["verify_recorded"] = true, true
 			if !reviewVerdict.Passed {
-				out.Status, out.FailureClass, out.Reason = "failed", "review_rejected", cmp.Or(reviewVerdict.Summary, "review_rejected")
+				failNoRequeue("review_rejected", cmp.Or(reviewVerdict.Summary, "review_rejected"))
 				resObj["reason"] = out.Reason
-				autoRequeueOverride, hasAutoRequeueOverride = false, true
 			}
 		}
 	}
 	if r.isReviewer() && out.Status == "completed" && (!reviewPostChecked || reviewVerdict == nil || !reviewVerdict.Valid || !reviewVerdict.Passed || !verifyRecorded || reviewCtx.GateID == "") {
-		out.Status, out.FailureClass, out.Reason = "failed", "verification_rejected", "verification_rejected: incomplete formal review verification"
+		failNoRequeue("verification_rejected", "verification_rejected: incomplete formal review verification")
 		resObj["reason"] = out.Reason
-		autoRequeueOverride, hasAutoRequeueOverride = false, true
 	}
 
-	// Progress probe event (best-effort while lease held)
 	runawayTriggered := false
 	if isLeaseValid() && !preserveFailed && ctx.Err() == nil {
 		probe := buildProgressProbe(r.Cfg.Adapter, execArgv, execPrompt, out, ev)
@@ -1330,10 +1396,7 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 		}
 	}
 
-	// P1-03B: Recheck parent cancellation before initiating positive turn.settle!
 	interruptReviewIfCanceled()
-
-	// 8. turn.settle
 	if !isLeaseValid() {
 		return abortRecovery("lease_lost", "turn.settle", errors.New("ownership lost"))
 	}
@@ -1355,14 +1418,10 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 		settleErr, settleUnknown, settleCanceledUnsent = r.callReconciledSplit(opCtx, leaseCtx, isLeaseValid, "turn.settle", buildSettleParams(), nil)
 		if settleCanceledUnsent {
 			markReviewInterrupted()
-			stCtx, stCancel := nextRPCCtx()
-			settleErr, settleUnknown = r.callReconciled(stCtx, isLeaseValid, "turn.settle", buildSettleParams(), nil)
-			stCancel()
+			settleErr, settleUnknown = callClean("turn.settle", buildSettleParams())
 		}
 	} else {
-		stCtx, stCancel := nextRPCCtx()
-		settleErr, settleUnknown = r.callReconciled(stCtx, isLeaseValid, "turn.settle", buildSettleParams(), nil)
-		stCancel()
+		settleErr, settleUnknown = callClean("turn.settle", buildSettleParams())
 	}
 	if settleErr != nil {
 		if needsRecovery(settleErr, settleUnknown, false) {
@@ -1380,10 +1439,7 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 		return true, fmt.Errorf("settle_rejected: %w (task.fail=%v)", settleErr, fErr)
 	}
 
-	// P1-03B: Recheck parent cancellation before initiating task.complete for a formal review!
 	interruptReviewIfCanceled()
-
-	// 9. task.complete / task.requeue / task.fail (atomically releases matching lease in kernel)
 	buildTerm := func() (string, M) {
 		m, p := "task.fail", M{"id": task.ID, "fencing_token": tok}
 		r.addActorField(p, "owner")
@@ -1420,14 +1476,10 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 			markReviewInterrupted()
 			method, tp = buildTerm()
 			terminalInFlight.Store(true)
-			tmCtx, tmCancel := nextRPCCtx()
-			termErr, termUnknown = r.callReconciled(tmCtx, isLeaseValid, method, tp, nil)
-			tmCancel()
+			termErr, termUnknown = callClean(method, tp)
 		}
 	} else {
-		tmCtx, tmCancel := nextRPCCtx()
-		termErr, termUnknown = r.callReconciled(tmCtx, isLeaseValid, method, tp, nil)
-		tmCancel()
+		termErr, termUnknown = callClean(method, tp)
 	}
 	if termErr != nil {
 		terminalInFlight.Store(false)
