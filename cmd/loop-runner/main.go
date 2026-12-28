@@ -319,6 +319,42 @@ func (r *Runner) addActorField(p M, key string) {
 	}
 }
 
+// fetchCompletedTaskResult retrieves the latest authoritative task.completed payload.result
+// for targetID from turn.ledger (loopd stores non-delivery task results in ledger_events, not tasks).
+func (r *Runner) fetchCompletedTaskResult(ctx context.Context, targetID string) (M, error) {
+	var afterSeq int64
+	var latest M
+	drained := false
+	for page := 0; page < 200; page++ {
+		lr, err := r.rpc(ctx, 5*time.Second, "turn.ledger", M{"goal_id": r.Cfg.GoalID, "kind": "task.completed", "after_seq": afterSeq, "limit": 500})
+		if err != nil {
+			return nil, fmt.Errorf("turn.ledger lookup for target %q failed: %w", targetID, err)
+		}
+		for _, ev := range lr.Events {
+			if ev["kind"] != nil && fmt.Sprint(ev["kind"]) != "task.completed" {
+				continue
+			}
+			if pay, ok := ev["payload"].(map[string]any); ok && fmt.Sprint(pay["task_id"]) == targetID {
+				if res, ok := pay["result"].(map[string]any); ok {
+					latest = res
+				}
+			}
+		}
+		if len(lr.Events) < 500 || lr.NextSeq == nil || *lr.NextSeq <= afterSeq {
+			drained = true
+			break
+		}
+		afterSeq = *lr.NextSeq
+	}
+	if !drained {
+		return nil, fmt.Errorf("turn.ledger pagination limit exceeded for target %q", targetID)
+	}
+	if latest == nil {
+		return nil, fmt.Errorf("no task.completed ledger result found for target %q", targetID)
+	}
+	return latest, nil
+}
+
 // callReconciled gates every initial mutation AND retry on confirmed lease ownership.
 // On UNKNOWN outcome it replays the exact same method/params (including effect_id) up to
 // 2 additional attempts within a 5-second monotonic window started after the initial attempt fails.
@@ -851,8 +887,17 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 				failPreCheck("subject_unresolved", fmt.Sprintf("target task %q lookup failed: %v", targetID, gErr), true)
 			} else if tg.Task.Status != "" && tg.Task.Status != "completed" {
 				failPreCheck("subject_unresolved", fmt.Sprintf("target task %q is %q (not completed)", targetID, tg.Task.Status), true)
+			} else if tg.Task.GoalID != "" && tg.Task.GoalID != r.Cfg.GoalID {
+				failPreCheck("subject_mismatch", fmt.Sprintf("target task %q belongs to goal %q", targetID, tg.Task.GoalID), false)
 			} else {
 				targetTask = tg.Task
+				if targetTask.Candidate == nil && targetTask.Result == nil {
+					if resMap, lErr := r.fetchCompletedTaskResult(opCtx, targetID); lErr != nil {
+						failPreCheck("subject_unresolved", lErr.Error(), true)
+					} else {
+						targetTask.Result = resMap
+					}
+				}
 			}
 		}
 		// Step 1a: Validate SubjectSHA against authoritative target before checkout.

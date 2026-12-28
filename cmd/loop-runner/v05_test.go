@@ -955,4 +955,57 @@ func TestGate1AuditRegressions(t *testing.T) {
 			t.Fatalf("P2 $WORKTREE mismatch: %v", gotNorm)
 		}
 	})
+
+	t.Run("real loopd target resolution: candidate-only task.get and turn.ledger task.completed result", func(t *testing.T) {
+		repo, baseSHA := initTestGitRepo(t)
+		artDir := t.TempDir()
+		digest, _, _, err := publishArtifactBundle(context.Background(), repo, repo, artDir, baseSHA, baseSHA, "local/ex", "v1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		uri := "artifact://sha256/" + digest
+		cand := &CandidateManifest{RepoID: "local/ex", BaseSHA: baseSHA, CandidateSHA: baseSHA, ArtifactDigest: digest, VerifierVersion: "v1"}
+
+		// (a) task.get returns candidate with result == nil (real loopd delivery task).
+		tkCand := M{"id": "t-rc", "goal_id": "g-rc", "title": "RevCand", "depends_on": []string{"t-b1"}, "status": "pending",
+			"payload": M{"gate_id": "gt-1", "cmd": `printf '{"passed":true,"summary":"ok","issues":[]}'`}}
+		msCand, capCand := startSingleTaskMock(t, "g-rc", tkCand, func(m string, p M) (any, *RPCError, bool) {
+			if m == "task.get" {
+				return M{"task": M{"id": "t-b1", "goal_id": "g-rc", "status": "completed", "candidate": cand}}, nil, true
+			}
+			return nil, nil, false
+		})
+		rCand, _ := mkRunner(msCand.sock, "g-rc", "rev-c", func(c *Config) { c.Mode, c.Repo, c.RepoID, c.ArtifactDir = "reviewer", repo, "local/ex", artDir })
+		if err := rCand.Run(context.Background()); err != nil || capCand.complete == nil || capCand.verify == nil || capCand.verify["passed"] != true {
+			t.Fatalf("candidate-only target review failed: err=%v verify=%#v complete=%#v", err, capCand.verify, capCand.complete)
+		}
+		if refs, _ := capCand.verify["artifact_refs"].([]any); len(refs) != 1 || refs[0] != uri {
+			t.Fatalf("expected artifact_refs=[%s], got %#v", uri, capCand.verify["artifact_refs"])
+		}
+
+		// (b) task.get returns neither candidate nor result; resolved from turn.ledger(kind="task.completed").
+		digestL, _, _, err := publishArtifactBundle(context.Background(), repo, repo, artDir, baseSHA, baseSHA, "local", "v1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		uriL := "artifact://sha256/" + digestL
+		tkLed := M{"id": "t-rl", "goal_id": "g-rl", "title": "RevLed", "depends_on": []string{"t-b2"}, "status": "pending",
+			"payload": M{"gate_id": "gt-2", "cmd": `printf '{"passed":true,"summary":"ok","issues":[]}'`}}
+		msLed, capLed := startSingleTaskMock(t, "g-rl", tkLed, func(m string, p M) (any, *RPCError, bool) {
+			switch m {
+			case "task.get":
+				return M{"task": M{"id": "t-b2", "goal_id": "g-rl", "status": "completed"}}, nil, true
+			case "turn.ledger":
+				return M{"events": []M{
+					{"seq": 1, "kind": "task.completed", "payload": M{"task_id": "t-other", "result": M{"subject_sha": strings.Repeat("9", 40)}}},
+					{"seq": 2, "kind": "task.completed", "payload": M{"task_id": "t-b2", "result": M{"subject_sha": baseSHA, "artifact_refs": []string{uriL}}}},
+				}, "next_seq": 2}, nil, true
+			}
+			return nil, nil, false
+		})
+		rLed, _ := mkRunner(msLed.sock, "g-rl", "rev-l", func(c *Config) { c.Mode, c.Repo, c.ArtifactDir = "reviewer", repo, artDir })
+		if err := rLed.Run(context.Background()); err != nil || capLed.complete == nil || capLed.verify == nil || capLed.verify["passed"] != true {
+			t.Fatalf("ledger-resolved target review failed: err=%v verify=%#v complete=%#v", err, capLed.verify, capLed.complete)
+		}
+	})
 }
