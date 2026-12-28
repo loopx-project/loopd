@@ -536,14 +536,16 @@ func TestReviewerModeVerdictParsingAndVerifyRecord(t *testing.T) {
 			case "task.list":
 				return M{"tasks": []M{{
 					"id": "t-review", "goal_id": "g-rev", "title": "Review impl", "role": "reviewer", "status": "pending",
+					"depends_on": []string{"t-impl"},
 					"payload": M{
-						"gate_id":       "gate-rev-1",
-						"subject_sha":   targetSHA,
-						"branch":        forgedBranch,
-						"artifact_refs": []string{validArt},
-						"cmd":           fmt.Sprintf(`cat > %q; test -f impl.go || exit 2; printf '{"passed":true,"summary":"verified impl.go","issues":[]}'`, promptFile),
+						"gate_id": "gate-rev-1", "subject_sha": targetSHA, "branch": forgedBranch, "artifact_refs": []string{validArt},
+						"cmd": fmt.Sprintf(`cat > %q; test -f impl.go || exit 2; printf '{"passed":true,"summary":"verified impl.go","issues":[]}'`, promptFile),
 					},
 				}}}, nil
+			case "task.get":
+				return M{"task": M{"id": "t-impl", "goal_id": "g-rev", "status": "completed", "result": M{"subject_sha": targetSHA, "artifact_refs": []string{validArt}}}}, nil
+			case "turn.ledger":
+				return M{"events": []M{{"seq": 1, "kind": "verify.gate_registered", "payload": M{"gate_id": "gate-rev-1", "task_id": "t-impl"}}}, "next_seq": 1}, nil
 			case "lease.acquire":
 				return M{"lease": M{"fencing_token": 3}}, nil
 			case "turn.begin":
@@ -625,7 +627,9 @@ func TestReviewerModeVerdictParsingAndVerifyRecord(t *testing.T) {
 			case "task.list":
 				return M{"tasks": []M{{"id": "t-sr", "goal_id": "g-sr", "title": "Self review check", "depends_on": []string{"t-build"}, "payload": M{"cmd": `printf '{"passed":true,"summary":"looks ok","issues":[]}'`}, "status": "pending"}}}, nil
 			case "task.get":
-				return M{"task": M{"id": "t-build", "status": "completed", "result": M{"subject_sha": sha, "artifact_refs": []string{art}}}}, nil
+				return M{"task": M{"id": "t-build", "goal_id": "g-sr", "status": "completed", "result": M{"subject_sha": sha, "artifact_refs": []string{art}}}}, nil
+			case "turn.ledger":
+				return M{"events": []M{{"seq": 1, "kind": "verify.gate_registered", "payload": M{"gate_id": "gate-flag-1", "task_id": "t-build"}}}, "next_seq": 1}, nil
 			case "lease.acquire":
 				return M{"lease": M{"fencing_token": 1}}, nil
 			case "turn.begin":

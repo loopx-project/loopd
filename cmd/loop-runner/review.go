@@ -67,14 +67,7 @@ func extractStrictArtifactRefs(v any) ([]string, error) {
 	return []string{raw[0]}, nil
 }
 
-func parseStrictCandidateFromAny(v any) (*CandidateManifest, error) {
-	if v == nil {
-		return nil, errors.New("candidate is null")
-	}
-	b, err := json.Marshal(v)
-	if err != nil {
-		return nil, fmt.Errorf("marshal candidate: %w", err)
-	}
+func parseStrictCandidateJSON(b []byte) (*CandidateManifest, error) {
 	obj, err := decodeStrictSingleJSONObject(b)
 	if err != nil {
 		return nil, fmt.Errorf("candidate invalid JSON: %w", err)
@@ -88,14 +81,60 @@ func parseStrictCandidateFromAny(v any) (*CandidateManifest, error) {
 			return nil, fmt.Errorf("candidate unexpected field %q", k)
 		}
 	}
-	var cm CandidateManifest
-	if err := json.Unmarshal(b, &cm); err != nil {
-		return nil, fmt.Errorf("decode candidate: %w", err)
+	reqStr := func(k string) (string, error) {
+		s, ok := obj[k].(string)
+		if !ok {
+			return "", fmt.Errorf("candidate missing/non-string %q", k)
+		}
+		return s, nil
+	}
+	repoID, e1 := reqStr("repo_id")
+	baseSHA, e2 := reqStr("base_sha")
+	candSHA, e3 := reqStr("candidate_sha")
+	digest, e4 := reqStr("artifact_digest")
+	verVer, e5 := reqStr("verifier_version")
+	if err := cmp.Or(e1, e2, e3, e4, e5); err != nil {
+		return nil, err
+	}
+	var integrationOf []IntegrationInput
+	if rawInt, hasInt := obj["integration_of"]; hasInt {
+		arr, ok := rawInt.([]any)
+		if !ok {
+			return nil, errors.New("candidate integration_of must be an array")
+		}
+		integrationOf = make([]IntegrationInput, 0, len(arr))
+		for i, item := range arr {
+			mObj, ok := item.(map[string]any)
+			if !ok || len(mObj) != 2 {
+				return nil, fmt.Errorf("candidate integration_of[%d] must be 2-key object", i)
+			}
+			tid, ok1 := mObj["task_id"].(string)
+			csha, ok2 := mObj["candidate_sha"].(string)
+			if !ok1 || !ok2 {
+				return nil, fmt.Errorf("candidate integration_of[%d] requires string task_id and candidate_sha", i)
+			}
+			integrationOf = append(integrationOf, IntegrationInput{CandidateSHA: csha, TaskID: tid})
+		}
+	}
+	cm := CandidateManifest{
+		ArtifactDigest: digest, BaseSHA: baseSHA, CandidateSHA: candSHA,
+		IntegrationOf: integrationOf, RepoID: repoID, VerifierVersion: verVer,
 	}
 	if err := ValidateCandidateManifest(cm, true); err != nil {
 		return nil, err
 	}
 	return &cm, nil
+}
+
+func parseStrictCandidateFromAny(v any) (*CandidateManifest, error) {
+	if v == nil {
+		return nil, errors.New("candidate is null")
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil, fmt.Errorf("marshal candidate: %w", err)
+	}
+	return parseStrictCandidateJSON(b)
 }
 
 func candidatesEqual(a, b *CandidateManifest) bool {
@@ -115,7 +154,27 @@ func candidatesEqual(a, b *CandidateManifest) bool {
 	return true
 }
 
-// resolveReviewTargetID extracts the target task ID strictly from payload or a single depends_on entry.
+func extractReviewGateID(task Task, defaultGateID string) (string, error) {
+	gateID := ""
+	if task.Payload != nil {
+		if v, exists := task.Payload["gate_id"]; exists {
+			s, ok := v.(string)
+			if !ok {
+				return "", errors.New("payload.gate_id must be a string")
+			}
+			gateID = strings.TrimSpace(s)
+		}
+	}
+	if gateID == "" {
+		gateID = strings.TrimSpace(defaultGateID)
+	}
+	if gateID == "" {
+		return "", errors.New("formal review requires non-empty gate_id")
+	}
+	return gateID, nil
+}
+
+// resolveReviewTargetID requires an unambiguous target task ID from payload or a single depends_on entry.
 func resolveReviewTargetID(task Task) (string, string, bool, error) {
 	targetID := ""
 	if task.Payload != nil {
@@ -142,236 +201,164 @@ func resolveReviewTargetID(task Task) (string, string, bool, error) {
 		if task.DependsOn[0] == task.ID {
 			return "", "subject_mismatch", false, errors.New("depends_on cannot reference self")
 		}
-		targetID = task.DependsOn[0]
+		targetID = strings.TrimSpace(task.DependsOn[0])
+	}
+	if targetID == "" {
+		return "", "subject_unresolved", false, errors.New("formal review requires an unambiguous target task (target_task_id or single depends_on)")
 	}
 	return targetID, "", false, nil
 }
 
-// extractReviewSubject performs Sec 4.5 Step 1 subject validation before worktree checkout.
+// extractReviewSubject performs Sec 4.5 Step 1 authoritative target subject validation before checkout.
 func extractReviewSubject(task Task, targetTask *Task) (string, string, bool, error) {
-	if targetTask != nil {
-		if targetTask.ID == task.ID {
-			return "", "subject_mismatch", false, errors.New("review target task cannot be self")
-		}
-		var authSubj string
-		if targetTask.Candidate != nil {
-			if err := ValidateCandidateManifest(*targetTask.Candidate, true); err != nil {
-				return "", "artifact_invalid", false, fmt.Errorf("target task candidate invalid: %w", err)
-			}
-			authSubj = targetTask.Candidate.CandidateSHA
-		}
-		if targetTask.Result != nil {
-			resSubj, ok := targetTask.Result["subject_sha"].(string)
-			if !ok || ValidateGitOID(resSubj) != nil {
-				return "", "subject_unresolved", true, errors.New("target task missing valid result.subject_sha")
-			}
-			if authSubj != "" && resSubj != authSubj {
-				return "", "subject_mismatch", false, errors.New("target task result.subject_sha != target candidate.candidate_sha")
-			}
-			authSubj = resSubj
-		}
-		if authSubj == "" {
-			return "", "subject_unresolved", true, errors.New("target task has neither candidate nor result")
-		}
-		if task.Payload != nil {
-			if v, exists := task.Payload["subject_sha"]; exists {
-				s, ok := v.(string)
-				if !ok || s != authSubj {
-					return "", "subject_mismatch", false, fmt.Errorf("payload subject_sha %v disagrees with target %s", v, authSubj)
-				}
-			}
-		}
-		return authSubj, "", false, nil
+	if targetTask == nil {
+		return "", "subject_unresolved", false, errors.New("authoritative target task is required")
 	}
-	if task.Payload == nil {
-		return "", "subject_unresolved", true, errors.New("review task missing payload and target task")
+	if targetTask.ID == task.ID {
+		return "", "subject_mismatch", false, errors.New("review target task cannot be self")
 	}
-	subj, ok := task.Payload["subject_sha"].(string)
-	if !ok || ValidateGitOID(subj) != nil {
-		return "", "subject_unresolved", true, errors.New("review task missing valid subject_sha")
+	var authSubj string
+	if targetTask.Candidate != nil {
+		if err := ValidateCandidateManifest(*targetTask.Candidate, true); err != nil {
+			return "", "artifact_invalid", false, fmt.Errorf("target task candidate invalid: %w", err)
+		}
+		authSubj = targetTask.Candidate.CandidateSHA
 	}
-	return subj, "", false, nil
+	if targetTask.Result != nil {
+		resSubj, ok := targetTask.Result["subject_sha"].(string)
+		if !ok || ValidateGitOID(resSubj) != nil {
+			return "", "subject_unresolved", true, errors.New("target task missing valid result.subject_sha")
+		}
+		if authSubj != "" && resSubj != authSubj {
+			return "", "subject_mismatch", false, errors.New("target task result.subject_sha != target candidate.candidate_sha")
+		}
+		authSubj = resSubj
+	}
+	if authSubj == "" {
+		return "", "subject_unresolved", true, errors.New("target task has neither candidate nor result")
+	}
+	if task.Payload != nil {
+		if v, exists := task.Payload["subject_sha"]; exists {
+			s, ok := v.(string)
+			if !ok || s != authSubj {
+				return "", "subject_mismatch", false, fmt.Errorf("payload subject_sha %v disagrees with target %s", v, authSubj)
+			}
+		}
+	}
+	return authSubj, "", false, nil
 }
 
 // extractReviewContext binds formal review strictly to the authoritative target task record
-// (never board messages or candidate synthesis) and rejects any disagreement in review payload.
+// (never payload-only, board messages, or candidate synthesis) and rejects any disagreement in payload.
 func extractReviewContext(task Task, defaultGateID string, targetTask *Task, requireCandidate bool) (ReviewContext, string, bool, error) {
 	var rc ReviewContext
+	gateID, gErr := extractReviewGateID(task, defaultGateID)
+	if gErr != nil {
+		return rc, "verification_rejected", false, gErr
+	}
+	rc.GateID = gateID
 	if task.Payload != nil {
-		if v, exists := task.Payload["gate_id"]; exists {
-			s, ok := v.(string)
-			if !ok {
-				return rc, "verification_rejected", false, errors.New("payload.gate_id must be a string")
-			}
-			rc.GateID = strings.TrimSpace(s)
-		}
 		if s, ok := task.Payload["branch"].(string); ok {
 			rc.Branch = strings.TrimSpace(s)
 		}
 	}
-	if rc.GateID == "" {
-		rc.GateID = strings.TrimSpace(defaultGateID)
+	if targetTask == nil {
+		return rc, "subject_unresolved", false, errors.New("authoritative target task is required")
+	}
+	if targetTask.ID == task.ID {
+		return rc, "subject_mismatch", false, errors.New("review target task cannot be self")
+	}
+	rc.TargetTaskID = targetTask.ID
+
+	var authSubj, authBase string
+	var authArts []string
+	var authCand *CandidateManifest
+	if targetTask.Candidate != nil {
+		if err := ValidateCandidateManifest(*targetTask.Candidate, true); err != nil {
+			return rc, "artifact_invalid", false, fmt.Errorf("target task candidate invalid: %w", err)
+		}
+		cp := *targetTask.Candidate
+		authSubj, authBase, authArts, authCand = cp.CandidateSHA, cp.BaseSHA, []string{"artifact://sha256/" + cp.ArtifactDigest}, &cp
+	}
+	if targetTask.Result != nil {
+		resSubj, ok := targetTask.Result["subject_sha"].(string)
+		if !ok || ValidateGitOID(resSubj) != nil {
+			return rc, "subject_unresolved", true, errors.New("target task missing valid result.subject_sha")
+		}
+		resArts, aErr := extractStrictArtifactRefs(targetTask.Result["artifact_refs"])
+		if aErr != nil {
+			return rc, "artifact_invalid", false, fmt.Errorf("target task result.artifact_refs invalid: %w", aErr)
+		}
+		resBase := ""
+		if v, exists := targetTask.Result["base_sha"]; exists && v != nil {
+			s, ok := v.(string)
+			if !ok || ValidateGitOID(s) != nil {
+				return rc, "artifact_invalid", false, errors.New("target task result.base_sha invalid")
+			}
+			resBase = s
+		}
+		if authCand != nil {
+			if resSubj != authSubj {
+				return rc, "subject_mismatch", false, errors.New("target task result.subject_sha != target candidate.candidate_sha")
+			}
+			if resArts[0] != authArts[0] {
+				return rc, "artifact_invalid", false, errors.New("target task result.artifact_refs != target candidate.artifact_digest")
+			}
+			if resBase != "" && resBase != authBase {
+				return rc, "artifact_invalid", false, errors.New("target task result.base_sha != target candidate.base_sha")
+			}
+		} else {
+			authSubj, authBase, authArts = resSubj, resBase, resArts
+		}
+	}
+	if authSubj == "" || len(authArts) == 0 {
+		return rc, "subject_unresolved", true, errors.New("target task has neither candidate nor result")
 	}
 
-	readPayloadArtifacts := func() ([]string, bool, error) {
-		if task.Payload == nil {
-			return nil, false, nil
+	// Compare every payload-supplied field strictly against the authoritative target task record.
+	if task.Payload != nil {
+		if v, exists := task.Payload["subject_sha"]; exists {
+			s, ok := v.(string)
+			if !ok || s != authSubj {
+				return rc, "subject_mismatch", false, fmt.Errorf("payload subject_sha %v disagrees with target %s", v, authSubj)
+			}
+		}
+		if v, exists := task.Payload["base_sha"]; exists {
+			s, ok := v.(string)
+			if !ok || authBase == "" || ValidateGitOID(s) != nil || s != authBase {
+				return rc, "artifact_invalid", false, fmt.Errorf("payload base_sha %v unverifiable or disagrees with target %q", v, authBase)
+			}
 		}
 		vRefs, hasRefs := task.Payload["artifact_refs"]
 		vArts, hasArts := task.Payload["artifacts"]
-		if !hasRefs && !hasArts {
-			return nil, false, nil
-		}
-		var out []string
-		if hasRefs {
-			arts, err := extractStrictArtifactRefs(vRefs)
+		for _, pair := range []struct {
+			has bool
+			val any
+		}{{hasRefs, vRefs}, {hasArts, vArts}} {
+			if !pair.has {
+				continue
+			}
+			pArts, err := extractStrictArtifactRefs(pair.val)
 			if err != nil {
-				return nil, true, err
+				return rc, "artifact_invalid", false, fmt.Errorf("payload artifact_refs invalid: %w", err)
 			}
-			out = arts
-		}
-		if hasArts {
-			arts, err := extractStrictArtifactRefs(vArts)
-			if err != nil {
-				return nil, true, err
-			}
-			if hasRefs && arts[0] != out[0] {
-				return nil, true, fmt.Errorf("conflicting payload artifact_refs %q vs artifacts %q", out[0], arts[0])
-			}
-			out = arts
-		}
-		return out, true, nil
-	}
-
-	if targetTask != nil {
-		if targetTask.ID == task.ID {
-			return rc, "subject_mismatch", false, errors.New("review target task cannot be self")
-		}
-		rc.TargetTaskID = targetTask.ID
-		var authSubj, authBase string
-		var authArts []string
-		var authCand *CandidateManifest
-		if targetTask.Candidate != nil {
-			if err := ValidateCandidateManifest(*targetTask.Candidate, true); err != nil {
-				return rc, "artifact_invalid", false, fmt.Errorf("target task candidate invalid: %w", err)
-			}
-			cp := *targetTask.Candidate
-			authSubj, authBase, authArts, authCand = cp.CandidateSHA, cp.BaseSHA, []string{"artifact://sha256/" + cp.ArtifactDigest}, &cp
-		}
-		if targetTask.Result != nil {
-			resSubj, ok := targetTask.Result["subject_sha"].(string)
-			if !ok || ValidateGitOID(resSubj) != nil {
-				return rc, "subject_unresolved", true, errors.New("target task missing valid result.subject_sha")
-			}
-			resArts, aErr := extractStrictArtifactRefs(targetTask.Result["artifact_refs"])
-			if aErr != nil {
-				return rc, "artifact_invalid", false, fmt.Errorf("target task result.artifact_refs invalid: %w", aErr)
-			}
-			resBase := ""
-			if v, exists := targetTask.Result["base_sha"]; exists && v != nil {
-				s, ok := v.(string)
-				if !ok || ValidateGitOID(s) != nil {
-					return rc, "artifact_invalid", false, errors.New("target task result.base_sha invalid")
-				}
-				resBase = s
-			}
-			if authCand != nil {
-				if resSubj != authSubj {
-					return rc, "subject_mismatch", false, errors.New("target task result.subject_sha != target candidate.candidate_sha")
-				}
-				if resArts[0] != authArts[0] {
-					return rc, "artifact_invalid", false, errors.New("target task result.artifact_refs != target candidate.artifact_digest")
-				}
-				if resBase != "" && resBase != authBase {
-					return rc, "artifact_invalid", false, errors.New("target task result.base_sha != target candidate.base_sha")
-				}
-			} else {
-				authSubj, authBase, authArts = resSubj, resBase, resArts
+			if pArts[0] != authArts[0] {
+				return rc, "artifact_invalid", false, fmt.Errorf("payload artifact_refs %q disagrees with target %q", pArts[0], authArts[0])
 			}
 		}
-		if authSubj == "" || len(authArts) == 0 {
-			return rc, "subject_unresolved", true, errors.New("target task has neither candidate nor result")
-		}
-
-		// Compare every payload-supplied field against the authoritative target task record.
-		if task.Payload != nil {
-			if v, exists := task.Payload["subject_sha"]; exists {
-				s, ok := v.(string)
-				if !ok || s != authSubj {
-					return rc, "subject_mismatch", false, fmt.Errorf("payload subject_sha %v disagrees with target %s", v, authSubj)
-				}
-			}
-			if v, exists := task.Payload["base_sha"]; exists {
-				s, ok := v.(string)
-				if !ok || ValidateGitOID(s) != nil || (authBase != "" && s != authBase) {
-					return rc, "artifact_invalid", false, fmt.Errorf("payload base_sha %v disagrees with target %s", v, authBase)
-				}
-			}
-			if pArts, hasArts, err := readPayloadArtifacts(); hasArts {
-				if err != nil {
-					return rc, "artifact_invalid", false, fmt.Errorf("payload artifact_refs invalid: %w", err)
-				}
-				if pArts[0] != authArts[0] {
-					return rc, "artifact_invalid", false, fmt.Errorf("payload artifact_refs %q disagrees with target %q", pArts[0], authArts[0])
-				}
-			}
-			if v, exists := task.Payload["candidate"]; exists {
-				pCand, err := parseStrictCandidateFromAny(v)
-				if err != nil {
-					return rc, "artifact_invalid", false, fmt.Errorf("payload candidate invalid: %w", err)
-				}
-				if authCand == nil || !candidatesEqual(pCand, authCand) {
-					return rc, "artifact_invalid", false, errors.New("payload candidate disagrees with target task candidate")
-				}
-			}
-		}
-		rc.SubjectSHA, rc.BaseSHA, rc.ArtifactRefs, rc.Candidate = authSubj, authBase, authArts, authCand
-	} else {
-		if task.Payload == nil {
-			return rc, "subject_unresolved", true, errors.New("review task missing payload and target task")
-		}
-		subj, ok := task.Payload["subject_sha"].(string)
-		if !ok || ValidateGitOID(subj) != nil {
-			return rc, "subject_unresolved", true, errors.New("review task missing valid subject_sha")
-		}
-		arts, hasArts, aErr := readPayloadArtifacts()
-		if !hasArts || aErr != nil {
-			return rc, "artifact_invalid", false, fmt.Errorf("review task artifact_refs invalid: %v", cmp.Or(aErr, errors.New("missing")))
-		}
-		base := ""
-		if v, exists := task.Payload["base_sha"]; exists && v != nil {
-			s, ok := v.(string)
-			if !ok || ValidateGitOID(s) != nil {
-				return rc, "artifact_invalid", false, errors.New("review task base_sha invalid")
-			}
-			base = s
-		}
-		var cand *CandidateManifest
 		if v, exists := task.Payload["candidate"]; exists {
-			c, err := parseStrictCandidateFromAny(v)
+			pCand, err := parseStrictCandidateFromAny(v)
 			if err != nil {
-				return rc, "artifact_invalid", false, fmt.Errorf("review task candidate invalid: %w", err)
+				return rc, "artifact_invalid", false, fmt.Errorf("payload candidate invalid: %w", err)
 			}
-			if subj != c.CandidateSHA {
-				return rc, "subject_mismatch", false, errors.New("payload subject_sha != candidate.candidate_sha")
+			if authCand == nil || !candidatesEqual(pCand, authCand) {
+				return rc, "artifact_invalid", false, errors.New("payload candidate disagrees with target task candidate")
 			}
-			if arts[0] != "artifact://sha256/"+c.ArtifactDigest {
-				return rc, "artifact_invalid", false, errors.New("payload artifact_refs != candidate.artifact_digest")
-			}
-			if base != "" && base != c.BaseSHA {
-				return rc, "artifact_invalid", false, errors.New("payload base_sha != candidate.base_sha")
-			}
-			base = c.BaseSHA
-			cand = c
 		}
-		rc.SubjectSHA, rc.BaseSHA, rc.ArtifactRefs, rc.Candidate = subj, base, arts, cand
 	}
-
+	rc.SubjectSHA, rc.BaseSHA, rc.ArtifactRefs, rc.Candidate = authSubj, authBase, authArts, authCand
 	if requireCandidate && rc.Candidate == nil {
 		return rc, "artifact_invalid", false, errors.New("typed review requires authoritative candidate manifest")
-	}
-	if rc.GateID == "" {
-		return rc, "verification_rejected", false, errors.New("formal review requires non-empty gate_id")
 	}
 	return rc, "", false, nil
 }

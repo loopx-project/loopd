@@ -164,12 +164,23 @@ func ValidateCandidateManifest(m CandidateManifest, allowIntegrated bool) error 
 	if len(m.BaseSHA) != len(m.CandidateSHA) {
 		return fmt.Errorf("base_sha and candidate_sha OID widths differ (%d vs %d)", len(m.BaseSHA), len(m.CandidateSHA))
 	}
-	if len(m.IntegrationOf) > 0 {
+	if m.IntegrationOf != nil {
 		if !allowIntegrated {
 			return errors.New("integration_of is forbidden on leaf candidate")
 		}
 		return ValidateIntegrationInputs(m.IntegrationOf, len(m.CandidateSHA))
 	}
+	return nil
+}
+
+// UnmarshalJSON enforces strict CandidateManifest JSON shape (no extra/duplicate keys,
+// exact string field types, strict 2-key integration_of entries) before accepting a candidate.
+func (m *CandidateManifest) UnmarshalJSON(data []byte) error {
+	cm, err := parseStrictCandidateJSON(data)
+	if err != nil {
+		return err
+	}
+	*m = *cm
 	return nil
 }
 func SerializeCanonicalManifest(m EvidenceManifest) ([]byte, error) {
@@ -254,13 +265,20 @@ func (ws *workSession) setCleanupAllowed(allowed bool) error {
 		return nil
 	}
 	ws.mu.Lock()
-	ws.CleanupAllowed = allowed
-	runDir, marker := ws.RunDir, runStateMarker{PID: os.Getpid(), TaskID: ws.TaskID, TurnID: ws.TurnID, WorktreePath: ws.Dir, CleanupAllowed: allowed}
-	ws.mu.Unlock()
-	if runDir == "" {
-		return nil
+	defer ws.mu.Unlock()
+	if !allowed {
+		ws.CleanupAllowed = false
 	}
-	return writeRunStateMarker(runDir, marker)
+	if ws.RunDir == "" {
+		return errors.New("isolated workSession missing run dir")
+	}
+	marker := runStateMarker{PID: os.Getpid(), TaskID: ws.TaskID, TurnID: ws.TurnID, WorktreePath: ws.Dir, CleanupAllowed: allowed}
+	if err := writeRunStateMarker(ws.RunDir, marker); err != nil {
+		ws.CleanupAllowed = false
+		return err
+	}
+	ws.CleanupAllowed = allowed
+	return nil
 }
 
 func parseRunStateMarker(raw []byte, wantRunKey, wantWT string) (runStateMarker, error) {
@@ -695,7 +713,11 @@ func recoverLostLeaseWorktree(ws *workSession, repoMu *sync.Mutex, ev EvidenceRe
 	if ws == nil || !ws.Isolated {
 		return ev, ErrLeaseLostDuringPreserve
 	}
-	_ = ws.ForbidCleanup()
+	var markerErr error
+	if err := ws.ForbidCleanup(); err != nil {
+		markerErr = fmt.Errorf("forbid cleanup marker: %w", err)
+		ev.PreserveErr += "; " + markerErr.Error()
+	}
 	ev.RecoverablePath = ws.Dir
 
 	if ev.SubjectSHA != "" && ValidateGitOID(ev.SubjectSHA) == nil {
@@ -706,7 +728,7 @@ func recoverLostLeaseWorktree(ws *workSession, repoMu *sync.Mutex, ev EvidenceRe
 			ev.RecoveryRef = recRef
 		}
 	}
-	return ev, ErrLeaseLostDuringPreserve
+	return ev, errors.Join(ErrLeaseLostDuringPreserve, markerErr)
 }
 
 func canonicalDiffArgs(baseSHA, candidateSHA string) []string {
@@ -732,12 +754,14 @@ func preserveWorktreeAndBundle(ctx context.Context, ws *workSession, repoMu *syn
 		if !leaseValid() {
 			return recoverLostLeaseWorktree(ws, repoMu, ev)
 		}
-		ev.PreserveErr = err.Error()
 		ev.PreserveConfirmed = false
 		if ws != nil && ws.Isolated {
-			_ = ws.ForbidCleanup()
+			if mErr := ws.ForbidCleanup(); mErr != nil {
+				err = errors.Join(err, fmt.Errorf("forbid cleanup marker: %w", mErr))
+			}
 			ev.RecoverablePath = ws.Dir
 		}
+		ev.PreserveErr = err.Error()
 		return ev, err
 	}
 	checkStage := func() (bool, error) {

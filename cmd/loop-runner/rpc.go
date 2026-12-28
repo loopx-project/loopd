@@ -27,6 +27,16 @@ type RPCError struct {
 	Code, Message string
 	Details       json.RawMessage
 }
+
+// PreTransmitError wraps errors proven to occur before any request byte was written.
+type PreTransmitError struct{ Err error }
+
+func (e *PreTransmitError) Error() string { return e.Err.Error() }
+func (e *PreTransmitError) Unwrap() error { return e.Err }
+func isPreTransmitError(err error) bool {
+	var pe *PreTransmitError
+	return errors.As(err, &pe)
+}
 type Client struct {
 	Socket    string
 	AuthToken string
@@ -71,11 +81,14 @@ func (c *Client) Call(ctx context.Context, timeout time.Duration, method string,
 	if len(frame) > maxRequestBytes {
 		return errors.New("request exceeds 4 MiB")
 	}
+	if err := ctx.Err(); err != nil {
+		return &PreTransmitError{Err: err}
+	}
 	cctx, cancel := context.WithTimeout(ctx, cmp.Or(timeout, c.Timeout, 10*time.Second))
 	defer cancel()
 	conn, err := (&net.Dialer{}).DialContext(cctx, "unix", c.Socket)
 	if err != nil {
-		return cmp.Or(ctx.Err(), cctx.Err(), err)
+		return &PreTransmitError{Err: cmp.Or(ctx.Err(), cctx.Err(), err)}
 	}
 	defer conn.Close()
 	if dl, ok := cctx.Deadline(); ok {
@@ -87,8 +100,23 @@ func (c *Client) Call(ctx context.Context, timeout time.Duration, method string,
 	})
 	defer stopCancel()
 
-	if _, err := conn.Write(frame); err != nil {
-		return cmp.Or(ctx.Err(), cctx.Err(), err)
+	sentAny := false
+	for rem := frame; len(rem) > 0; {
+		n, wErr := conn.Write(rem)
+		if n > 0 {
+			sentAny = true
+			rem = rem[n:]
+		}
+		if wErr != nil {
+			outErr := cmp.Or(ctx.Err(), cctx.Err(), wErr)
+			if !sentAny {
+				return &PreTransmitError{Err: outErr}
+			}
+			return outErr
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
 	}
 
 	limited := io.LimitReader(conn, maxResponseBytes+1)
@@ -110,7 +138,7 @@ func (c *Client) Call(ctx context.Context, timeout time.Duration, method string,
 	}
 	var w struct {
 		ID     string          `json:"id"`
-		OK     bool            `json:"ok"`
+		OK     *bool           `json:"ok"`
 		Result json.RawMessage `json:"result"`
 		Error  *RPCError       `json:"error"`
 	}
@@ -120,8 +148,14 @@ func (c *Client) Call(ctx context.Context, timeout time.Duration, method string,
 	if w.ID != id {
 		return fmt.Errorf("response id mismatch: want %q got %q", id, w.ID)
 	}
-	if !w.OK {
-		return cmp.Or(w.Error, &RPCError{Code: "RPC_ERROR", Message: "request failed"})
+	if w.OK == nil {
+		return errors.New("malformed rpc response: missing ok")
+	}
+	if !*w.OK {
+		if w.Error == nil || strings.TrimSpace(w.Error.Code) == "" {
+			return errors.New("malformed rpc error response: missing error code")
+		}
+		return w.Error
 	}
 	if out != nil && len(bytes.TrimSpace(w.Result)) > 0 {
 		if err := json.Unmarshal(w.Result, out); err != nil {

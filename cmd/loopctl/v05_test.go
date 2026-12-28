@@ -195,6 +195,7 @@ func TestV05PostDialContextCancelTrailingArgsAndAuthDelivery(t *testing.T) {
 		}{
 			{"unterminated_eof", func(id string) []byte { return okFrame(id, map[string]any{"ok": true}) }},
 			{"empty_id", func(string) []byte { return append(okFrame("", map[string]any{"ok": true}), '\n') }},
+			{"missing_ok", func(id string) []byte { return []byte(`{"id":"` + id + "\"}\n") }},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				sock := tempSocketPath(t, tc.name+".sock")

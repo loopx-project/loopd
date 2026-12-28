@@ -262,7 +262,7 @@ func (c *Client) CallRaw(ctx context.Context, method string, rawParams json.RawM
 
 	var wire struct {
 		ID     string          `json:"id"`
-		OK     bool            `json:"ok"`
+		OK     *bool           `json:"ok"`
 		Result json.RawMessage `json:"result"`
 		Error  json.RawMessage `json:"error"`
 	}
@@ -275,21 +275,27 @@ func (c *Client) CallRaw(ctx context.Context, method string, rawParams json.RawM
 			Err: fmt.Errorf("expected %q, got %q", reqID, wire.ID),
 		}
 	}
+	if wire.OK == nil {
+		return nil, &TransportError{Op: "decode response", Err: errors.New("missing ok field")}
+	}
 
 	resp := &Response{
 		ID:     wire.ID,
-		OK:     wire.OK,
+		OK:     *wire.OK,
 		Result: bytes.TrimSpace(wire.Result),
 		Raw:    append([]byte(nil), rawLine...),
 	}
 
-	if !wire.OK {
-		rpcErr := &RPCError{Code: "RPC_ERROR", Message: "request failed"}
+	if !*wire.OK {
 		rawErr := bytes.TrimSpace(wire.Error)
-		if len(rawErr) > 0 && !bytes.Equal(rawErr, []byte("null")) {
-			_ = json.Unmarshal(rawErr, rpcErr)
-			rpcErr.Raw = append([]byte(nil), rawErr...)
+		if len(rawErr) == 0 || bytes.Equal(rawErr, []byte("null")) {
+			return nil, &TransportError{Op: "decode response", Err: errors.New("missing error object")}
 		}
+		rpcErr := &RPCError{}
+		if err := json.Unmarshal(rawErr, rpcErr); err != nil || strings.TrimSpace(rpcErr.Code) == "" {
+			return nil, &TransportError{Op: "decode response", Err: errors.New("malformed error object")}
+		}
+		rpcErr.Raw = append([]byte(nil), rawErr...)
 		resp.Error = rpcErr
 		return resp, rpcErr
 	}

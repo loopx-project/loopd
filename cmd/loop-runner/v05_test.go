@@ -294,13 +294,33 @@ func TestP102LeaseHeartbeatAndPostLeaseLossProtection(t *testing.T) {
 	})
 }
 
+func startReviewMock(t *testing.T, goalID, gateID, targetID string, targetTask, revTask M, override func(string, M) (any, *RPCError, bool)) (*mockServer, *mockCapture) {
+	t.Helper()
+	return startSingleTaskMock(t, goalID, revTask, func(m string, p M) (any, *RPCError, bool) {
+		if override != nil {
+			if res, err, ok := override(m, p); ok {
+				return res, err, true
+			}
+		}
+		if m == "task.get" {
+			return M{"task": targetTask}, nil, true
+		}
+		if m == "turn.ledger" && p["kind"] == "verify.gate_registered" {
+			return M{"events": []M{{"seq": 1, "kind": "verify.gate_registered", "payload": M{"gate_id": gateID, "task_id": targetID}}}, "next_seq": 1}, nil, true
+		}
+		return nil, nil, false
+	})
+}
+
 func TestP103P104P105ReviewerStrictVerification(t *testing.T) {
 	t.Run("P1-03 missing subject_sha fails subject_unresolved (auto_requeue=true)", func(t *testing.T) {
 		repo, _ := initTestGitRepo(t)
 		ran := filepath.Join(t.TempDir(), "ran.txt")
-		tk := M{"id": "t-miss", "goal_id": "g-miss", "title": "Miss", "status": "pending",
-			"payload": M{"gate_id": "gate-1", "subject_sha": strings.Repeat("d", 40), "cmd": fmt.Sprintf(`echo ran > %q; printf '{"passed":true}'`, ran)}}
-		ms, cap := startSingleTaskMock(t, "g-miss", tk, nil)
+		badSHA := strings.Repeat("d", 40)
+		target := M{"id": "t-bmiss", "goal_id": "g-miss", "status": "completed", "result": M{"subject_sha": badSHA}}
+		tk := M{"id": "t-miss", "goal_id": "g-miss", "title": "Miss", "status": "pending", "depends_on": []string{"t-bmiss"},
+			"payload": M{"gate_id": "gate-1", "subject_sha": badSHA, "cmd": fmt.Sprintf(`echo ran > %q; printf '{"passed":true}'`, ran)}}
+		ms, cap := startReviewMock(t, "g-miss", "gate-1", "t-bmiss", target, tk, nil)
 		r, _ := mkRunner(ms.sock, "g-miss", "rev-1", func(c *Config) { c.Mode, c.Repo = "reviewer", repo })
 		if err := r.Run(context.Background()); err == nil || cap.verify != nil || cap.fail["failure_class"] != "subject_unresolved" || cap.fail["auto_requeue"] != true {
 			t.Fatalf("bad subject_unresolved: err=%v verify=%#v fail=%#v", err, cap.verify, cap.fail)
@@ -317,10 +337,12 @@ func TestP103P104P105ReviewerStrictVerification(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		tk := M{"id": "t-tamp", "goal_id": "g-tamp", "title": "Tamper", "status": "pending",
-			"payload": M{"gate_id": "gate-1", "subject_sha": baseSHA, "artifact_refs": []string{"artifact://sha256/" + digest},
+		uri := "artifact://sha256/" + digest
+		target := M{"id": "t-btamp", "goal_id": "g-tamp", "status": "completed", "result": M{"subject_sha": baseSHA, "artifact_refs": []string{uri}}}
+		tk := M{"id": "t-tamp", "goal_id": "g-tamp", "title": "Tamper", "status": "pending", "depends_on": []string{"t-btamp"},
+			"payload": M{"gate_id": "gate-1", "subject_sha": baseSHA, "artifact_refs": []string{uri},
 				"cmd": `git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit --allow-empty -m tamper >/dev/null && printf '{"passed":true}'`}}
-		ms, cap := startSingleTaskMock(t, "g-tamp", tk, nil)
+		ms, cap := startReviewMock(t, "g-tamp", "gate-1", "t-btamp", target, tk, nil)
 		r, _ := mkRunner(ms.sock, "g-tamp", "rev-1", func(c *Config) { c.Mode, c.Repo, c.ArtifactDir = "reviewer", repo, artDir })
 		if err := r.Run(context.Background()); err == nil || cap.verify != nil || cap.fail["failure_class"] != "subject_mismatch" || cap.fail["auto_requeue"] != false {
 			t.Fatalf("expected subject_mismatch without verify: verify=%#v fail=%#v", cap.verify, cap.fail)
@@ -380,9 +402,10 @@ func TestP103P104P105ReviewerStrictVerification(t *testing.T) {
 			{"valid_false", `printf '{"passed":false,"summary":"bug","issues":["x"]}'`, "review_rejected", true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				tk := M{"id": "t-v", "goal_id": "g-v", "title": tc.name, "status": "pending",
+				target := M{"id": "t-bv", "goal_id": "g-v", "status": "completed", "result": M{"subject_sha": baseSHA, "artifact_refs": []string{uri}}}
+				tk := M{"id": "t-v", "goal_id": "g-v", "title": tc.name, "status": "pending", "depends_on": []string{"t-bv"},
 					"payload": M{"gate_id": "gate-1", "subject_sha": baseSHA, "artifact_refs": []string{uri}, "cmd": tc.cmd}}
-				ms, cap := startSingleTaskMock(t, "g-v", tk, nil)
+				ms, cap := startReviewMock(t, "g-v", "gate-1", "t-bv", target, tk, nil)
 				r, _ := mkRunner(ms.sock, "g-v", "rev-1", func(c *Config) { c.Mode, c.Repo, c.ArtifactDir = "reviewer", repo, artDir })
 				if err := r.Run(context.Background()); err == nil || cap.complete != nil {
 					t.Fatalf("%s must fail without complete", tc.name)
@@ -431,7 +454,9 @@ func TestV05AuthEnforcementAndCandidateManifestWiring(t *testing.T) {
 					"payload": M{"gate_id": "gate-c", "cmd": `printf '{"passed":true,"summary":"verified","issues":[]}'`}}}}
 			}
 		case "task.get":
-			res = M{"task": M{"id": "t-cand", "status": "completed", "result": completeReq["result"], "candidate": completeReq["candidate"]}}
+			res = M{"task": M{"id": "t-cand", "goal_id": "g-auth", "status": "completed", "result": completeReq["result"], "candidate": completeReq["candidate"]}}
+		case "turn.ledger":
+			res = M{"events": []M{{"seq": 1, "kind": "verify.gate_registered", "payload": M{"gate_id": "gate-c", "task_id": "t-cand"}}}, "next_seq": 1}
 		case "lease.acquire":
 			res = M{"lease": M{"fencing_token": 1}}
 		case "turn.begin":
@@ -842,11 +867,14 @@ func TestGate1AuditRegressions(t *testing.T) {
 			{"eof", func(id string) string { return fmt.Sprintf(`{"id":%q,"ok":true,"result":{"timed_out":true}}`, id) }},
 			{"empty", func(string) string { return `{"id":"","ok":true,"result":{"timed_out":true}}` + "\n" }},
 			{"wrong", func(string) string { return `{"id":"other","ok":true,"result":{"timed_out":true}}` + "\n" }},
+			{"missing_ok", func(id string) string { return fmt.Sprintf(`{"id":%q}`+"\n", id) }},
+			{"missing_err_code", func(id string) string { return fmt.Sprintf(`{"id":%q,"ok":false,"error":{}}`+"\n", id) }},
 		} {
 			sock := startRawUDS(t, func(conn net.Conn, req rawReqFrame) { _, _ = conn.Write([]byte(tc.resp(req.ID))) })
 			var out rpcResp
-			if err := (&Client{Socket: sock}).Call(context.Background(), time.Second, "turn.watch", M{}, &out); err == nil || out.TimedOut {
-				t.Fatalf("%s: err=%v timed_out=%t", tc.name, err, out.TimedOut)
+			err := (&Client{Socket: sock}).Call(context.Background(), time.Second, "turn.watch", M{}, &out)
+			if err == nil || out.TimedOut || !isUnknownRPCError(err) {
+				t.Fatalf("%s: expected UNKNOWN err without mutating out: err=%v unknown=%t timed_out=%t", tc.name, err, isUnknownRPCError(err), out.TimedOut)
 			}
 		}
 	})
@@ -871,16 +899,26 @@ func TestGate1AuditRegressions(t *testing.T) {
 		if err := rFG.Run(context.Background()); err == nil || capFG.fail["failure_class"] != "subject_unresolved" {
 			t.Fatalf("target lookup fail must be subject_unresolved: %#v", capFG.fail)
 		}
-		target := &Task{ID: "t-b", Status: "completed", Result: M{"subject_sha": baseSHA, "artifact_refs": []string{uri}}}
+		target := &Task{ID: "t-b", GoalID: "g-fg", Status: "completed", Result: M{"subject_sha": baseSHA, "artifact_refs": []string{uri}}}
 		if _, fc, _, err := extractReviewContext(Task{ID: "t-r", Payload: M{"gate_id": "g1", "subject_sha": strings.Repeat("a", 40)}}, "", target, false); err == nil || fc != "subject_mismatch" {
 			t.Fatalf("stale payload subject_sha must fail subject_mismatch: %q %v", fc, err)
 		}
-		if _, fc, _, err := extractReviewContext(Task{ID: "t-r", Payload: M{"subject_sha": baseSHA, "artifact_refs": []string{uri}}}, "", nil, false); err == nil || fc != "verification_rejected" {
+		if _, fc, _, err := extractReviewContext(Task{ID: "t-r", Payload: M{"subject_sha": baseSHA, "artifact_refs": []string{uri}}}, "", target, false); err == nil || fc != "verification_rejected" {
 			t.Fatalf("missing gate_id must fail verification_rejected: %q %v", fc, err)
 		}
-		tkDR := M{"id": "t-dr", "goal_id": "g-dr", "title": "DR", "status": "pending",
+		if _, fc, _, err := extractReviewContext(Task{ID: "t-r", Payload: M{"gate_id": "g1", "base_sha": baseSHA}}, "", target, false); err == nil || fc != "artifact_invalid" {
+			t.Fatalf("unverifiable payload base_sha must fail artifact_invalid: %q %v", fc, err)
+		}
+		if _, _, _, err := resolveReviewTargetID(Task{ID: "t-r", Payload: M{"gate_id": "g1", "subject_sha": baseSHA}}); err == nil {
+			t.Fatalf("payload-only review without target task must fail closed")
+		}
+		if _, err := parseStrictCandidateJSON([]byte(fmt.Sprintf(`{"repo_id":"local/x","base_sha":%q,"candidate_sha":%q,"artifact_digest":%q,"verifier_version":"v1","integration_of":[]}`, baseSHA, baseSHA, digest))); err == nil {
+			t.Fatalf("empty integration_of[] candidate must fail")
+		}
+		tDRTarget := M{"id": "t-bdr", "goal_id": "g-dr", "status": "completed", "result": M{"subject_sha": baseSHA, "artifact_refs": []string{uri}}}
+		tkDR := M{"id": "t-dr", "goal_id": "g-dr", "title": "DR", "status": "pending", "depends_on": []string{"t-bdr"},
 			"payload": M{"gate_id": "g1", "subject_sha": baseSHA, "artifact_refs": []string{uri}, "cmd": `echo oops > oops.txt && printf '{"passed":true}'`}}
-		msDR, capDR := startSingleTaskMock(t, "g-dr", tkDR, nil)
+		msDR, capDR := startReviewMock(t, "g-dr", "g1", "t-bdr", tDRTarget, tkDR, nil)
 		rDR, _ := mkRunner(msDR.sock, "g-dr", "r", func(c *Config) { c.Mode, c.Repo, c.ArtifactDir = "reviewer", repo, artDir })
 		if err := rDR.Run(context.Background()); !isRecoveryError(err) || capDR.complete != nil || capDR.verify != nil {
 			t.Fatalf("dirty reviewer must retain worktree: err=%v complete=%#v verify=%#v", err, capDR.complete, capDR.verify)
@@ -893,20 +931,23 @@ func TestGate1AuditRegressions(t *testing.T) {
 				t.Fatalf("dirty reviewer oops.txt lost: %v", err)
 			}
 		}
+		// P1-03B: late parent cancellation during budget.spend must prevent verify.record_result and task.complete!
 		canCtx, canRev := context.WithCancel(context.Background())
-		tkCR := M{"id": "t-cr", "goal_id": "g-cr", "title": "CR", "status": "pending",
-			"payload": M{"gate_id": "g1", "subject_sha": baseSHA, "artifact_refs": []string{uri}, "cmd": `printf 'not-json'`}}
-		msCR, capCR := startSingleTaskMock(t, "g-cr", tkCR, func(m string, p M) (any, *RPCError, bool) {
-			if m == "board.read" {
+		tCRTarget := M{"id": "t-bcr", "goal_id": "g-cr", "status": "completed", "result": M{"subject_sha": baseSHA, "artifact_refs": []string{uri}}}
+		tkCR := M{"id": "t-cr", "goal_id": "g-cr", "title": "CR", "status": "pending", "depends_on": []string{"t-bcr"},
+			"payload": M{"gate_id": "g1", "subject_sha": baseSHA, "artifact_refs": []string{uri}, "cmd": `printf '{"passed":true,"summary":"ok","issues":[]}'`}}
+		msCR, capCR := startReviewMock(t, "g-cr", "g1", "t-bcr", tCRTarget, tkCR, func(m string, p M) (any, *RPCError, bool) {
+			if m == "budget.spend" {
 				canRev()
+				return M{"ok": true}, nil, true
 			}
 			return nil, nil, false
 		})
-		rCR, _ := mkRunner(msCR.sock, "g-cr", "r", func(c *Config) { c.Mode, c.Repo, c.ArtifactDir, c.Board = "reviewer", repo, artDir, true })
+		rCR, _ := mkRunner(msCR.sock, "g-cr", "r", func(c *Config) { c.Mode, c.Repo, c.ArtifactDir, c.ReserveUnits = "reviewer", repo, artDir, 5 })
 		_ = rCR.Run(canCtx)
 		canRev()
-		if capCR.complete != nil || capCR.verify != nil {
-			t.Fatalf("canceled/invalid review must never complete or verify")
+		if capCR.complete != nil || capCR.verify != nil || capCR.settle["status"] != "outcome_unknown" {
+			t.Fatalf("P1-03B violation: late cancel during budget.spend must block verify/complete: verify=%#v settle=%#v complete=%#v", capCR.verify, capCR.settle, capCR.complete)
 		}
 		badCfgRepo, _ := initTestGitRepo(t)
 		_ = os.WriteFile(filepath.Join(badCfgRepo, ".git", "config"), []byte("[broken\n"), 0o644)
@@ -969,12 +1010,7 @@ func TestGate1AuditRegressions(t *testing.T) {
 		// (a) task.get returns candidate with result == nil (real loopd delivery task).
 		tkCand := M{"id": "t-rc", "goal_id": "g-rc", "title": "RevCand", "depends_on": []string{"t-b1"}, "status": "pending",
 			"payload": M{"gate_id": "gt-1", "cmd": `printf '{"passed":true,"summary":"ok","issues":[]}'`}}
-		msCand, capCand := startSingleTaskMock(t, "g-rc", tkCand, func(m string, p M) (any, *RPCError, bool) {
-			if m == "task.get" {
-				return M{"task": M{"id": "t-b1", "goal_id": "g-rc", "status": "completed", "candidate": cand}}, nil, true
-			}
-			return nil, nil, false
-		})
+		msCand, capCand := startReviewMock(t, "g-rc", "gt-1", "t-b1", M{"id": "t-b1", "goal_id": "g-rc", "status": "completed", "candidate": cand}, tkCand, nil)
 		rCand, _ := mkRunner(msCand.sock, "g-rc", "rev-c", func(c *Config) { c.Mode, c.Repo, c.RepoID, c.ArtifactDir = "reviewer", repo, "local/ex", artDir })
 		if err := rCand.Run(context.Background()); err != nil || capCand.complete == nil || capCand.verify == nil || capCand.verify["passed"] != true {
 			t.Fatalf("candidate-only target review failed: err=%v verify=%#v complete=%#v", err, capCand.verify, capCand.complete)
@@ -991,11 +1027,8 @@ func TestGate1AuditRegressions(t *testing.T) {
 		uriL := "artifact://sha256/" + digestL
 		tkLed := M{"id": "t-rl", "goal_id": "g-rl", "title": "RevLed", "depends_on": []string{"t-b2"}, "status": "pending",
 			"payload": M{"gate_id": "gt-2", "cmd": `printf '{"passed":true,"summary":"ok","issues":[]}'`}}
-		msLed, capLed := startSingleTaskMock(t, "g-rl", tkLed, func(m string, p M) (any, *RPCError, bool) {
-			switch m {
-			case "task.get":
-				return M{"task": M{"id": "t-b2", "goal_id": "g-rl", "status": "completed"}}, nil, true
-			case "turn.ledger":
+		msLed, capLed := startReviewMock(t, "g-rl", "gt-2", "t-b2", M{"id": "t-b2", "goal_id": "g-rl", "status": "completed"}, tkLed, func(m string, p M) (any, *RPCError, bool) {
+			if m == "turn.ledger" && p["kind"] == "task.completed" {
 				return M{"events": []M{
 					{"seq": 1, "kind": "task.completed", "payload": M{"task_id": "t-other", "result": M{"subject_sha": strings.Repeat("9", 40)}}},
 					{"seq": 2, "kind": "task.completed", "payload": M{"task_id": "t-b2", "result": M{"subject_sha": baseSHA, "artifact_refs": []string{uriL}}}},
@@ -1006,6 +1039,62 @@ func TestGate1AuditRegressions(t *testing.T) {
 		rLed, _ := mkRunner(msLed.sock, "g-rl", "rev-l", func(c *Config) { c.Mode, c.Repo, c.ArtifactDir = "reviewer", repo, artDir })
 		if err := rLed.Run(context.Background()); err != nil || capLed.complete == nil || capLed.verify == nil || capLed.verify["passed"] != true {
 			t.Fatalf("ledger-resolved target review failed: err=%v verify=%#v complete=%#v", err, capLed.verify, capLed.complete)
+		}
+
+		// (c) Round 2 P1-06A/P1-01F/P1-03A surgical assertions:
+		// 1. Full ledger page (500 events) with non-advancing cursor fails closed.
+		fullEvs := make([]M, 500)
+		for i := range fullEvs {
+			fullEvs[i] = M{"seq": 1, "kind": "task.completed", "payload": M{"task_id": "other"}}
+		}
+		msPage := startMockUDS(t, func(m string, p map[string]any) (any, *RPCError) { return M{"events": fullEvs, "next_seq": 0}, nil })
+		rPage, _ := mkRunner(msPage.sock, "g-pg", "r", nil)
+		if _, err := rPage.fetchCompletedTaskResult(context.Background(), "t-x"); err == nil {
+			t.Fatalf("full ledger page with non-advancing cursor must fail closed")
+		}
+		// 2. Gate bound to different task fails subject_mismatch.
+		msWrongGate, capWG := startReviewMock(t, "g-wg", "gt-wrong", "t-other", M{"id": "t-b1", "goal_id": "g-wg", "status": "completed", "candidate": cand},
+			M{"id": "t-rwg", "goal_id": "g-wg", "title": "WG", "depends_on": []string{"t-b1"}, "status": "pending", "payload": M{"gate_id": "gt-wrong", "cmd": `printf '{"passed":true}'`}}, nil)
+		rWG, _ := mkRunner(msWrongGate.sock, "g-wg", "r", func(c *Config) { c.Mode, c.Repo, c.ArtifactDir = "reviewer", repo, artDir })
+		if err := rWG.Run(context.Background()); err == nil || capWG.fail["failure_class"] != "subject_mismatch" {
+			t.Fatalf("mismatched gate task binding must fail subject_mismatch: %#v", capWG.fail)
+		}
+		// 3. P1-06A: post-transmit task.claim cancel + uncertain lease.release route to RecoveryError.
+		cClaimCtx, cClaimCancel := context.WithCancel(context.Background())
+		msClaimCan, _ := startSingleTaskMock(t, "g-cc", mkTask("t-cc", "g-cc", "echo 1"), func(m string, p M) (any, *RPCError, bool) {
+			if m == "task.claim" {
+				cClaimCancel()
+				time.Sleep(50 * time.Millisecond)
+				return M{"task": M{"id": "t-cc"}}, nil, true
+			}
+			return nil, nil, false
+		})
+		rCC, _ := mkRunner(msClaimCan.sock, "g-cc", "w", nil)
+		if err := rCC.Run(cClaimCtx); !isRecoveryError(err) {
+			t.Fatalf("post-transmit task.claim cancel must return RecoveryError, got %v", err)
+		}
+		msRelUnk, _ := startSingleTaskMock(t, "g-ru", mkTask("t-ru", "g-ru", "echo 1"), func(m string, p M) (any, *RPCError, bool) {
+			if m == "task.claim" {
+				return nil, &RPCError{Code: "CONFLICT", Message: "taken"}, true
+			}
+			if m == "lease.release" {
+				return nil, &RPCError{Code: "UNAVAILABLE", Message: "lost"}, true
+			}
+			return nil, nil, false
+		})
+		rRU, _ := mkRunner(msRelUnk.sock, "g-ru", "w", nil)
+		if err := rRU.Run(context.Background()); !isRecoveryError(err) {
+			t.Fatalf("uncertain lease.release must return RecoveryError, got %v", err)
+		}
+		// 4. P1-01F: failed AllowCleanup marker write keeps CleanupAllowed=false and returns error.
+		wsRO, err := prepareWorkSession(context.Background(), nil, WorkSessionOpts{Repo: repo, TaskID: "t-ro", TurnID: "turn-ro"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = os.Chmod(wsRO.RunDir, 0o555)
+		t.Cleanup(func() { _ = os.Chmod(wsRO.RunDir, 0o755); cleanupRetainedWT(repo, wsRO.Dir) })
+		if err := wsRO.AllowCleanup(); err == nil || wsRO.CleanupAllowed {
+			t.Fatalf("failed AllowCleanup must error and keep CleanupAllowed=false: err=%v allowed=%t", err, wsRO.CleanupAllowed)
 		}
 	})
 }
