@@ -9,7 +9,7 @@ import {
   advanceRunawayState, isRunawayTriggered, parseProgressProbe, parseRunawayState,
 } from "./runaway.ts";
 import {
-  assertFreshLedger, recordTurnProgress, releaseTurnReservations,
+  assertFreshLedger, assertGoalRunnable, recordTurnProgress, releaseTurnReservations,
   type RecordTurnProgressResult,
 } from "./tx_helpers.ts";
 import {
@@ -82,7 +82,7 @@ export function createTurnHandlers(storage: StorageBackend, clock: Clock, watchH
       const ifLedgerSeq = optionalNonNegativeInt(params.if_ledger_seq, "if_ledger_seq");
 
       const turn = await storage.enqueueWrite((db) => {
-        requireGoalExists(db, goalId);
+        assertGoalRunnable(db, goalId);
         assertFreshLedger(db, goalId, ifLedgerSeq);
         if (taskId !== null) {
           const taskRow = db.prepare("SELECT id, goal_id FROM tasks WHERE id = ?").get(taskId) as

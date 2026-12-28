@@ -7,8 +7,71 @@ import {
 } from "./errors.ts";
 import {
   CIRCUIT_BREAKER_ACTIONS, appendLedgerEvent, canonicalJson, codePointCompare, parseJsonObject,
-  type CircuitBreakerAction, type FailureClass, type GoalStatus, type TaskRecord, type TaskStatus, type WaitSpec,
+  type CircuitBreakerAction, type FailureClass, type GoalStatus, type TaskRecord, type TaskStatus, type TurnStatus, type WaitSpec,
 } from "./types.ts";
+
+export const GOAL_STATUSES: readonly GoalStatus[] = [
+  "draft", "active", "paused", "waiting_external", "waiting_human",
+  "verifying", "completed", "failed", "canceled",
+];
+
+export const GOAL_TRANSITIONS: Readonly<Record<GoalStatus, readonly GoalStatus[]>> = {
+  draft: ["active", "canceled"],
+  active: ["paused", "waiting_external", "waiting_human", "verifying", "failed", "canceled"],
+  paused: ["active", "waiting_external", "waiting_human", "canceled"],
+  waiting_external: ["active", "waiting_human", "paused", "failed", "canceled"],
+  waiting_human: ["active", "waiting_external", "paused", "failed", "canceled"],
+  verifying: ["completed", "active", "waiting_human", "failed", "canceled"],
+  completed: [],
+  failed: [],
+  canceled: [],
+};
+
+export const RUNNABLE_GOAL_STATUSES: ReadonlySet<GoalStatus> = new Set([
+  "draft", "active", "verifying",
+]);
+export const RUNNABLE_GOAL_STATUS_SQL = "('draft', 'active', 'verifying')";
+
+export function isGoalRunnable(status: GoalStatus): boolean {
+  return RUNNABLE_GOAL_STATUSES.has(status);
+}
+
+/** Verifies goal exists and is in a runnable state (not paused, waiting, or terminal). */
+export function assertGoalRunnable(db: DatabaseSync, goalId: string): GoalStatus {
+  const row = db.prepare("SELECT status FROM goals WHERE id = ?").get(goalId) as { status: GoalStatus } | undefined;
+  if (!row) throw new LoopdError("NOT_FOUND", `Goal not found: ${goalId}`, { goal_id: goalId });
+  if (!isGoalRunnable(row.status)) {
+    throw new LoopdError("CONFLICT", `Goal ${goalId} is not runnable in status ${row.status}`, {
+      goal_id: goalId, goal_status: row.status,
+    });
+  }
+  return row.status;
+}
+
+export interface CloseActiveTaskTurnsOptions {
+  turnStatus: Extract<TurnStatus, "completed" | "failed" | "canceled" | "handover" | "outcome_unknown">;
+  failureClass?: FailureClass | null;
+  progressMade: boolean;
+  releaseReservations: boolean;
+  releaseReason: string;
+  recordProgress?: boolean;
+  eventKind?: "turn.settled" | "turn.orphaned";
+  extraEventPayload?: Record<string, unknown>;
+}
+export interface CloseActiveTaskTurnsResult {
+  closedTurnIds: string[];
+  releasedReservations: number;
+}
+export interface ExpiredTaskLeaseRef {
+  resource_key: string;
+  owner: string | null;
+  fencing_token: number;
+}
+export interface ReclaimExpiredTaskLeaseResult {
+  reclaimedTaskId: string | null;
+  orphanedTurnIds: string[];
+  releasedReservations: number;
+}
 
 export interface ReleaseTurnReservationsResult { releasedCount: number; releasedUnits: number; }
 export interface RecordTurnProgressResult { streak: number; tripped: boolean; action: CircuitBreakerAction | null; }
@@ -160,6 +223,128 @@ export function recordTurnProgress(
   return { streak: nextStreak, tripped: true, action };
 }
 
+/** Closes all running/active turns for taskId atomically and optionally releases active reservations & records breaker progress. */
+export function closeActiveTaskTurnsInTx(
+  db: DatabaseSync,
+  taskId: string,
+  goalId: string,
+  now: number,
+  opts: CloseActiveTaskTurnsOptions,
+): CloseActiveTaskTurnsResult {
+  const activeTurns = db
+    .prepare("SELECT id, goal_id, agent_id FROM turns WHERE task_id = ? AND status IN ('running', 'active') ORDER BY started_at_ms ASC, id ASC")
+    .all(taskId) as unknown as Array<{ id: string; goal_id: string; agent_id: string }>;
+  if (activeTurns.length === 0) return { closedTurnIds: [], releasedReservations: 0 };
+
+  const settleStmt = db.prepare(
+    "UPDATE turns SET status = ?, failure_class = ?, progress_made = ?, settled_at_ms = ? WHERE id = ? AND status IN ('running', 'active')",
+  );
+  const closedTurnIds: string[] = [];
+  let releasedReservations = 0;
+  const failureClass = opts.failureClass ?? null;
+  const eventKind = opts.eventKind ?? "turn.settled";
+
+  for (const turn of activeTurns) {
+    const res = settleStmt.run(opts.turnStatus, failureClass, opts.progressMade ? 1 : 0, now, turn.id);
+    if (Number(res.changes) !== 1) continue;
+    appendLedgerEvent(db, {
+      goal_id: turn.goal_id,
+      turn_id: turn.id,
+      kind: eventKind,
+      payload: {
+        turn_id: turn.id,
+        task_id: taskId,
+        agent_id: turn.agent_id,
+        status: opts.turnStatus,
+        failure_class: failureClass,
+        progress_made: opts.progressMade,
+        reason: opts.releaseReason,
+        ...(opts.extraEventPayload ?? {}),
+      },
+      created_at_ms: now,
+    });
+    if (opts.releaseReservations) {
+      releasedReservations += releaseTurnReservations(db, turn.id, now, opts.releaseReason).releasedCount;
+    }
+    if (opts.recordProgress) {
+      recordTurnProgress(db, goalId, turn.id, opts.progressMade, now);
+    }
+    closedTurnIds.push(turn.id);
+  }
+  return { closedTurnIds, releasedReservations };
+}
+
+function computeReclaimBackoffMs(attemptCount: number, baseMs: number): number {
+  if (baseMs <= 0) return 0;
+  return Math.min(300_000, baseMs * (2 ** Math.min(30, Math.max(0, attemptCount - 1))));
+}
+
+/** Shared atomic reclamation helper used by both lease.acquire (on expired overwrite) and lease.sweep_expired. */
+export function reclaimExpiredTaskLease(
+  db: DatabaseSync,
+  lease: ExpiredTaskLeaseRef,
+  cutoff: number,
+  baseBackoffMs: number,
+): ReclaimExpiredTaskLeaseResult {
+  if (!lease.resource_key.startsWith("task:") || lease.resource_key.length <= 5) {
+    return { reclaimedTaskId: null, orphanedTurnIds: [], releasedReservations: 0 };
+  }
+  const taskId = lease.resource_key.slice(5);
+  const task = db
+    .prepare("SELECT id, goal_id, status, owner, lease_fencing_token, version, attempt_count, max_attempts FROM tasks WHERE id = ?")
+    .get(taskId) as {
+      id: string; goal_id: string; status: TaskStatus; owner: string | null;
+      lease_fencing_token: number | null; version: number; attempt_count: number; max_attempts: number;
+    } | undefined;
+  if (!task || task.status !== "claimed") {
+    return { reclaimedTaskId: null, orphanedTurnIds: [], releasedReservations: 0 };
+  }
+  if (task.lease_fencing_token !== null && task.lease_fencing_token > lease.fencing_token) {
+    return { reclaimedTaskId: null, orphanedTurnIds: [], releasedReservations: 0 };
+  }
+
+  const closed = closeActiveTaskTurnsInTx(db, taskId, task.goal_id, cutoff, {
+    turnStatus: "outcome_unknown",
+    failureClass: "outcome_unknown",
+    progressMade: false,
+    releaseReservations: true,
+    releaseReason: "lease_expired",
+    recordProgress: true,
+    eventKind: "turn.orphaned",
+    extraEventPayload: { resource_key: lease.resource_key, fencing_token: lease.fencing_token },
+  });
+
+  const nextVersion = task.version + 1;
+  const exhausted = task.attempt_count >= task.max_attempts;
+  const notBeforeMs = exhausted ? 0 : cutoff + computeReclaimBackoffMs(task.attempt_count, baseBackoffMs);
+  if (exhausted) {
+    db.prepare(
+      "UPDATE tasks SET status = 'failed', owner = NULL, lease_fencing_token = NULL, wait_spec_json = NULL, last_failure_class = 'outcome_unknown', version = ?, updated_at_ms = ? WHERE id = ? AND version = ?",
+    ).run(nextVersion, cutoff, taskId, task.version);
+  } else {
+    db.prepare(
+      "UPDATE tasks SET status = 'pending', owner = NULL, lease_fencing_token = NULL, wait_spec_json = NULL, not_before_ms = ?, last_failure_class = 'outcome_unknown', version = ?, updated_at_ms = ? WHERE id = ? AND version = ?",
+    ).run(notBeforeMs, nextVersion, cutoff, taskId, task.version);
+  }
+
+  appendLedgerEvent(db, {
+    goal_id: task.goal_id, turn_id: null, kind: "task.reclaimed",
+    payload: {
+      task_id: taskId, action: exhausted ? "failed" : "requeued", previous_owner: task.owner,
+      fencing_token: lease.fencing_token, last_failure_class: "outcome_unknown",
+      ...(exhausted ? {} : { not_before_ms: notBeforeMs }),
+      attempt_count: task.attempt_count, max_attempts: task.max_attempts, version: nextVersion,
+    },
+    created_at_ms: cutoff,
+  });
+
+  return {
+    reclaimedTaskId: taskId,
+    orphanedTurnIds: closed.closedTurnIds,
+    releasedReservations: closed.releasedReservations,
+  };
+}
+
 /** DFS cycle detector over task_deps + proposed edge additions (minus optional removals). */
 export function assertNoCycleInTx(
   db: DatabaseSync, proposedEdges: ReadonlyArray<readonly [string, string]>, removedEdgeKeys?: ReadonlySet<string>,
@@ -256,14 +441,19 @@ export function supersedeTaskInTx(db: DatabaseSync, params: SupersedeTaskInTxPar
     for (const depId of params.depends_on ?? loadTaskDepsSorted(db, oldRow.id)) {
       if (!seen.has(depId)) { seen.add(depId); newTaskDeps.push(depId); }
     }
-    const checkStmt = db.prepare("SELECT id, goal_id FROM tasks WHERE id = ?");
+    const checkStmt = db.prepare("SELECT id, goal_id, status, superseded_by FROM tasks WHERE id = ?");
     for (const depId of newTaskDeps) {
       if (depId === replacementId || depId === oldRow.id) {
         throw new LoopdError("CYCLE_DETECTED", `Replacement task ${replacementId} cannot depend on ${depId}`, { task_id: replacementId, depends_on_id: depId });
       }
-      const ref = checkStmt.get(depId) as { id: string; goal_id: string } | undefined;
+      const ref = checkStmt.get(depId) as { id: string; goal_id: string; status: TaskStatus; superseded_by: string | null } | undefined;
       if (!ref) throw new LoopdError("NOT_FOUND", `Dependency task not found: ${depId}`, { task_id: depId });
       if (ref.goal_id !== oldRow.goal_id) throw new LoopdError("INVALID_ARGUMENT", `Dependency task ${depId} belongs to different goal`, { task_id: depId });
+      if (ref.status === "superseded") {
+        throw new LoopdError("CONFLICT", `Dependency task ${depId} is superseded`, {
+          task_id: depId, status: ref.status, superseded_by: ref.superseded_by,
+        });
+      }
     }
   }
 
@@ -292,9 +482,19 @@ export function supersedeTaskInTx(db: DatabaseSync, params: SupersedeTaskInTxPar
     for (const dep of dependents) { insertDep.run(dep, replacementId); deleteDep.run(dep, oldRow.id); }
   }
 
+  closeActiveTaskTurnsInTx(db, oldRow.id, oldRow.goal_id, now, {
+    turnStatus: "canceled",
+    failureClass: null,
+    progressMade: false,
+    releaseReservations: true,
+    releaseReason: "task_superseded",
+    recordProgress: false,
+    eventKind: "turn.settled",
+  });
+
   const nextVersion = oldRow.version + 1;
   const res = db
-    .prepare("UPDATE tasks SET status = 'superseded', superseded_by = ?, wait_spec_json = NULL, version = ?, updated_at_ms = ? WHERE id = ? AND version = ?")
+    .prepare("UPDATE tasks SET status = 'superseded', superseded_by = ?, owner = NULL, lease_fencing_token = NULL, wait_spec_json = NULL, version = ?, updated_at_ms = ? WHERE id = ? AND version = ?")
     .run(replacementId, nextVersion, now, oldRow.id, oldRow.version);
   if (Number(res.changes) !== 1) throw new LoopdError("CONFLICT", `Concurrent modification on task ${oldRow.id}`, { id: oldRow.id });
   if (params.release_lease === true) {

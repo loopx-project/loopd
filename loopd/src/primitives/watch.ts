@@ -103,18 +103,20 @@ export class LedgerWatchHub implements WatchHub {
       this.#boardWaiters.add(w);
       let initial: BoardMessageRecord[];
       try { onPark?.(); initial = readFn(); } catch (e) { this.#reject(this.#boardWaiters, w, e); return; }
-      if (initial.length > 0) return this.#resolveBoard(w, { messages: initial, head_seq: Math.max(getHeadSeq ? getHeadSeq() : 0, initial[initial.length - 1]!.seq), timed_out: false });
-      if (params.timeout_ms <= 0) return this.#resolveBoard(w, { messages: [], head_seq: getHeadSeq ? getHeadSeq() : params.after_seq, timed_out: true });
+      if (initial.length > 0) return this.#completeBoard(w, initial, false, initial[initial.length - 1]!.seq);
+      if (params.timeout_ms <= 0) return this.#completeBoard(w, [], true, params.after_seq);
       if (this.#aborted) return this.#reject(this.#boardWaiters, w, new LoopdError("UNAVAILABLE", this.#abortReason));
-      w.timer = setTimeout(() => this.#resolveBoard(w, { messages: [], head_seq: getHeadSeq ? getHeadSeq() : w.lastCheckedSeq, timed_out: true }), params.timeout_ms);
+      w.timer = setTimeout(() => this.#completeBoard(w, [], true, w.lastCheckedSeq), params.timeout_ms);
     });
   }
 
   notifyCommit(maxSeq: number): void {
     if (this.#waiters.size === 0 || this.#aborted) return;
+    const seqUnknown = !Number.isFinite(maxSeq) || maxSeq < 0;
     for (const w of [...this.#waiters]) {
-      if (w.settled || maxSeq <= w.lastCheckedSeq) continue;
-      w.lastCheckedSeq = maxSeq;
+      if (w.settled) continue;
+      if (!seqUnknown && maxSeq <= w.lastCheckedSeq) continue;
+      if (!seqUnknown) w.lastCheckedSeq = maxSeq;
       try {
         const events = w.readFn();
         if (events.length > 0) this.#resolve(this.#waiters, w, { events, next_seq: events[events.length - 1]!.seq, timed_out: false });
@@ -132,7 +134,7 @@ export class LedgerWatchHub implements WatchHub {
       w.lastCheckedSeq = matchedMaxSeq;
       try {
         const messages = w.readFn();
-        if (messages.length > 0) this.#resolveBoard(w, { messages, head_seq: Math.max(w.getHeadSeq ? w.getHeadSeq() : 0, messages[messages.length - 1]!.seq, matchedMaxSeq), timed_out: false });
+        if (messages.length > 0) this.#completeBoard(w, messages, false, Math.max(messages[messages.length - 1]!.seq, matchedMaxSeq));
       } catch (e) { this.#reject(this.#boardWaiters, w, e); }
     }
   }
@@ -152,6 +154,20 @@ export class LedgerWatchHub implements WatchHub {
     return true;
   }
   #resolve<T, W extends BaseWaiter<T>>(set: Set<W>, w: W, result: T): void { if (this.#claim(set, w)) w.resolve(result); }
+  #completeBoard(w: ActiveBoardWaiter, messages: BoardMessageRecord[], timedOut: boolean, fallbackHeadSeq: number): void {
+    if (w.settled) return;
+    let headSeq = fallbackHeadSeq;
+    if (w.getHeadSeq) {
+      try {
+        const readHead = w.getHeadSeq();
+        headSeq = timedOut ? readHead : Math.max(readHead, fallbackHeadSeq);
+      } catch (e) {
+        this.#reject(this.#boardWaiters, w, e);
+        return;
+      }
+    }
+    this.#resolveBoard(w, { messages, head_seq: headSeq, timed_out: timedOut });
+  }
   #resolveBoard(w: ActiveBoardWaiter, result: BoardWatchResult): void {
     if (!this.#claim(this.#boardWaiters, w)) return;
     try { w.onWake?.(); } catch { /* isolate onWake errors */ }

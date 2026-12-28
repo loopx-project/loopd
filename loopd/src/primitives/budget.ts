@@ -138,6 +138,29 @@ export function createBudgetHandlers(storage: StorageBackend, clock: Clock) {
         const replayed = checkIdempotencyReceipt<BudgetAdmitReserveResult>(db, effectId, requestDigest);
         if (replayed) return replayed;
 
+        if (turnId !== null) {
+          const turnRow = prepareCached(
+            db,
+            "SELECT id, goal_id, status, settled_at_ms FROM turns WHERE id = ?",
+          ).get(turnId) as { id: string; goal_id: string; status: string; settled_at_ms: number | null } | undefined;
+          if (turnRow) {
+            if (turnRow.goal_id !== goalId) {
+              throw new LoopdError(
+                "INVALID_ARGUMENT",
+                `turn_id ${turnId} belongs to goal ${turnRow.goal_id}, not ${goalId}`,
+                { turn_id: turnId, goal_id: goalId, turn_goal_id: turnRow.goal_id },
+              );
+            }
+            if (turnRow.settled_at_ms !== null || (turnRow.status !== "running" && turnRow.status !== "active")) {
+              throw new LoopdError(
+                "CONFLICT",
+                `Cannot reserve budget for settled or non-running turn ${turnId} (status=${turnRow.status})`,
+                { turn_id: turnId, goal_id: goalId, status: turnRow.status },
+              );
+            }
+          }
+        }
+
         const budgetRow = loadBudgetOrThrow(db, goalId);
         assertWithinBudget(budgetRow, budgetRow.reserved_units, units);
 

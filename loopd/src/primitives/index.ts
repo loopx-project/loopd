@@ -23,8 +23,12 @@ export {
 export { TASK_STATUSES, assertNoCycle, createTaskHandlers } from "./task.ts";
 export { createTurnHandlers, type TurnSettleResult } from "./turn.ts";
 export {
-  assertFreshLedger, assertNoCycleInTx, parseStoredWaitSpec, parseWaitSpec,
+  RUNNABLE_GOAL_STATUSES, RUNNABLE_GOAL_STATUS_SQL,
+  assertFreshLedger, assertGoalRunnable, assertNoCycleInTx, closeActiveTaskTurnsInTx,
+  isGoalRunnable, parseStoredWaitSpec, parseWaitSpec, reclaimExpiredTaskLease,
   recordTurnProgress, releaseTurnReservations, supersedeTaskInTx,
+  type CloseActiveTaskTurnsOptions, type CloseActiveTaskTurnsResult,
+  type ExpiredTaskLeaseRef, type ReclaimExpiredTaskLeaseResult,
   type RecordTurnProgressResult, type ReleaseTurnReservationsResult,
   type SupersedeTaskInTxParams, type SupersedeTaskInTxResult,
 } from "./tx_helpers.ts";

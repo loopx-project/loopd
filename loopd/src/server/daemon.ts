@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import {
   LedgerWatchHub, bindWatchHubToStorage, createPrimitivesRouter, parseStoredWaitSpec,
 } from "../primitives/index.ts";
-import { SCHEMA_VERSION, WalEngine } from "../storage/index.ts";
+import { SCHEMA_VERSION, WalEngine, type WalSyncMode } from "../storage/index.ts";
 import { defaultSocketPath } from "./cli_fallback.ts";
 import { UdsServer, type RpcDispatcher } from "./uds_server.ts";
 
@@ -19,6 +19,7 @@ export interface DaemonConfig {
   maxBatchSize: number;
   readPoolSize: number;
   sweepIntervalMs?: number;
+  syncMode?: WalSyncMode;
   pidPath: string | undefined;
   help: boolean;
 }
@@ -56,6 +57,12 @@ function parseNonNegativeInt(name: string, raw: string): number {
   return val;
 }
 
+function parseSyncMode(name: string, raw: string): WalSyncMode {
+  const norm = raw.trim().toLowerCase();
+  if (norm === "normal" || norm === "full") return norm;
+  throw new Error(`${name} must be 'normal' or 'full' (got '${raw}')`);
+}
+
 export function parseDaemonArgs(
   argv: string[] = process.argv.slice(2),
   env: NodeJS.ProcessEnv = process.env,
@@ -74,6 +81,9 @@ export function parseDaemonArgs(
   let sweepIntervalMs = env["LOOPD_SWEEP_INTERVAL_MS"]
     ? parseNonNegativeInt("LOOPD_SWEEP_INTERVAL_MS", env["LOOPD_SWEEP_INTERVAL_MS"])
     : DEFAULT_SWEEP_INTERVAL_MS;
+  let syncMode: WalSyncMode = env["LOOPD_SYNC"]
+    ? parseSyncMode("LOOPD_SYNC", env["LOOPD_SYNC"])
+    : "normal";
   let pidPathExplicit: string | undefined;
   let disablePidFile = false;
   let help = false;
@@ -132,6 +142,12 @@ export function parseDaemonArgs(
       i = nextIdx;
       continue;
     }
+    if (arg === "--sync" || arg.startsWith("--sync=")) {
+      const [val, nextIdx] = takeValue(arg, i);
+      syncMode = parseSyncMode("--sync", val);
+      i = nextIdx;
+      continue;
+    }
     if (arg === "--pid-file" || arg.startsWith("--pid-file=")) {
       const [val, nextIdx] = takeValue(arg, i);
       pidPathExplicit = path.resolve(val);
@@ -154,6 +170,7 @@ export function parseDaemonArgs(
     maxBatchSize,
     readPoolSize,
     sweepIntervalMs,
+    syncMode,
     pidPath: disablePidFile ? undefined : (pidPathExplicit ?? `${socketPath}.pid`),
     help,
   };
@@ -170,6 +187,7 @@ export function daemonUsage(): string {
     "  --max-batch <n>             Max writes per group-commit batch (default: 64)",
     "  --read-pool <n>             Read-only SQLite connection pool size (default: 4)",
     "  --sweep-interval-ms <n>     Periodic lease.sweep_expired interval in ms, 0 disables (env: LOOPD_SWEEP_INTERVAL_MS, default: 5000)",
+    "  --sync <normal|full>        SQLite PRAGMA synchronous mode (env: LOOPD_SYNC, default: normal)",
     "  --pid-file <path>           PID file path (default: <socket>.pid)",
     "  --no-pid-file               Disable writing PID file",
     "  -h, --help                  Show this help message",
@@ -232,7 +250,11 @@ export async function startDaemon(config: DaemonConfig): Promise<RunningDaemon> 
   if (!Number.isInteger(sweepIntervalMs) || sweepIntervalMs < 0) {
     throw new Error(`sweepIntervalMs must be a non-negative integer (got '${sweepIntervalMs}')`);
   }
-  const effectiveConfig: DaemonConfig = { ...config, sweepIntervalMs };
+  const syncMode: WalSyncMode = config.syncMode ?? "normal";
+  if (syncMode !== "normal" && syncMode !== "full") {
+    throw new Error(`syncMode must be 'normal' or 'full' (got '${String(syncMode)}')`);
+  }
+  const effectiveConfig: DaemonConfig = { ...config, sweepIntervalMs, syncMode };
 
   if (effectiveConfig.dbPath !== ":memory:") {
     fs.mkdirSync(path.dirname(effectiveConfig.dbPath), { recursive: true, mode: 0o700 });
@@ -242,6 +264,7 @@ export async function startDaemon(config: DaemonConfig): Promise<RunningDaemon> 
     flushDelayMs: effectiveConfig.flushDelayMs,
     maxBatchSize: effectiveConfig.maxBatchSize,
     readPoolSize: effectiveConfig.readPoolSize,
+    synchronous: effectiveConfig.syncMode,
   });
 
   const watchHub = new LedgerWatchHub();
@@ -253,6 +276,9 @@ export async function startDaemon(config: DaemonConfig): Promise<RunningDaemon> 
   let sweepTimer: ReturnType<typeof setInterval> | null = null;
   let sweepInFlight: Promise<void> | null = null;
   let sweepStopped = false;
+  let sweepErrors = 0;
+  let lastSweepSuccessMs: number | null = null;
+  let lastSweepError: string | null = null;
 
   const stopSweepTimer = (): void => {
     sweepStopped = true;
@@ -279,7 +305,12 @@ export async function startDaemon(config: DaemonConfig): Promise<RunningDaemon> 
     schemaVersion: SCHEMA_VERSION,
     sweepIntervalMs,
     dispatch,
-    getStorageStats: () => ({ ...wal.stats() }),
+    getStorageStats: () => ({
+      ...wal.stats(),
+      sweep_errors: sweepErrors,
+      last_sweep_success_ms: lastSweepSuccessMs,
+      last_sweep_error: lastSweepError,
+    }),
     onShuttingDown: () => {
       stopSweepTimer();
       watchHub.abortAll("Daemon is shutting down");
@@ -314,13 +345,29 @@ export async function startDaemon(config: DaemonConfig): Promise<RunningDaemon> 
       let due = false;
       try {
         due = hasDueSweepWork(wal, Date.now());
-      } catch {
+      } catch (err) {
+        sweepErrors += 1;
+        lastSweepError = err instanceof Error ? err.message : String(err);
         return;
       }
-      if (!due || sweepStopped || wal.isClosed) return;
+      if (!due) {
+        lastSweepSuccessMs = Date.now();
+        lastSweepError = null;
+        return;
+      }
+      if (sweepStopped || wal.isClosed) return;
       const run: Promise<void> = Promise.resolve()
         .then(() => dispatch("lease.sweep_expired", {}))
-        .then(() => undefined, () => undefined)
+        .then(
+          () => {
+            lastSweepSuccessMs = Date.now();
+            lastSweepError = null;
+          },
+          (err) => {
+            sweepErrors += 1;
+            lastSweepError = err instanceof Error ? err.message : String(err);
+          },
+        )
         .finally(() => {
           if (sweepInFlight === run) sweepInFlight = null;
         });

@@ -1,16 +1,12 @@
 import type { DatabaseSync } from "node:sqlite";
 
 import { LoopdError, optionalNonNegativeInt, requireNonEmptyString, requirePositiveInt } from "./errors.ts";
-import { parseStoredWaitSpec, recordTurnProgress, releaseTurnReservations } from "./tx_helpers.ts";
-import { appendLedgerEvent, prepareCached, type Clock, type LeaseRecord, type StorageBackend, type TaskStatus } from "./types.ts";
+import { parseStoredWaitSpec, reclaimExpiredTaskLease } from "./tx_helpers.ts";
+import { appendLedgerEvent, prepareCached, type Clock, type LeaseRecord, type StorageBackend } from "./types.ts";
 
 interface LeaseRow {
   resource_key: string; owner: string | null; fencing_token: number;
   expires_at_ms: number; updated_at_ms: number;
-}
-interface SweepTaskRow {
-  id: string; goal_id: string; status: TaskStatus; owner: string | null;
-  lease_fencing_token: number | null; version: number; attempt_count: number; max_attempts: number;
 }
 
 export interface SweepExpiredResult {
@@ -30,11 +26,6 @@ function loadLease(db: DatabaseSync, resourceKey: string): LeaseRow | undefined 
     .get(resourceKey) as LeaseRow | undefined;
 }
 
-function computeSweepBackoffMs(attemptCount: number, baseMs: number): number {
-  if (baseMs <= 0) return 0;
-  return Math.min(300_000, baseMs * (2 ** Math.min(30, Math.max(0, attemptCount - 1))));
-}
-
 function timerOnlyResumeAt(waitSpecJson: string | null, cutoff: number): number | null {
   const spec = parseStoredWaitSpec(waitSpecJson);
   if (!spec || spec.resume_at_ms === undefined || spec.resume_at_ms > cutoff || spec.condition) return null;
@@ -47,6 +38,7 @@ export function createLeaseHandlers(storage: StorageBackend, clock: Clock) {
       const resourceKey = requireNonEmptyString(params.resource_key, "resource_key");
       const owner = requireNonEmptyString(params.owner, "owner");
       const ttlMs = requirePositiveInt(params.ttl_ms, "ttl_ms");
+      const backoffMs = optionalNonNegativeInt(params.backoff_ms, "backoff_ms") ?? 0;
 
       const lease = await storage.enqueueWrite((db) => {
         const now = clock();
@@ -56,6 +48,11 @@ export function createLeaseHandlers(storage: StorageBackend, clock: Clock) {
             resource_key: resourceKey, current_owner: existing.owner,
             fencing_token: existing.fencing_token, expires_at_ms: existing.expires_at_ms,
           });
+        }
+
+        // Unify expired lease reclamation with lease.sweep_expired before issuing the next generation.
+        if (existing && existing.owner !== null && existing.expires_at_ms <= now) {
+          reclaimExpiredTaskLease(db, existing, now, backoffMs);
         }
 
         const nextToken = (existing ? existing.fencing_token : 0) + 1;
@@ -117,6 +114,15 @@ export function createLeaseHandlers(storage: StorageBackend, clock: Clock) {
 
         db.prepare("UPDATE leases SET owner = NULL, expires_at_ms = 0, updated_at_ms = ? WHERE resource_key = ? AND owner = ? AND fencing_token = ?")
           .run(now, resourceKey, owner, fencingToken);
+        if (resourceKey.startsWith("task:") && resourceKey.length > 5) {
+          const taskId = resourceKey.slice(5);
+          db.prepare(
+            "UPDATE tasks SET owner = NULL, lease_fencing_token = NULL, updated_at_ms = ? WHERE id = ? AND status IN ('failed', 'superseded') AND lease_fencing_token = ?",
+          ).run(now, taskId, fencingToken);
+          db.prepare(
+            "UPDATE tasks SET lease_fencing_token = NULL, updated_at_ms = ? WHERE id = ? AND status = 'completed' AND lease_fencing_token = ?",
+          ).run(now, taskId, fencingToken);
+        }
         return { released: true, resource_key: resourceKey, fencing_token: fencingToken };
       });
     },
@@ -140,51 +146,11 @@ export function createLeaseHandlers(storage: StorageBackend, clock: Clock) {
         const orphanedTurns: string[] = [];
         let releasedReservations = 0;
 
-        const selectTask = db.prepare("SELECT id, goal_id, status, owner, lease_fencing_token, version, attempt_count, max_attempts FROM tasks WHERE id = ?");
-        const selectActiveTurns = db.prepare("SELECT id, goal_id, agent_id FROM turns WHERE task_id = ? AND status IN ('running', 'active') ORDER BY started_at_ms ASC, id ASC");
-        const settleOrphanTurn = db.prepare("UPDATE turns SET status = 'outcome_unknown', failure_class = 'outcome_unknown', progress_made = 0, settled_at_ms = ? WHERE id = ? AND status IN ('running', 'active')");
-        const failTaskStmt = db.prepare("UPDATE tasks SET status = 'failed', owner = NULL, lease_fencing_token = NULL, wait_spec_json = NULL, last_failure_class = 'outcome_unknown', version = ?, updated_at_ms = ? WHERE id = ? AND version = ?");
-        const requeueTaskStmt = db.prepare("UPDATE tasks SET status = 'pending', owner = NULL, lease_fencing_token = NULL, wait_spec_json = NULL, not_before_ms = ?, last_failure_class = 'outcome_unknown', version = ?, updated_at_ms = ? WHERE id = ? AND version = ?");
-
         for (const lease of expired) {
-          if (!lease.resource_key.startsWith("task:") || lease.resource_key.length <= 5) continue;
-          const taskId = lease.resource_key.slice(5);
-          const task = selectTask.get(taskId) as SweepTaskRow | undefined;
-          if (!task || task.status !== "claimed") continue;
-          if (task.lease_fencing_token !== null && task.lease_fencing_token > lease.fencing_token) continue;
-
-          for (const turn of selectActiveTurns.all(taskId) as unknown as Array<{ id: string; goal_id: string; agent_id: string }>) {
-            settleOrphanTurn.run(cutoff, turn.id);
-            appendLedgerEvent(db, {
-              goal_id: turn.goal_id, turn_id: turn.id, kind: "turn.orphaned",
-              payload: {
-                turn_id: turn.id, task_id: taskId, agent_id: turn.agent_id,
-                resource_key: lease.resource_key, fencing_token: lease.fencing_token,
-                status: "outcome_unknown", failure_class: "outcome_unknown",
-              },
-              created_at_ms: cutoff,
-            });
-            releasedReservations += releaseTurnReservations(db, turn.id, cutoff, "lease_expired").releasedCount;
-            recordTurnProgress(db, task.goal_id, turn.id, false, cutoff);
-            orphanedTurns.push(turn.id);
-          }
-
-          const nextVersion = task.version + 1;
-          const exhausted = task.attempt_count >= task.max_attempts;
-          const notBeforeMs = exhausted ? 0 : cutoff + computeSweepBackoffMs(task.attempt_count, baseBackoff);
-          if (exhausted) failTaskStmt.run(nextVersion, cutoff, taskId, task.version);
-          else requeueTaskStmt.run(notBeforeMs, nextVersion, cutoff, taskId, task.version);
-          appendLedgerEvent(db, {
-            goal_id: task.goal_id, turn_id: null, kind: "task.reclaimed",
-            payload: {
-              task_id: taskId, action: exhausted ? "failed" : "requeued", previous_owner: task.owner,
-              fencing_token: lease.fencing_token, last_failure_class: "outcome_unknown",
-              ...(exhausted ? {} : { not_before_ms: notBeforeMs }),
-              attempt_count: task.attempt_count, max_attempts: task.max_attempts, version: nextVersion,
-            },
-            created_at_ms: cutoff,
-          });
-          reclaimedTasks.push(taskId);
+          const res = reclaimExpiredTaskLease(db, lease, cutoff, baseBackoff);
+          if (res.reclaimedTaskId !== null) reclaimedTasks.push(res.reclaimedTaskId);
+          if (res.orphanedTurnIds.length > 0) orphanedTurns.push(...res.orphanedTurnIds);
+          releasedReservations += res.releasedReservations;
         }
 
         const resumedTasks: string[] = [];

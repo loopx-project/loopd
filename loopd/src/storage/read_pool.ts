@@ -77,11 +77,11 @@ export class ReadPool {
           readOnly: true,
           timeout: busyTimeoutMs,
         });
+        this.#handles.push(conn);
+        this.#inUse.push(false);
         conn.exec("PRAGMA query_only = ON;");
         conn.exec(`PRAGMA busy_timeout = ${busyTimeoutMs};`);
         conn.exec("PRAGMA temp_store = MEMORY;");
-        this.#handles.push(conn);
-        this.#inUse.push(false);
       }
     } catch (err) {
       for (const conn of this.#handles) {
@@ -137,6 +137,7 @@ export class ReadPool {
     this.#inUse[slot] = true;
     this.#totalReads += 1;
 
+    const hadOuterTx = this.#ownsHandles ? conn.isTransaction : false;
     try {
       return fn(conn);
     } catch (err) {
@@ -145,6 +146,13 @@ export class ReadPool {
       }
       throw err;
     } finally {
+      if (this.#ownsHandles && !hadOuterTx && conn.isOpen && conn.isTransaction) {
+        try {
+          conn.exec("ROLLBACK;");
+        } catch {
+          // Best-effort cleanup of leaked read transaction.
+        }
+      }
       this.#inUse[slot] = prevInUse;
     }
   }

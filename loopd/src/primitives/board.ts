@@ -3,7 +3,7 @@ import {
   LoopdError, optionalBoolean, optionalEnum, optionalNonNegativeInt, optionalPositiveInt,
   optionalString, requireNonEmptyString, requirePositiveInt, validateArtifactRefs,
 } from "./errors.ts";
-import { parseStoredWaitSpec } from "./tx_helpers.ts";
+import { isGoalRunnable, parseStoredWaitSpec } from "./tx_helpers.ts";
 import {
   BOARD_MEMBER_STATES, BOARD_MESSAGE_KINDS, BOARD_VISIBILITIES, BOARD_VISIBILITY_FILTERS,
   canonicalJson, checkIdempotencyReceipt, codePointCompare, prepareCached as stmt, requireGoalExists, sha256Hex, storeIdempotencyReceipt,
@@ -329,9 +329,10 @@ export function createBoardHandlers(storage: StorageBackend, clock: Clock, watch
         const waitingHuman: Array<{ id: string; title: string; wait_spec: WaitSpec | null }> = [];
         const waitingExternal: Array<{ id: string; title: string; wait_spec: WaitSpec | null }> = [];
         const claimedByOwner = new Map<string, string[]>();
+        const goalRunnable = isGoalRunnable(g.status);
         for (const t of taskRows) {
           counts[t.status] += 1;
-          if (t.status === "pending" && t.not_before_ms <= now && t.attempt_count < t.max_attempts && !(depsByTask.get(t.id) ?? []).some((d) => statusById.get(d) !== "completed")) readyIds.push(t.id);
+          if (goalRunnable && t.status === "pending" && t.not_before_ms <= now && t.attempt_count < t.max_attempts && !(depsByTask.get(t.id) ?? []).some((d) => statusById.get(d) !== "completed")) readyIds.push(t.id);
           else if (t.status === "claimed") { claimed.push({ id: t.id, title: t.title, owner: t.owner }); if (t.owner) pushMap(claimedByOwner, t.owner, t.id); }
           else if (t.status === "waiting_human") waitingHuman.push({ id: t.id, title: t.title, wait_spec: parseStoredWaitSpec(t.wait_spec_json) });
           else if (t.status === "waiting_external") waitingExternal.push({ id: t.id, title: t.title, wait_spec: parseStoredWaitSpec(t.wait_spec_json) });

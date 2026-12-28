@@ -314,6 +314,15 @@ test("turn.settle: late_outcome non-clobbering, replay, handover, fencing, fresh
     })) as { events: unknown[] };
     assert.equal(trippedEvents.events.length, 1);
 
+    // While tripped in waiting_human, turn.begin is rejected (P1-05 goal runnable boundary)
+    await expectLoopdError(
+      router.dispatch("turn.begin", { id: "turn-while-waiting", goal_id: "g-cb", agent_id: "worker-1" }),
+      "CONFLICT",
+    );
+
+    // Resume goal to active before testing subsequent turns
+    await router.dispatch("goal.transition", { id: "g-cb", to_status: "active" });
+
     // Stale if_ledger_seq on a fresh settle fails with CONFLICT
     await router.dispatch("turn.begin", { id: "turn-fresh", goal_id: "g-cb", agent_id: "worker-1" });
     await expectLoopdError(
@@ -347,13 +356,14 @@ test("turn.settle: late_outcome non-clobbering, replay, handover, fencing, fresh
     assert.equal(compNoProg.turn.progress_made, false);
     assert.deepEqual(compNoProg.circuit_breaker, { streak: 1, tripped: false, action: null });
 
-    // status='canceled' auto-releases reservations
+    // status='canceled' auto-releases reservations (and trips breaker at streak=2 -> resume to active before turn-exp)
     await router.dispatch("turn.begin", { id: "turn-canc", goal_id: "g-cb", agent_id: "worker-1" });
     await router.dispatch("budget.admit", { goal_id: "g-cb", units: 15, reserve: true, effect_id: "res-canc", turn_id: "turn-canc" });
     const canc = (await router.dispatch("turn.settle", {
       turn_id: "turn-canc", effect_id: "eff-canc", status: "canceled",
     })) as TurnSettleResult;
     assert.deepEqual(canc.released_reservations, { released_count: 1, released_units: 15 });
+    await router.dispatch("goal.transition", { id: "g-cb", to_status: "active" });
 
     // Expired lease fencing check rejects with LEASE_EXPIRED
     await router.dispatch("turn.begin", { id: "turn-exp", goal_id: "g-cb", task_id: "task-1", agent_id: "worker-1" });

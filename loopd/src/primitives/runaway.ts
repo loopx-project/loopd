@@ -11,8 +11,10 @@ export interface RunawayState {
   error_streak: number;
   polling_streak: number;
   last_poll_cursor?: number;
+  last_cursor?: number;
   unchanged_streak: number;
   triggered: boolean;
+  active_stall?: boolean;
   triggered_kind?: RunawaySignalKind;
   triggered_streak?: number;
 }
@@ -76,6 +78,7 @@ export function createRunawayState(): RunawayState {
     polling_streak: 0,
     unchanged_streak: 0,
     triggered: false,
+    active_stall: false,
   };
 }
 
@@ -95,8 +98,11 @@ export function parseRunawayState(raw: string | null | undefined): RunawayState 
     if (typeof obj.error_streak === "number") base.error_streak = obj.error_streak;
     if (typeof obj.polling_streak === "number") base.polling_streak = obj.polling_streak;
     if (typeof obj.last_poll_cursor === "number") base.last_poll_cursor = obj.last_poll_cursor;
+    if (typeof obj.last_cursor === "number") base.last_cursor = obj.last_cursor;
     if (typeof obj.unchanged_streak === "number") base.unchanged_streak = obj.unchanged_streak;
     if (obj.triggered === true) base.triggered = true;
+    if (typeof obj.active_stall === "boolean") base.active_stall = obj.active_stall;
+    else base.active_stall = base.triggered;
     if (typeof obj.triggered_kind === "string") base.triggered_kind = obj.triggered_kind as RunawaySignalKind;
     if (typeof obj.triggered_streak === "number") base.triggered_streak = obj.triggered_streak;
     return base;
@@ -107,7 +113,8 @@ export function parseRunawayState(raw: string | null | undefined): RunawayState 
 
 export function isRunawayTriggered(raw: string | null | undefined): boolean {
   if (!raw) return false;
-  return parseRunawayState(raw).triggered;
+  const st = parseRunawayState(raw);
+  return st.active_stall ?? st.triggered;
 }
 
 /**
@@ -115,25 +122,48 @@ export function isRunawayTriggered(raw: string | null | undefined): boolean {
  * signal evaluation for this probe.
  */
 export function advanceRunawayState(state: RunawayState, probe: ProgressProbe): RunawaySignal {
-  // 1 & 4: exact_action_repeat (>=3) and abab_action_cycle (A-B-A-B)
-  if (probe.action_key !== undefined) {
-    if (probe.action_key === state.last_action) {
-      state.action_streak += 1;
-    } else {
-      state.last_action = probe.action_key;
-      state.action_streak = 1;
-    }
-    state.recent_actions.push(probe.action_key);
-    if (state.recent_actions.length > 4) state.recent_actions.shift();
+  const cursorAdvanced =
+    probe.cursor !== undefined &&
+    state.last_cursor !== undefined &&
+    probe.cursor > state.last_cursor;
+  if (probe.cursor !== undefined && (state.last_cursor === undefined || probe.cursor > state.last_cursor)) {
+    state.last_cursor = probe.cursor;
   }
+  const hasObservableAdvance = probe.artifact_changed === true || cursorAdvanced;
+  const hasProgressSignal = probe.state_changed === true || hasObservableAdvance;
 
-  // 2: exact_result_repeat (>=3)
-  if (probe.result_key !== undefined) {
-    if (probe.result_key === state.last_result) {
-      state.result_streak += 1;
-    } else {
-      state.last_result = probe.result_key;
-      state.result_streak = 1;
+  // Advancing cursor or artifact change proves forward progress across repeated actions (e.g. paginated reads).
+  if (hasObservableAdvance) {
+    state.action_streak = probe.action_key !== undefined ? 1 : 0;
+    state.last_action = probe.action_key;
+    state.recent_actions = probe.action_key !== undefined ? [probe.action_key] : [];
+    state.result_streak = probe.result_key !== undefined ? 1 : 0;
+    state.last_result = probe.result_key;
+    if (probe.error_family === undefined) {
+      state.last_error = undefined;
+      state.error_streak = 0;
+    }
+  } else {
+    // 1 & 4: exact_action_repeat (>=3) and abab_action_cycle (A-B-A-B)
+    if (probe.action_key !== undefined) {
+      if (probe.action_key === state.last_action) {
+        state.action_streak += 1;
+      } else {
+        state.last_action = probe.action_key;
+        state.action_streak = 1;
+      }
+      state.recent_actions.push(probe.action_key);
+      if (state.recent_actions.length > 4) state.recent_actions.shift();
+    }
+
+    // 2: exact_result_repeat (>=3)
+    if (probe.result_key !== undefined) {
+      if (probe.result_key === state.last_result) {
+        state.result_streak += 1;
+      } else {
+        state.last_result = probe.result_key;
+        state.result_streak = 1;
+      }
     }
   }
 
@@ -171,14 +201,15 @@ export function advanceRunawayState(state: RunawayState, probe: ProgressProbe): 
   }
 
   // 6: unchanged_progress_repeat (>=4 with state_changed===false && artifact_changed===false)
-  if (probe.state_changed === false && probe.artifact_changed === false) {
+  if (probe.state_changed === false && probe.artifact_changed === false && !cursorAdvanced) {
     state.unchanged_streak += 1;
-  } else if (probe.state_changed === true || probe.artifact_changed === true) {
+  } else if (hasProgressSignal) {
     state.unchanged_streak = 0;
   }
 
   const recordTrigger = (kind: RunawaySignalKind, streak: number): RunawaySignal => {
     state.triggered = true;
+    state.active_stall = true;
     state.triggered_kind = kind;
     state.triggered_streak = streak;
     return { triggered: true, kind, streak };
@@ -204,6 +235,10 @@ export function advanceRunawayState(state: RunawayState, probe: ProgressProbe): 
   }
   if (state.unchanged_streak >= UNCHANGED_PROGRESS_THRESHOLD) {
     return recordTrigger("unchanged_progress_repeat", state.unchanged_streak);
+  }
+  // No signal triggered on this probe: explicit progress clears active stall while retaining historical triggered alert.
+  if (hasProgressSignal) {
+    state.active_stall = false;
   }
   return { triggered: false };
 }

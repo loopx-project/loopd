@@ -6,7 +6,10 @@ import {
   optionalPositiveInt, optionalString, optionalStringArray,
   requireBoolean, requireEnum, requireNonEmptyString, requireObject, validateArtifactRefs,
 } from "./errors.ts";
-import { assertFreshLedger, assertNoCycleInTx, parseStoredWaitSpec, supersedeTaskInTx } from "./tx_helpers.ts";
+import {
+  GOAL_TRANSITIONS, assertFreshLedger, assertNoCycleInTx,
+  closeActiveTaskTurnsInTx, parseStoredWaitSpec, supersedeTaskInTx,
+} from "./tx_helpers.ts";
 import {
   GATE_KINDS, HUMAN_DECISIONS, appendLedgerEvent, canonicalJson, checkIdempotencyReceipt,
   codePointCompare, parseJsonObject, requireGoalExists, sha256Hex, storeIdempotencyReceipt,
@@ -17,7 +20,6 @@ import {
 } from "./types.ts";
 
 const TERMINAL_TASKS: ReadonlySet<TaskStatus> = new Set(["completed", "failed", "superseded"]);
-const TERMINAL_GOALS: ReadonlySet<GoalStatus> = new Set(["completed", "failed", "canceled"]);
 
 interface GateRow {
   id: string; goal_id: string; name: string; required: number; spec_json: string;
@@ -78,12 +80,27 @@ function enforceIndependentReviewer(
   if (allowSelfReview) return;
   const normalizedActor = actor !== null ? actor.trim() : null;
   const authors = new Set<string>();
-  const taskRow = db.prepare("SELECT owner FROM tasks WHERE id = ?").get(taskId) as { owner: string | null } | undefined;
+  const taskRow = db.prepare("SELECT goal_id, owner FROM tasks WHERE id = ?").get(taskId) as
+    | { goal_id: string; owner: string | null }
+    | undefined;
   if (taskRow?.owner && taskRow.owner.trim().length > 0) authors.add(taskRow.owner.trim());
-  const latestTurn = db
-    .prepare("SELECT agent_id FROM turns WHERE task_id = ? ORDER BY started_at_ms DESC, rowid DESC LIMIT 1")
-    .get(taskId) as { agent_id: string } | undefined;
-  if (latestTurn?.agent_id && latestTurn.agent_id.trim().length > 0) authors.add(latestTurn.agent_id.trim());
+  const turnRows = db
+    .prepare("SELECT DISTINCT agent_id FROM turns WHERE task_id = ?")
+    .all(taskId) as unknown as Array<{ agent_id: string }>;
+  for (const tr of turnRows) {
+    if (tr.agent_id && tr.agent_id.trim().length > 0) authors.add(tr.agent_id.trim());
+  }
+  if (taskRow) {
+    const ledgerRows = db
+      .prepare("SELECT payload_json FROM ledger_events WHERE goal_id = ? AND kind IN ('task.claimed', 'task.completed', 'task.failed', 'task.reclaimed')")
+      .all(taskRow.goal_id) as unknown as Array<{ payload_json: string }>;
+    for (const lr of ledgerRows) {
+      const payload = parseJsonObject(lr.payload_json);
+      if (payload.task_id !== taskId) continue;
+      if (typeof payload.owner === "string" && payload.owner.trim().length > 0) authors.add(payload.owner.trim());
+      if (typeof payload.previous_owner === "string" && payload.previous_owner.trim().length > 0) authors.add(payload.previous_owner.trim());
+    }
+  }
 
   if (!normalizedActor || authors.has(normalizedActor)) {
     throw new LoopdError(
@@ -129,12 +146,17 @@ function insertGoalRedirectTask(db: DatabaseSync, goalId: string, rt: RedirectTa
   if (db.prepare("SELECT id FROM tasks WHERE id = ?").get(newId)) throw new LoopdError("CONFLICT", `Task already exists: ${newId}`, { id: newId });
   const deps = rt.depends_on ?? [];
   const edges: Array<[string, string]> = [];
-  const checkStmt = db.prepare("SELECT id, goal_id FROM tasks WHERE id = ?");
+  const checkStmt = db.prepare("SELECT id, goal_id, status, superseded_by FROM tasks WHERE id = ?");
   for (const depId of deps) {
     if (depId === newId) throw new LoopdError("CYCLE_DETECTED", `Task ${newId} cannot depend on itself`, { task_id: newId, cycle: [newId, depId] });
-    const ref = checkStmt.get(depId) as { id: string; goal_id: string } | undefined;
+    const ref = checkStmt.get(depId) as { id: string; goal_id: string; status: TaskStatus; superseded_by: string | null } | undefined;
     if (!ref) throw new LoopdError("NOT_FOUND", `Dependency task not found: ${depId}`, { task_id: depId });
     if (ref.goal_id !== goalId) throw new LoopdError("INVALID_ARGUMENT", `Dependency task ${depId} belongs to goal ${ref.goal_id}, not ${goalId}`, { task_id: depId });
+    if (ref.status === "superseded") {
+      throw new LoopdError("CONFLICT", `Cannot depend on superseded task ${depId}`, {
+        task_id: depId, status: ref.status, superseded_by: ref.superseded_by,
+      });
+    }
     edges.push([newId, depId]);
   }
   assertNoCycleInTx(db, edges);
@@ -155,7 +177,7 @@ export function evaluateGoalGates(
     ? (db.prepare("SELECT * FROM verifier_gates WHERE goal_id = ? AND task_id = ? ORDER BY created_at_ms ASC, id ASC").all(goalId, taskId) as unknown as GateRow[])
     : (db.prepare("SELECT * FROM verifier_gates WHERE goal_id = ? ORDER BY created_at_ms ASC, id ASC").all(goalId) as unknown as GateRow[]);
   const latestStmt = db.prepare(
-    "SELECT id, gate_id, goal_id, turn_id, passed, evidence_json, created_at_ms, decision, actor, note, effect_id, subject_sha, artifact_refs_json FROM verifier_results WHERE gate_id = ? ORDER BY created_at_ms DESC, rowid DESC LIMIT 1",
+    "SELECT id, gate_id, goal_id, turn_id, passed, evidence_json, created_at_ms, decision, actor, note, effect_id, subject_sha, artifact_refs_json FROM verifier_results WHERE gate_id = ? ORDER BY rowid DESC LIMIT 1",
   );
   const gates: VerifierGateEvaluation[] = [];
   const missingGates: string[] = [];
@@ -296,8 +318,8 @@ export function createVerifyHandlers(storage: StorageBackend, clock: Clock) {
         if (gateId !== null) { where.push("r.gate_id = ?"); args.push(gateId); }
         if (taskId !== null) { where.push("g.task_id = ?"); args.push(taskId); }
         const sql = taskId !== null
-          ? `SELECT r.id, r.gate_id, r.goal_id, r.turn_id, r.passed, r.evidence_json, r.created_at_ms, r.decision, r.actor, r.note, r.effect_id, r.subject_sha, r.artifact_refs_json FROM verifier_results r JOIN verifier_gates g ON g.id = r.gate_id WHERE ${where.join(" AND ")} ORDER BY r.created_at_ms DESC, r.rowid DESC LIMIT ?`
-          : `SELECT r.id, r.gate_id, r.goal_id, r.turn_id, r.passed, r.evidence_json, r.created_at_ms, r.decision, r.actor, r.note, r.effect_id, r.subject_sha, r.artifact_refs_json FROM verifier_results r WHERE ${where.join(" AND ")} ORDER BY r.created_at_ms DESC, r.rowid DESC LIMIT ?`;
+          ? `SELECT r.id, r.gate_id, r.goal_id, r.turn_id, r.passed, r.evidence_json, r.created_at_ms, r.decision, r.actor, r.note, r.effect_id, r.subject_sha, r.artifact_refs_json FROM verifier_results r JOIN verifier_gates g ON g.id = r.gate_id WHERE ${where.join(" AND ")} ORDER BY r.rowid DESC LIMIT ?`
+          : `SELECT r.id, r.gate_id, r.goal_id, r.turn_id, r.passed, r.evidence_json, r.created_at_ms, r.decision, r.actor, r.note, r.effect_id, r.subject_sha, r.artifact_refs_json FROM verifier_results r WHERE ${where.join(" AND ")} ORDER BY r.rowid DESC LIMIT ?`;
         return (db.prepare(sql).all(...args, limit) as unknown as ResultRow[]).map(rowToResult);
       });
       return { results };
@@ -380,15 +402,36 @@ export function createVerifyHandlers(storage: StorageBackend, clock: Clock) {
               assertOneChange(db.prepare("UPDATE tasks SET status = 'pending', owner = NULL, lease_fencing_token = NULL, wait_spec_json = NULL, not_before_ms = 0, version = ?, updated_at_ms = ? WHERE id = ? AND version = ?").run(taskRow.version + 1, now, targetTaskId, taskRow.version).changes, "task", targetTaskId);
               releaseTaskLease(db, targetTaskId, now);
             } else if (decision === "reject" && !TERMINAL_TASKS.has(taskRow.status)) {
-              assertOneChange(db.prepare("UPDATE tasks SET status = 'failed', last_failure_class = 'fatal', wait_spec_json = NULL, version = ?, updated_at_ms = ? WHERE id = ? AND version = ?").run(taskRow.version + 1, now, targetTaskId, taskRow.version).changes, "task", targetTaskId);
+              if (taskRow.status === "claimed") {
+                closeActiveTaskTurnsInTx(db, targetTaskId, taskRow.goal_id, now, {
+                  turnStatus: "failed",
+                  failureClass: "fatal",
+                  progressMade: false,
+                  releaseReservations: true,
+                  releaseReason: "human_rejected",
+                  recordProgress: false,
+                  eventKind: "turn.settled",
+                });
+              }
+              assertOneChange(db.prepare("UPDATE tasks SET status = 'failed', owner = NULL, lease_fencing_token = NULL, last_failure_class = 'fatal', wait_spec_json = NULL, version = ?, updated_at_ms = ? WHERE id = ? AND version = ?").run(taskRow.version + 1, now, targetTaskId, taskRow.version).changes, "task", targetTaskId);
               releaseTaskLease(db, targetTaskId, now);
             }
             outTask = rowToTask(db, db.prepare("SELECT * FROM tasks WHERE id = ?").get(targetTaskId) as unknown as TaskRow);
           }
         } else {
           if ((decision === "approve" || decision === "redirect") && goalRow.status === "waiting_human") {
+            if (!GOAL_TRANSITIONS[goalRow.status].includes("active")) {
+              throw new LoopdError("CONFLICT", `Illegal goal transition from ${goalRow.status} to active`, {
+                id: goalRow.id, from_status: goalRow.status, to_status: "active", gate_id: gateId,
+              });
+            }
             assertOneChange(db.prepare("UPDATE goals SET status = 'active', wait_spec_json = NULL, no_progress_streak = 0, version = ?, updated_at_ms = ? WHERE id = ? AND version = ?").run(goalRow.version + 1, now, goalRow.id, goalRow.version).changes, "goal", goalRow.id);
-          } else if (decision === "reject" && !TERMINAL_GOALS.has(goalRow.status)) {
+          } else if (decision === "reject") {
+            if (!GOAL_TRANSITIONS[goalRow.status].includes("failed")) {
+              throw new LoopdError("CONFLICT", `Illegal goal transition from ${goalRow.status} to failed via human reject`, {
+                id: goalRow.id, from_status: goalRow.status, to_status: "failed", gate_id: gateId,
+              });
+            }
             assertOneChange(db.prepare("UPDATE goals SET status = 'failed', wait_spec_json = NULL, version = ?, updated_at_ms = ? WHERE id = ? AND version = ?").run(goalRow.version + 1, now, goalRow.id, goalRow.version).changes, "goal", goalRow.id);
           }
           if (decision === "redirect" && rt !== null) replacement = insertGoalRedirectTask(db, goalRow.id, rt, now);

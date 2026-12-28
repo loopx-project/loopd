@@ -6,7 +6,8 @@ import {
   optionalPositiveInt, optionalString, optionalStringArray, optionalTrimmedString, requireEnum, requireNonEmptyString,
 } from "./errors.ts";
 import {
-  assertFreshLedger, assertNoCycleInTx, parseStoredWaitSpec, parseWaitSpec, supersedeTaskInTx,
+  RUNNABLE_GOAL_STATUS_SQL, assertFreshLedger, assertGoalRunnable, assertNoCycleInTx,
+  closeActiveTaskTurnsInTx, parseStoredWaitSpec, parseWaitSpec, supersedeTaskInTx,
 } from "./tx_helpers.ts";
 import {
   FAILURE_CLASSES, appendLedgerEvent, canonicalJson, codePointCompare, parseJsonObject, prepareCached, requireGoalExists,
@@ -121,14 +122,14 @@ function verifyLeasedMutation(
   }
 
   if (lease && lease.owner !== null && lease.expires_at_ms > now) {
-    if (owner !== null && lease.owner !== owner) {
-      throw new LoopdError("CONFLICT", `Active lease ${resourceKey} is held by ${lease.owner}, not ${owner}`, {
-        task_id: task.id, owner, current_owner: lease.owner,
-      });
-    }
     if (fencingToken !== undefined && fencingToken !== lease.fencing_token) {
       throw new LoopdError("LEASE_EXPIRED", `Stale fencing_token ${fencingToken} for lease ${resourceKey}`, {
         task_id: task.id, resource_key: resourceKey, fencing_token: fencingToken, current_fencing_token: lease.fencing_token,
+      });
+    }
+    if (owner !== null && lease.owner !== owner) {
+      throw new LoopdError("CONFLICT", `Active lease ${resourceKey} is held by ${lease.owner}, not ${owner}`, {
+        task_id: task.id, owner, current_owner: lease.owner,
       });
     }
   } else if (fencingToken !== undefined && lease) {
@@ -196,11 +197,26 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
           proposedEdges.push([blkId, id]);
         }
         if (proposedEdges.length > 0) {
-          const checkStmt = prepareCached(db, "SELECT id, goal_id FROM tasks WHERE id = ?");
-          for (const refId of [...deps, ...blocks]) {
-            const ref = checkStmt.get(refId) as { id: string; goal_id: string } | undefined;
-            if (!ref) throw new LoopdError("NOT_FOUND", `Dependency task not found: ${refId}`, { task_id: refId });
-            if (ref.goal_id !== goalId) throw new LoopdError("INVALID_ARGUMENT", `Dependency task ${refId} belongs to goal ${ref.goal_id}, not ${goalId}`, { task_id: refId });
+          const checkStmt = prepareCached(db, "SELECT id, goal_id, status, superseded_by FROM tasks WHERE id = ?");
+          for (const depId of deps) {
+            const ref = checkStmt.get(depId) as { id: string; goal_id: string; status: TaskStatus; superseded_by: string | null } | undefined;
+            if (!ref) throw new LoopdError("NOT_FOUND", `Dependency task not found: ${depId}`, { task_id: depId });
+            if (ref.goal_id !== goalId) throw new LoopdError("INVALID_ARGUMENT", `Dependency task ${depId} belongs to goal ${ref.goal_id}, not ${goalId}`, { task_id: depId });
+            if (ref.status === "superseded") {
+              throw new LoopdError("CONFLICT", `Cannot depend on superseded task ${depId}`, {
+                task_id: depId, status: ref.status, superseded_by: ref.superseded_by,
+              });
+            }
+          }
+          for (const blkId of blocks) {
+            const ref = checkStmt.get(blkId) as { id: string; goal_id: string; status: TaskStatus; superseded_by: string | null } | undefined;
+            if (!ref) throw new LoopdError("NOT_FOUND", `Dependency task not found: ${blkId}`, { task_id: blkId });
+            if (ref.goal_id !== goalId) throw new LoopdError("INVALID_ARGUMENT", `Dependency task ${blkId} belongs to goal ${ref.goal_id}, not ${goalId}`, { task_id: blkId });
+            if (ref.status !== "pending") {
+              throw new LoopdError("CONFLICT", `Cannot add blocking dependency to task ${blkId} in status ${ref.status}; only pending tasks can be blocked`, {
+                task_id: blkId, status: ref.status,
+              });
+            }
           }
           assertNoCycleInTx(db, proposedEdges);
         }
@@ -210,6 +226,10 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
         if (proposedEdges.length > 0) {
           const insertDep = prepareCached(db, "INSERT OR IGNORE INTO task_deps (task_id, depends_on_id) VALUES (?, ?)");
           for (const [from, to] of proposedEdges) insertDep.run(from, to);
+        }
+        if (blocks.length > 0) {
+          const bumpVersion = prepareCached(db, "UPDATE tasks SET version = version + 1, updated_at_ms = ? WHERE id = ?");
+          for (const blkId of blocks) bumpVersion.run(now, blkId);
         }
         appendLedgerEvent(db, {
           goal_id: goalId, turn_id: null, kind: "task.added",
@@ -255,6 +275,7 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
         }
         if (readyOnly) {
           where.push("status = 'pending'");
+          where.push(`EXISTS (SELECT 1 FROM goals g WHERE g.id = tasks.goal_id AND g.status IN ${RUNNABLE_GOAL_STATUS_SQL})`);
           where.push("not_before_ms <= ?");
           args.push(clock());
           where.push("attempt_count < max_attempts");
@@ -281,6 +302,7 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
       const task = await storage.enqueueWrite((db) => {
         const now = clock();
         const row = loadTaskOrThrow(db, id, expectedVersion);
+        assertGoalRunnable(db, row.goal_id);
         assertFreshLedger(db, row.goal_id, ifLedgerSeq);
         const taskRole = row.role ?? "";
         if (taskRole !== "" && callerRole !== "" && callerRole !== taskRole) {
@@ -318,7 +340,10 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
         }
 
         if (row.status !== "pending" && !(row.status === "claimed" && hasActiveTakeoverLease)) {
-          throw new LoopdError("CONFLICT", `Cannot claim task ${id} in status ${row.status}`, { id, status: row.status, current_owner: row.owner });
+          throw new LoopdError("CONFLICT", `Cannot claim task ${id} in status ${row.status}`, {
+            id, status: row.status, current_owner: row.owner,
+            attempt_count: row.attempt_count, max_attempts: row.max_attempts,
+          });
         }
         if (row.not_before_ms > now) {
           throw new LoopdError("CONFLICT", `Task ${id} is not runnable until ${row.not_before_ms}`, {
@@ -358,14 +383,24 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
         if (row.status !== "claimed" && row.status !== "pending") {
           throw new LoopdError("CONFLICT", `Cannot mark task ${id} completed from status ${row.status}`, { id, status: row.status });
         }
-        if (row.status === "pending") {
-          const incomplete = getIncompleteDeps(db, id);
-          if (incomplete.length > 0) {
-            throw new LoopdError("CONFLICT", `Cannot complete task ${id}: upstream dependencies not completed`, { id, incomplete_depends_on: incomplete });
-          }
+        const incomplete = getIncompleteDeps(db, id);
+        if (incomplete.length > 0) {
+          throw new LoopdError("CONFLICT", `Cannot complete task ${id}: upstream dependencies not completed`, { id, incomplete_depends_on: incomplete });
         }
         assertClaimedOwner(row, owner);
         verifyLeasedMutation(db, row, now, owner, fencingToken, leaseResourceKey);
+
+        if (row.status === "claimed") {
+          closeActiveTaskTurnsInTx(db, id, row.goal_id, now, {
+            turnStatus: "completed",
+            failureClass: null,
+            progressMade: true,
+            releaseReservations: false,
+            releaseReason: "task_completed",
+            recordProgress: false,
+            eventKind: "turn.settled",
+          });
+        }
 
         const nextVersion = row.version + 1;
         const res = db
@@ -412,6 +447,17 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
 
         const nextVersion = row.version + 1;
         if (autoRequeue && failureClass === "retryable" && row.attempt_count < row.max_attempts) {
+          if (row.status === "claimed") {
+            closeActiveTaskTurnsInTx(db, id, row.goal_id, now, {
+              turnStatus: "failed",
+              failureClass,
+              progressMade: false,
+              releaseReservations: true,
+              releaseReason: "task_fail_requeue",
+              recordProgress: false,
+              eventKind: "turn.settled",
+            });
+          }
           const nextNotBefore = explicitNotBefore ?? (now + (delayMs ?? computeRetryBackoffMs(row.attempt_count)));
           const res = db
             .prepare(
@@ -435,10 +481,23 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
           return reloadTask(db, id);
         }
 
+        if (row.status === "claimed") {
+          closeActiveTaskTurnsInTx(db, id, row.goal_id, now, {
+            turnStatus: failureClass === "outcome_unknown" ? "outcome_unknown" : "failed",
+            failureClass,
+            progressMade: false,
+            releaseReservations: true,
+            releaseReason: "task_failed",
+            recordProgress: false,
+            eventKind: "turn.settled",
+          });
+        }
+
         const res = db
-          .prepare("UPDATE tasks SET status = 'failed', wait_spec_json = NULL, last_failure_class = ?, version = ?, updated_at_ms = ? WHERE id = ? AND version = ?")
+          .prepare("UPDATE tasks SET status = 'failed', owner = NULL, lease_fencing_token = NULL, wait_spec_json = NULL, last_failure_class = ?, version = ?, updated_at_ms = ? WHERE id = ? AND version = ?")
           .run(failureClass, nextVersion, now, id, row.version);
         if (Number(res.changes) !== 1) throw new LoopdError("CONFLICT", `Concurrent modification on task ${id}`, { id });
+        deactivateTaskLease(db, leaseResourceKey ?? `task:${id}`, now);
 
         appendLedgerEvent(db, {
           goal_id: row.goal_id, turn_id: null, kind: "task.failed",
@@ -505,6 +564,18 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
         assertClaimedOwner(row, owner);
         verifyLeasedMutation(db, row, now, owner, fencingToken, leaseResourceKey);
 
+        if (row.status === "claimed") {
+          closeActiveTaskTurnsInTx(db, id, row.goal_id, now, {
+            turnStatus: "handover",
+            failureClass: null,
+            progressMade: false,
+            releaseReservations: true,
+            releaseReason: "task_wait",
+            recordProgress: false,
+            eventKind: "turn.settled",
+          });
+        }
+
         const waitSpecJson = waitSpec !== null ? canonicalJson(waitSpec) : null;
         const nextNotBefore = waitSpec?.resume_at_ms ?? row.not_before_ms;
         const nextOwner = releaseLease ? null : row.owner;
@@ -570,6 +641,27 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
             : force && row.attempt_count >= row.max_attempts
               ? Math.max(0, row.max_attempts - 1)
               : row.attempt_count;
+        if (nextAttempt >= row.max_attempts) {
+          throw new LoopdError(
+            "CONFLICT",
+            `Cannot requeue task ${id} to pending: attempt_count (${nextAttempt}) reached max_attempts (${row.max_attempts}); pass handover=true, reset_attempts=true, or force=true`,
+            {
+              id, status: row.status, attempt_count: row.attempt_count,
+              next_attempt_count: nextAttempt, max_attempts: row.max_attempts,
+            },
+          );
+        }
+        if (row.status === "claimed") {
+          closeActiveTaskTurnsInTx(db, id, row.goal_id, now, {
+            turnStatus: handover ? "handover" : "outcome_unknown",
+            failureClass: handover ? null : "outcome_unknown",
+            progressMade: false,
+            releaseReservations: true,
+            releaseReason: handover ? "task_requeue_handover" : "task_requeue",
+            recordProgress: false,
+            eventKind: "turn.settled",
+          });
+        }
         const nextNotBefore = explicitNotBefore ?? (delayMs !== undefined ? now + delayMs : 0);
         const nextVersion = row.version + 1;
         const res = db

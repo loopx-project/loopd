@@ -293,7 +293,7 @@ export class UdsServer {
       }
     }
 
-    const server = net.createServer((socket) => {
+    const server = net.createServer({ allowHalfOpen: true }, (socket) => {
       this.handleConnection(socket);
     });
 
@@ -547,8 +547,15 @@ export class UdsServer {
     const parser = new NdjsonLineParser(this.maxLineBytes);
     let connInFlight = 0;
     let paused = false;
+    let clientEnded = false;
 
     const resumeThreshold = Math.max(1, Math.floor(this.maxInFlightPerConnection / 2));
+
+    const maybeFinishHalfOpen = (): void => {
+      if (clientEnded && connInFlight === 0 && !socket.destroyed && socket.writable && !socket.writableEnded) {
+        socket.end();
+      }
+    };
 
     const onRequestDone = (): void => {
       connInFlight = Math.max(0, connInFlight - 1);
@@ -556,6 +563,7 @@ export class UdsServer {
         paused = false;
         socket.resume();
       }
+      maybeFinishHalfOpen();
     };
 
     const processItems = (items: ReturnType<NdjsonLineParser["push"]>): void => {
@@ -596,7 +604,9 @@ export class UdsServer {
     });
 
     socket.on("end", () => {
+      clientEnded = true;
       processItems(parser.flush());
+      maybeFinishHalfOpen();
     });
 
     socket.on("error", () => {

@@ -16,6 +16,7 @@ export interface RpcRouter {
   readonly methods: readonly string[];
   has(method: string): boolean;
   dispatch(method: string, params?: unknown): Promise<unknown>;
+  dispose?: () => void;
 }
 
 export interface PrimitivesRouterOptions {
@@ -41,10 +42,12 @@ export function createPrimitivesRouter(
   options?: PrimitivesRouterOptions,
 ): RpcRouter {
   let watchHub = options?.watchHub;
+  let ownedHub: LedgerWatchHub | null = null;
+  let unsubscribeOwnedHub: (() => void) | null = null;
   if (!watchHub) {
-    const localHub = new LedgerWatchHub();
-    bindWatchHubToStorage(storage, localHub);
-    watchHub = localHub;
+    ownedHub = new LedgerWatchHub();
+    unsubscribeOwnedHub = bindWatchHubToStorage(storage, ownedHub);
+    watchHub = ownedHub;
   }
 
   const handlers = new Map<string, RpcHandler>(
@@ -82,6 +85,18 @@ export function createPrimitivesRouter(
         return await handler(normalized);
       } catch (err) {
         throw toLoopdError(err);
+      }
+    },
+    dispose(): void {
+      if (unsubscribeOwnedHub) {
+        const unsub = unsubscribeOwnedHub;
+        unsubscribeOwnedHub = null;
+        unsub();
+      }
+      if (ownedHub) {
+        const hub = ownedHub;
+        ownedHub = null;
+        hub.abortAll("Router disposed");
       }
     },
   };

@@ -4,29 +4,16 @@ import {
   LoopdError, optionalEnum, optionalNonNegativeInt, optionalObject,
   optionalPositiveInt, optionalString, requireEnum, requireNonEmptyString,
 } from "./errors.ts";
-import { assertFreshLedger, parseStoredWaitSpec, parseWaitSpec } from "./tx_helpers.ts";
+import {
+  GOAL_STATUSES, GOAL_TRANSITIONS, assertFreshLedger, parseStoredWaitSpec, parseWaitSpec,
+} from "./tx_helpers.ts";
 import {
   CIRCUIT_BREAKER_ACTIONS, appendLedgerEvent, canonicalJson, parseJsonObject,
   type Clock, type GoalRecord, type GoalStatus, type StorageBackend,
 } from "./types.ts";
 import { evaluateGoalGates } from "./verify.ts";
 
-export const GOAL_STATUSES: readonly GoalStatus[] = [
-  "draft", "active", "paused", "waiting_external", "waiting_human",
-  "verifying", "completed", "failed", "canceled",
-];
-
-export const GOAL_TRANSITIONS: Readonly<Record<GoalStatus, readonly GoalStatus[]>> = {
-  draft: ["active", "canceled"],
-  active: ["paused", "waiting_external", "waiting_human", "verifying", "failed", "canceled"],
-  paused: ["active", "waiting_external", "waiting_human", "canceled"],
-  waiting_external: ["active", "waiting_human", "paused", "failed", "canceled"],
-  waiting_human: ["active", "waiting_external", "paused", "failed", "canceled"],
-  verifying: ["completed", "active", "waiting_human", "failed", "canceled"],
-  completed: [],
-  failed: [],
-  canceled: [],
-};
+export { GOAL_STATUSES, GOAL_TRANSITIONS };
 
 const GOAL_COLS =
   "id, title, spec_json, status, version, created_at_ms, updated_at_ms, wait_spec_json, max_no_progress_turns, no_progress_streak";

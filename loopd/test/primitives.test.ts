@@ -255,11 +255,12 @@ test("task.{add,get,list,claim,complete,fail,supersede}: DAG cycles, dep readine
     };
     assert.equal(takeoverA.task.owner, "agent-2");
     assert.equal(takeoverA.task.lease_fencing_token, 2);
-    assert.equal(takeoverA.task.version, 3);
+    // Version bumped on reclaim during expired lease.acquire (2->3) and again on claim (3->4).
+    assert.equal(takeoverA.task.version, 4);
 
     // Stale CAS version rejected
     await expectLoopdError(
-      router.dispatch("task.complete", { id: "A", owner: "agent-2", fencing_token: 2, expected_version: 2 }),
+      router.dispatch("task.complete", { id: "A", owner: "agent-2", fencing_token: 2, expected_version: 3 }),
       "CONFLICT",
     );
 
@@ -267,11 +268,11 @@ test("task.{add,get,list,claim,complete,fail,supersede}: DAG cycles, dep readine
       id: "A",
       owner: "agent-2",
       fencing_token: 2,
-      expected_version: 3,
+      expected_version: 4,
       result: { ok: true },
     })) as { task: { status: string; version: number } };
     assert.equal(doneA.task.status, "completed");
-    assert.equal(doneA.task.version, 4);
+    assert.equal(doneA.task.version, 5);
 
     // Now B is ready! Fail B, then supersede B with B2 (testing cycle rejection + dependent rewiring).
     const claimB = (await router.dispatch("task.claim", { id: "B", owner: "agent-1" })) as { task: { version: number } };

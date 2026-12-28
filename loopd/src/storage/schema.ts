@@ -261,8 +261,50 @@ const V2_COLUMN_MIGRATIONS: ReadonlyArray<readonly [string, ReadonlyArray<readon
   ]],
 ];
 
-/** Idempotently upgrades a v0.1/v0.2/v0.3 database in-place to Schema v4 without data loss. */
-export function migrateSchema(db: DatabaseSync): void {
+function assertSupportedSchemaVersion(db: DatabaseSync): number {
+  const row = db.prepare("PRAGMA user_version;").get() as { user_version?: unknown } | undefined;
+  const current = Number(row?.user_version ?? 0);
+  if (current > SCHEMA_VERSION) {
+    throw new Error(
+      `Unsupported database schema user_version ${current} (max supported: ${SCHEMA_VERSION})`,
+    );
+  }
+  return current;
+}
+
+function runSchemaTx(db: DatabaseSync, fn: () => void): void {
+  if (db.isTransaction) {
+    db.exec("SAVEPOINT sp_schema_migration;");
+    try {
+      fn();
+      db.exec("RELEASE sp_schema_migration;");
+    } catch (err) {
+      try {
+        db.exec("ROLLBACK TO sp_schema_migration;");
+        db.exec("RELEASE sp_schema_migration;");
+      } catch {
+        // Preserve original migration error.
+      }
+      throw err;
+    }
+    return;
+  }
+
+  db.exec("BEGIN IMMEDIATE;");
+  try {
+    fn();
+    db.exec("COMMIT;");
+  } catch (err) {
+    try {
+      if (db.isTransaction) db.exec("ROLLBACK;");
+    } catch {
+      // Preserve original migration error.
+    }
+    throw err;
+  }
+}
+
+function applyMigrationsInTx(db: DatabaseSync): void {
   db.exec(BUDGET_RESERVATIONS_DDL);
   db.exec(BOARD_TABLES_DDL);
   db.exec(AUTH_LEASES_DDL);
@@ -280,11 +322,23 @@ export function migrateSchema(db: DatabaseSync): void {
   db.exec(V2_INDEXES_DDL);
   db.exec(V3_INDEXES_DDL);
   db.exec(V4_INDEXES_DDL);
+  db.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
 }
 
-/** Idempotently initializes all 15 tables, v1/v2/v3->v4 migrations, and secondary indexes. */
+/** Idempotently upgrades a v0.1/v0.2/v0.3 database in-place to Schema v4 atomically without data loss. */
+export function migrateSchema(db: DatabaseSync): void {
+  assertSupportedSchemaVersion(db);
+  runSchemaTx(db, () => {
+    applyMigrationsInTx(db);
+  });
+}
+
+/** Idempotently initializes all 15 tables, v1/v2/v3->v4 migrations, and secondary indexes atomically. */
 export function initSchema(db: DatabaseSync): void {
-  db.exec(SCHEMA_TABLES_DDL);
-  migrateSchema(db);
-  db.exec(SCHEMA_INDEXES_DDL);
+  assertSupportedSchemaVersion(db);
+  runSchemaTx(db, () => {
+    db.exec(SCHEMA_TABLES_DDL);
+    applyMigrationsInTx(db);
+    db.exec(SCHEMA_INDEXES_DDL);
+  });
 }

@@ -4,7 +4,7 @@ import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { LoopdError } from "./errors.ts";
 
 export interface StorageBackend {
-  enqueueWrite<T>(fn: (db: DatabaseSync) => T): Promise<T>;
+  enqueueWrite<T>(fn: (db: DatabaseSync) => T extends PromiseLike<unknown> ? never : T): Promise<T>;
   read<T>(fn: (db: DatabaseSync) => T): T;
   stats(): Record<string, unknown>;
   recordCommitNotice?(notice: unknown): void;

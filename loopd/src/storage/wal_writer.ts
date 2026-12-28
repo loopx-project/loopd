@@ -4,6 +4,9 @@ import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { ReadPool, isSqliteBusyError } from "./read_pool.ts";
 import { initSchema } from "./schema.ts";
 
+export type WalSyncMode = "normal" | "full";
+export type SyncWriteResult<T> = T extends PromiseLike<unknown> ? never : T;
+
 export interface WalEngineOptions {
   /** Maximum operations committed per SQLite WAL group-commit batch. Default: 64. */
   maxBatchSize?: number;
@@ -15,6 +18,8 @@ export interface WalEngineOptions {
   busyTimeoutMs?: number;
   /** SQLite journal_size_limit in bytes. Default: 67108864 (64 MiB). */
   journalSizeLimitBytes?: number;
+  /** SQLite PRAGMA synchronous mode: "normal" (crash-safe) or "full" (power-loss-safe). Default: "normal". */
+  synchronous?: WalSyncMode;
   /** Initialize the 6-primitive schema automatically on open. Default: true. */
   initSchema?: boolean;
 }
@@ -109,6 +114,8 @@ export class WalEngine {
   #draining = false;
   #closing = false;
   #closed = false;
+  #poisoned = false;
+  #poisonError: Error | null = null;
   #closePromise: Promise<void> | null = null;
 
   #batchesCommitted = 0;
@@ -143,6 +150,10 @@ export class WalEngine {
       Math.floor(options.readPoolSize ?? DEFAULT_READ_POOL_SIZE),
     );
     const shouldInitSchema = options.initSchema ?? true;
+    const requestedSync = options.synchronous ?? "normal";
+    if (requestedSync !== "normal" && requestedSync !== "full") {
+      throw new Error(`Invalid WalEngine synchronous mode: '${String(requestedSync)}' (expected 'normal' or 'full')`);
+    }
 
     if (!this.#isMemory) {
       const parentDir = dirname(dbPath);
@@ -158,7 +169,11 @@ export class WalEngine {
       const modeRow = writer
         .prepare("PRAGMA journal_mode = WAL;")
         .get() as { journal_mode?: unknown } | undefined;
-      writer.exec("PRAGMA synchronous = NORMAL;");
+      writer.exec(
+        requestedSync === "full"
+          ? "PRAGMA synchronous = FULL;"
+          : "PRAGMA synchronous = NORMAL;",
+      );
       writer.exec(`PRAGMA journal_size_limit = ${journalSizeLimit};`);
       writer.exec("PRAGMA temp_store = MEMORY;");
       writer.exec(`PRAGMA busy_timeout = ${busyTimeoutMs};`);
@@ -202,6 +217,10 @@ export class WalEngine {
     return this.#closed;
   }
 
+  get isPoisoned(): boolean {
+    return this.#poisoned;
+  }
+
   /** Records a post-COMMIT notice for the active write callback (discarded on rollback). */
   recordCommitNotice(notice: unknown): void {
     if (!this.#inOp) return;
@@ -235,7 +254,12 @@ export class WalEngine {
    * Concurrent calls are coalesced into a single BEGIN IMMEDIATE ... COMMIT batch,
    * with SAVEPOINT isolation per callback so one business error never aborts siblings.
    */
-  enqueueWrite<T>(fn: (db: DatabaseSync) => T): Promise<T> {
+  enqueueWrite<T>(fn: (db: DatabaseSync) => SyncWriteResult<T>): Promise<T> {
+    if (this.#poisoned) {
+      return Promise.reject(
+        this.#poisonError ?? new Error("WalEngine writer is poisoned"),
+      );
+    }
     if (this.#closing || this.#closed) {
       return Promise.reject(new Error("WalEngine is closed"));
     }
@@ -416,21 +440,74 @@ export class WalEngine {
   }
 
   #drainAll(): void {
-    if (this.#draining || this.#closed) {
+    if (this.#draining || this.#closed || this.#poisoned) {
       return;
     }
     this.#draining = true;
     try {
-      while (this.#queue.length > 0) {
+      while (this.#queue.length > 0 && !this.#poisoned) {
         const batch = this.#queue.splice(0, this.#maxBatchCap);
         this.#commitBatch(batch);
       }
     } finally {
       this.#draining = false;
-      if (this.#queue.length > 0 && !this.#closed) {
+      if (this.#queue.length > 0 && !this.#closed && !this.#poisoned) {
         this.#scheduleDrain();
       }
     }
+  }
+
+  #poisonWriter(reason: unknown): Error {
+    const err =
+      reason instanceof Error
+        ? reason
+        : new Error(`WalEngine writer poisoned: ${String(reason)}`);
+    this.#poisoned = true;
+    this.#poisonError = err;
+    this.#clearScheduledTimers();
+    this.#commitSeqStmt = null;
+    try {
+      if (this.#writer.isOpen) {
+        this.#writer.close();
+      }
+    } catch {
+      // Best-effort close of corrupted writer connection.
+    }
+    while (this.#queue.length > 0) {
+      this.#opsFailed += 1;
+      this.#queue.shift()!.reject(err);
+    }
+    return err;
+  }
+
+  #rollbackOuterOrPoison(primaryErr: unknown): unknown {
+    if (!this.#writer.isOpen) {
+      return this.#poisonWriter(primaryErr);
+    }
+    if (!this.#writer.isTransaction) {
+      return primaryErr;
+    }
+    let rollbackErr: unknown = null;
+    try {
+      this.#writer.exec("ROLLBACK;");
+    } catch (err) {
+      rollbackErr = err;
+    }
+    if (rollbackErr !== null || (this.#writer.isOpen && this.#writer.isTransaction)) {
+      const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+      const rbMsg =
+        rollbackErr !== null
+          ? rollbackErr instanceof Error
+            ? rollbackErr.message
+            : String(rollbackErr)
+          : "writer connection remains inside an open transaction";
+      const combined = new Error(
+        `WalEngine outer ROLLBACK failed (${rbMsg}); original error: ${primaryMsg}`,
+        { cause: { primary: primaryErr, rollback: rollbackErr } },
+      );
+      return this.#poisonWriter(combined);
+    }
+    return primaryErr;
   }
 
   #commitBatch(batch: QueuedWrite[]): void {
@@ -471,7 +548,21 @@ export class WalEngine {
       try {
         this.#writer.exec(`SAVEPOINT ${sp};`);
         const value = entry.fn(this.#writer);
-        if (!this.#writer.isTransaction) {
+        if (
+          value !== null &&
+          (typeof value === "object" || typeof value === "function") &&
+          typeof (value as { then?: unknown }).then === "function"
+        ) {
+          try {
+            (value as PromiseLike<unknown>).then(undefined, () => {});
+          } catch {
+            // Ignore rejection handler attachment errors on foreign thenables.
+          }
+          throw new Error(
+            "WalEngine.enqueueWrite callback must be synchronous (returned a Promise/thenable)",
+          );
+        }
+        if (!this.#writer.isOpen || !this.#writer.isTransaction) {
           throw new Error(
             "Write callback unexpectedly closed the active batch transaction",
           );
@@ -491,7 +582,7 @@ export class WalEngine {
         outcomes[i] = { ok: false, error: opErr };
         failedCount += 1;
 
-        if (this.#writer.isTransaction) {
+        if (this.#writer.isOpen && this.#writer.isTransaction) {
           try {
             this.#writer.exec(`ROLLBACK TO ${sp};`);
             this.#writer.exec(`RELEASE ${sp};`);
@@ -513,35 +604,21 @@ export class WalEngine {
     }
 
     if (outerAborted) {
-      if (this.#writer.isTransaction) {
-        try {
-          this.#writer.exec("ROLLBACK;");
-        } catch {
-          // Outer transaction already aborted.
-        }
-      }
+      const abortErr = this.#rollbackOuterOrPoison(outerAbortError);
       this.#opsFailed += batch.length;
       for (let i = 0; i < batch.length; i++) {
         const outcome = outcomes[i]!;
-        batch[i]!.reject(outcome.ok ? outerAbortError : outcome.error);
+        batch[i]!.reject(outcome.ok ? abortErr : outcome.error);
       }
       return;
     }
 
     if (succeededCount === 0) {
-      try {
-        if (this.#writer.isTransaction) {
-          this.#writer.exec("ROLLBACK;");
-        }
-      } catch {
-        // Ignore rollback cleanup errors when nothing succeeded.
-      }
+      const fallbackErr = this.#rollbackOuterOrPoison(new Error("Batch rolled back"));
       this.#opsFailed += failedCount;
       for (let i = 0; i < batch.length; i++) {
         const outcome = outcomes[i]!;
-        batch[i]!.reject(
-          outcome.ok ? new Error("Batch rolled back") : outcome.error,
-        );
+        batch[i]!.reject(outcome.ok ? fallbackErr : outcome.error);
       }
       return;
     }
@@ -552,17 +629,11 @@ export class WalEngine {
       if (isSqliteBusyError(commitErr)) {
         this.#writerBusyErrors += 1;
       }
-      if (this.#writer.isTransaction) {
-        try {
-          this.#writer.exec("ROLLBACK;");
-        } catch {
-          // Best-effort cleanup after failed COMMIT.
-        }
-      }
+      const effectiveErr = this.#rollbackOuterOrPoison(commitErr);
       this.#opsFailed += batch.length;
       for (let i = 0; i < batch.length; i++) {
         const outcome = outcomes[i]!;
-        batch[i]!.reject(outcome.ok ? commitErr : outcome.error);
+        batch[i]!.reject(outcome.ok ? effectiveErr : outcome.error);
       }
       return;
     }
@@ -597,7 +668,7 @@ export class WalEngine {
       return Number(row?.max_seq ?? 0);
     } catch {
       this.#commitSeqStmt = null;
-      return this.#batchesCommitted;
+      return -1;
     }
   }
 
