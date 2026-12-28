@@ -283,35 +283,33 @@ func TestP001PreserveFailureKeepsWorktreeAndForbidsComplete(t *testing.T) {
 		ms, cap := startSingleTaskMock(t, "g-p0", mkTask("t-p0", "g-p0", `echo "precious-uncommitted-work" > valuable.txt && touch "$(git rev-parse --git-dir)/index.lock"`), nil)
 		r, sb := mkRunner(ms.sock, "g-p0", "b-p0", withRepo(repo, t.TempDir()))
 		if err := r.Run(bg); err == nil || !strings.Contains(err.Error(), "preserve_failed") || cap.complete != nil {
-			t.Fatalf("err=%v complete=%#v", err, cap.complete)
+			t.Fatalf("p0: %v %#v", err, cap.complete)
 		}
 		recPath, _ := cap.settle["worktree_path"].(string)
 		deferWT(t, repo, recPath)
 		if cap.settle["status"] != "failed" || cap.settle["failure_class"] != "preserve_failed" || !filepath.IsAbs(recPath) || cap.fail == nil || cap.fail["failure_class"] != "preserve_failed" || cap.fail["auto_requeue"] != false {
-			t.Fatalf("bad settle/fail: %#v %#v", cap.settle, cap.fail)
+			t.Fatalf("settle/fail: %#v %#v", cap.settle, cap.fail)
 		}
 		var diag recDiag
 		if err := json.Unmarshal([]byte(strings.TrimSpace(sb.String())), &diag); err != nil || diag.Event != "recovery_required" || diag.TaskID != "t-p0" || diag.FailureClass != "preserve_failed" || diag.WorktreePath != recPath {
-			t.Fatalf("bad diag: %+v err=%v", diag, err)
+			t.Fatalf("diag: %+v %v", diag, err)
 		}
 		if got, err := os.ReadFile(filepath.Join(recPath, "valuable.txt")); err != nil || strings.TrimSpace(string(got)) != "precious-uncommitted-work" {
-			t.Fatalf("lost file: %q %v", got, err)
+			t.Fatalf("file: %q %v", got, err)
 		}
 		var marker runStateMarker
 		raw, err := os.ReadFile(filepath.Join(filepath.Dir(recPath), runStateFilename))
 		if err != nil || json.Unmarshal(raw, &marker) != nil || marker.CleanupAllowed {
-			t.Fatalf("bad marker: %+v %v", marker, err)
+			t.Fatalf("marker: %+v %v", marker, err)
 		}
 		marker.PID = 999999999
 		_ = writeRunStateMarker(filepath.Dir(recPath), marker)
 		if swept, err := SweepOrphanWorktrees(bg, repo, nil); err != nil || swept != 0 {
-			t.Fatalf("sweep=%d err=%v", swept, err)
+			t.Fatalf("sweep=%d %v", swept, err)
 		}
-		if _, err := os.Stat(filepath.Join(recPath, "valuable.txt")); err != nil {
-			t.Fatalf("vanished: %v", err)
-		}
+		_, err = os.Stat(filepath.Join(recPath, "valuable.txt"))
+		must(t, err)
 	})
-
 	t.Run("unwritable_art", func(t *testing.T) {
 		repo, _ := initTestGitRepo(t)
 		block := filepath.Join(t.TempDir(), "not-a-dir")
@@ -319,28 +317,27 @@ func TestP001PreserveFailureKeepsWorktreeAndForbidsComplete(t *testing.T) {
 		ms, cap := startSingleTaskMock(t, "g-af", mkTask("t-af", "g-af", "echo hi > a.txt"), nil)
 		r, _ := mkRunner(ms.sock, "g-af", "b-af", withRepo(repo, block))
 		if err := r.Run(bg); err == nil || cap.complete != nil || cap.settle["result"].(M)["artifact_refs"] != nil {
-			t.Fatalf("bad preserve fail: %#v", cap.settle)
+			t.Fatalf("art: %#v", cap.settle)
 		}
 		recPath, _ := cap.settle["worktree_path"].(string)
 		deferWT(t, repo, recPath)
 		if _, err := os.Stat(recPath); recPath == "" || err != nil {
-			t.Fatalf("missing worktree %q: %v", recPath, err)
+			t.Fatalf("wt %q: %v", recPath, err)
 		}
 	})
-
 	t.Run("cas_collision", func(t *testing.T) {
 		repo, baseSHA := initTestGitRepo(t)
 		script := fmt.Sprintf(`python3 -c 'import hashlib,os,subprocess; k=hashlib.sha256((os.environ["LOOP_TASK_ID"]+"\x00"+os.environ["LOOP_TURN_ID"]).encode()).hexdigest(); subprocess.check_call(["git","update-ref","refs/loopd/recovery/"+k,%q])' && echo x > c.txt`, baseSHA)
 		ms, cap := startSingleTaskMock(t, "g-cas", mkTask("t-cas", "g-cas", script), nil)
 		r, _ := mkRunner(ms.sock, "g-cas", "b-cas", withRepo(repo, t.TempDir()))
 		if err := r.Run(bg); err == nil || !strings.Contains(err.Error(), "preserve_failed") || cap.complete != nil {
-			t.Fatalf("expected preserve_failed")
+			t.Fatalf("cas")
 		}
 		recPath, _ := cap.settle["worktree_path"].(string)
 		deferWT(t, repo, recPath)
 		recRef := RecoveryRefName(ComputeRunKey("t-cas", fmt.Sprint(cap.settle["turn_id"])))
 		if got := runGitOut(t, repo, "rev-parse", "--verify", recRef); got != baseSHA {
-			t.Fatalf("CAS moved %s -> %s", baseSHA, got)
+			t.Fatalf("cas %s->%s", baseSHA, got)
 		}
 	})
 }
@@ -425,13 +422,12 @@ func TestP103P104P105ReviewerStrictVerification(t *testing.T) {
 		ms, cap := startReviewMock(t, "g-miss", "gate-1", "t-bmiss", mkTargetRes("t-bmiss", "g-miss", badSHA, ""), tk, nil)
 		r, _ := mkRevRunner(ms.sock, "g-miss", "rev-1", repo, "", "")
 		if err := r.Run(bg); err == nil || cap.verify != nil || cap.fail["failure_class"] != "subject_unresolved" || cap.fail["auto_requeue"] != true {
-			t.Fatalf("bad subject_unresolved: %v %#v", err, cap.fail)
+			t.Fatalf("subj: %v %#v", err, cap.fail)
 		}
 		if _, err := os.Stat(ran); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("adapter ran")
+			t.Fatalf("ran")
 		}
 	})
-
 	t.Run("P1_03_head_mut", func(t *testing.T) {
 		repo, baseSHA := initTestGitRepo(t)
 		artDir := t.TempDir()
@@ -440,12 +436,12 @@ func TestP103P104P105ReviewerStrictVerification(t *testing.T) {
 		ms, cap := startReviewMock(t, "g-tamp", "gate-1", "t-btamp", mkTargetRes("t-btamp", "g-tamp", baseSHA, uri), tk, nil)
 		r, _ := mkRevRunner(ms.sock, "g-tamp", "rev-1", repo, artDir, "")
 		if err := r.Run(bg); err == nil || cap.verify != nil || cap.fail["failure_class"] != "subject_mismatch" || cap.fail["auto_requeue"] != false {
-			t.Fatalf("bad tamper: %#v %#v", cap.verify, cap.fail)
+			t.Fatalf("tamp: %#v %#v", cap.verify, cap.fail)
 		}
 		wtPath, _ := cap.settle["worktree_path"].(string)
 		deferWT(t, repo, wtPath)
 		if _, err := os.Stat(wtPath); wtPath == "" || err != nil {
-			t.Fatalf("worktree not retained: %q %v", wtPath, err)
+			t.Fatalf("wt: %q %v", wtPath, err)
 		}
 	})
 
@@ -478,10 +474,8 @@ func TestP103P104P105ReviewerStrictVerification(t *testing.T) {
 			name, cmd, wantFC string
 			wantVerify        bool
 		}{
-			{"empty", `true`, "invalid_verdict", false},
-			{"dup_key", `printf '{"passed":false,"passed":true}'`, "invalid_verdict", false},
-			{"trailing", `printf '{"passed":true} {"x":1}'`, "invalid_verdict", false},
-			{"nonzero_json", `printf '{"passed":true}'; exit 1`, "review_exec_failed", false},
+			{"empty", `true`, "invalid_verdict", false}, {"dup_key", `printf '{"passed":false,"passed":true}'`, "invalid_verdict", false},
+			{"trailing", `printf '{"passed":true} {"x":1}'`, "invalid_verdict", false}, {"nonzero_json", `printf '{"passed":true}'; exit 1`, "review_exec_failed", false},
 			{"valid_false", `printf '{"passed":false,"summary":"bug","issues":["x"]}'`, "review_rejected", true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
@@ -489,17 +483,13 @@ func TestP103P104P105ReviewerStrictVerification(t *testing.T) {
 				ms, cap := startReviewMock(t, "g-v", "gate-1", "t-bv", mkTargetRes("t-bv", "g-v", baseSHA, uri), tk, nil)
 				r, _ := mkRevRunner(ms.sock, "g-v", "rev-1", repo, artDir, "")
 				if err := r.Run(bg); err == nil || cap.complete != nil {
-					t.Fatalf("%s completed", tc.name)
+					t.Fatalf("%s", tc.name)
 				}
-				if tc.wantVerify {
-					if cap.verify == nil || cap.verify["passed"] != false {
-						t.Fatalf("%s bad verify %#v", tc.name, cap.verify)
-					}
-				} else if cap.verify != nil {
-					t.Fatalf("%s unexpected verify", tc.name)
+				if tc.wantVerify && (cap.verify == nil || cap.verify["passed"] != false) || !tc.wantVerify && cap.verify != nil {
+					t.Fatalf("%s %#v", tc.name, cap.verify)
 				}
 				if cap.fail == nil || cap.fail["failure_class"] != tc.wantFC || cap.fail["auto_requeue"] != false {
-					t.Fatalf("%s bad fail %#v", tc.name, cap.fail)
+					t.Fatalf("%s %#v", tc.name, cap.fail)
 				}
 			})
 		}
@@ -1273,34 +1263,34 @@ func TestV051LiveP1Fixes(t *testing.T) {
 			cxOK + "\n" + cxDone + "\n" + `{"type":"turn.started"}`,
 		} {
 			if c, e := runAdapterRev("codex", bad); e == nil || c.verify != nil || c.complete != nil || c.fail["failure_class"] != "invalid_verdict" {
-				t.Fatalf("bad codex: %q %v %#v", bad, e, c.fail)
+				t.Fatalf("codex: %q %v %#v", bad, e, c.fail)
 			}
 		}
 		t.Setenv("SHIM_HOLD_FD", "1")
 		capWD, errWD := runAdapterRev("codex", cxOK+"\n"+cxDone+"\n")
 		t.Setenv("SHIM_HOLD_FD", "")
 		if errWD == nil || capWD.verify != nil || capWD.complete != nil || capWD.spend["units"].(float64) != 5 {
-			t.Fatalf("codex wait_delay: %v %#v", errWD, capWD.spend)
+			t.Fatalf("wd: %v %#v", errWD, capWD.spend)
 		}
 		if m, _ := capWD.spend["meta"].(M); m["meter"] != "reserve_fallback" || m["reason"] != "stream_incomplete_wait_delay" {
-			t.Fatalf("codex wait_delay meta: %#v", m)
+			t.Fatalf("wd meta: %#v", m)
 		}
 		clEnv := func(sub string, isErr bool, resJSON, usageJSON string) string {
 			return fmt.Sprintf(`{"type":"result","subtype":%q,"is_error":%t,"result":%s,"usage":%s}`, sub, isErr, resJSON, usageJSON)
 		}
 		capC, errC := runAdapterRev("claude", clEnv("success", false, `"{\"passed\":true,\"summary\":\"claude ok\",\"issues\":[]}"`, `{"input_tokens":1200,"cache_read_input_tokens":800,"cache_creation_input_tokens":500,"output_tokens":100}`))
 		if errC != nil || capC.complete == nil || capC.verify == nil || capC.verify["passed"] != true || capC.spend["units"].(float64) != 3 {
-			t.Fatalf("claude ok: %v %#v %#v", errC, capC.verify, capC.spend)
+			t.Fatalf("cl: %v %#v %#v", errC, capC.verify, capC.spend)
 		}
 		if mC, _ := capC.spend["meta"].(M); mC["meter"] != "measured" || mC["total_tokens"].(float64) != 2600 {
-			t.Fatalf("claude meta: %#v", mC)
+			t.Fatalf("cl meta: %#v", mC)
 		}
 		capNC, errNC := runAdapterRev("claude", clEnv("success", false, `"{\"passed\":true}"`, `{"input_tokens":900,"output_tokens":100}`))
 		if errNC != nil || capNC.spend["units"].(float64) != 1 {
-			t.Fatalf("claude no-cache: %v %#v", errNC, capNC.spend)
+			t.Fatalf("cl nc: %v %#v", errNC, capNC.spend)
 		}
 		if mNC, _ := capNC.spend["meta"].(M); mNC["meter"] != "measured" || mNC["total_tokens"].(float64) != 1000 {
-			t.Fatalf("claude no-cache meta: %#v", mNC)
+			t.Fatalf("cl nc meta: %#v", mNC)
 		}
 		u10 := `{"input_tokens":10,"output_tokens":1}`
 		for _, bad := range []string{
@@ -1313,7 +1303,7 @@ func TestV051LiveP1Fixes(t *testing.T) {
 			`{"type":"result","subtype":"success","is_error":false,"result":"{\"passed\":true}"`,
 		} {
 			if c, e := runAdapterRev("claude", bad); e == nil || c.verify != nil || c.complete != nil || c.fail["failure_class"] != "invalid_verdict" {
-				t.Fatalf("bad claude: %q %v %#v", bad, e, c.fail)
+				t.Fatalf("cl bad: %q %v %#v", bad, e, c.fail)
 			}
 		}
 	})
@@ -1351,43 +1341,44 @@ func TestV051LiveP1Fixes(t *testing.T) {
 			}
 		}
 		seen := map[int]bool{runnerCmd.Process.Pid: true}
+		okPids := len(pids) == 4
 		for _, p := range pids {
-			if seen[p] || syscall.Kill(p, 0) != nil {
-				_ = runnerCmd.Process.Kill()
-				_ = runnerCmd.Wait()
-				t.Fatalf("bad/dead tree pids=%v runner=%d", pids, runnerCmd.Process.Pid)
-			}
+			okPids = okPids && !seen[p] && syscall.Kill(p, 0) == nil
 			seen[p] = true
 		}
-		if len(pids) != 4 {
+		if !okPids {
 			_ = runnerCmd.Process.Kill()
 			_ = runnerCmd.Wait()
-			t.Fatalf("expected 4 pids (wd,sh,py,sleep), got %v", pids)
+			t.Fatalf("bad pids=%v runner=%d", pids, runnerCmd.Process.Pid)
 		}
-		if err := syscall.Kill(runnerCmd.Process.Pid, syscall.SIGKILL); err != nil {
-			t.Fatal(err)
-		}
+		must(t, syscall.Kill(runnerCmd.Process.Pid, syscall.SIGKILL))
 		_ = runnerCmd.Wait()
 		if ws, ok := runnerCmd.ProcessState.Sys().(syscall.WaitStatus); !ok || !ws.Signaled() || ws.Signal() != syscall.SIGKILL {
-			t.Fatalf("runner not killed by SIGKILL: %v", runnerCmd.ProcessState)
+			t.Fatalf("not SIGKILL: %v", runnerCmd.ProcessState)
 		}
 		assertPIDsDead(t, pidFile)
 
-		// Whole-PG grace on cancel (leader exits early on SIGTERM; child flushes within KillGrace) + closed-FD helper has no fake ErrWaitDelay.
 		flushFile := filepath.Join(t.TempDir(), "flushed.txt")
-		flushPy := fmt.Sprintf(`import signal,time; signal.signal(signal.SIGTERM,lambda *_: (time.sleep(0.25), open(%q,"w").write("flushed"), exit(0))); time.sleep(60)`, flushFile)
+		flushPy := fmt.Sprintf(`import signal,time; n=[0]; signal.signal(signal.SIGTERM,lambda *_: n.__setitem__(0,n[0]+1)); [time.sleep(0.02) for _ in iter(lambda: n[0]==0,False)]; time.sleep(0.25); open(%q,"w").write(f"flushed:{n[0]}")`, flushFile)
 		gCtx, gCancel := context.WithTimeout(bg, 250*time.Millisecond)
 		defer gCancel()
 		gRes := RunProcess(gCtx, []string{"sh", "-c", fmt.Sprintf(`%s -c %q & wait`, pyBin, flushPy)}, ProcOpts{KillGrace: time.Second})
-		if b, err := os.ReadFile(flushFile); !gRes.Killed || err != nil || string(b) != "flushed" {
-			t.Fatalf("whole-PG grace failed: res=%+v file=%q err=%v", gRes, string(b), err)
+		if b, err := os.ReadFile(flushFile); !gRes.Killed || err != nil || string(b) != "flushed:1" {
+			t.Fatalf("whole-PG grace/single-SIGTERM: res=%+v file=%q err=%v", gRes, string(b), err)
 		}
 		hlpFile := filepath.Join(t.TempDir(), "hlp.txt")
 		hlpRes := RunProcess(bg, []string{"sh", "-c", fmt.Sprintf(`(sleep 60 >/dev/null 2>&1) & printf '%%s %%s\n' "$$" "$!" > %q; echo ok; exit 0`, hlpFile)}, ProcOpts{KillGrace: 150 * time.Millisecond})
 		if hlpRes.ExitCode != 0 || hlpRes.Err != nil || !strings.Contains(hlpRes.Stdout, "ok") {
-			t.Fatalf("closed-FD helper fabricated error: %+v", hlpRes)
+			t.Fatalf("closed-FD helper: %+v", hlpRes)
 		}
 		assertPIDsDead(t, hlpFile)
+		sidFile := filepath.Join(t.TempDir(), "sid.txt")
+		sidPy := fmt.Sprintf(`import os,subprocess; p=subprocess.Popen(["sleep","60"],start_new_session=True,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL); open(%q,"w").write(f"{os.getpid()} {p.pid}\n")`, sidFile)
+		sidRes := RunProcess(bg, []string{"sh", "-c", fmt.Sprintf(`%s -c %q; echo ok; exit 0`, pyBin, sidPy)}, ProcOpts{KillGrace: 150 * time.Millisecond})
+		if sidRes.ExitCode != 0 || sidRes.Err != nil || !strings.Contains(sidRes.Stdout, "ok") {
+			t.Fatalf("setsid helper: %+v", sidRes)
+		}
+		assertPIDsDead(t, sidFile)
 	})
 
 	t.Run("P1_3_usage_accounting", func(t *testing.T) {

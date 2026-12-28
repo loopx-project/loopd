@@ -16,9 +16,7 @@ import (
 	"time"
 )
 
-// runProcessPlatform on non-Linux uses Setsid + process-group kill without Linux
-// PR_SET_CHILD_SUBREAPER watchdog semantics (single-PID SIGKILL orphan prevention
-// is guaranteed on Linux; non-Linux platforms rely on cooperative cancellation).
+// Non-Linux fallback: Setsid + PG kill (single-PID SIGKILL orphan prevention is Linux-only).
 func runProcessPlatform(ctx context.Context, argv []string, opts ProcOpts, env []string, grace, waitDelay time.Duration, outW, errW io.Writer) ProcResult {
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr, cmd.WaitDelay = opts.Dir, env, outW, errW, waitDelay
@@ -136,23 +134,21 @@ func (h *usageFH) Close() {
 		_ = h.origFile.Close()
 		h.origFile = nil
 	}
-	if h.path != "" {
-		_ = os.Remove(h.path)
-		h.path = ""
-	}
-	if h.dirPath != "" {
-		_ = os.Remove(h.dirPath)
-		h.dirPath = ""
+	for _, p := range []*string{&h.path, &h.dirPath} {
+		if *p != "" {
+			_ = os.Remove(*p)
+			*p = ""
+		}
 	}
 }
 
 type bundleHandle struct{}
 
-// openBundleHandle fails closed on non-Linux platforms lacking atomic O_NOFOLLOW openat.
+// Fails closed on non-Linux lacking atomic O_NOFOLLOW openat.
 func openBundleHandle(string, string) (*bundleHandle, error) {
-	return nil, errors.New("atomic no-follow bundle verification requires Linux")
+	return nil, errors.New("atomic bundle verification requires Linux")
 }
 func (*bundleHandle) Close() error { return nil }
 func (*bundleHandle) OpenRegularFile(string) (*os.File, os.FileInfo, error) {
-	return nil, nil, errors.New("atomic no-follow bundle verification requires Linux")
+	return nil, nil, errors.New("atomic bundle verification requires Linux")
 }

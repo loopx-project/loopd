@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -51,11 +52,6 @@ type wdResult struct {
 	IOErr     string `json:"io_err,omitempty"`
 }
 
-// runProcessPlatform supervises the command tree on Linux using a surviving runner-local
-// watchdog outside the target PG (Setsid) monitoring a close-on-exec death pipe. On runner
-// SIGKILL, the kernel closes the pipe and the watchdog SIGKILLs the target PG and reaps
-// adopted children via PR_SET_CHILD_SUBREAPER. Descendants escaping the PG via setsid/setpgid
-// require external cgroup supervision; remote provider calls cannot be canceled by OS signals.
 func closeFiles(fs ...*os.File) {
 	for _, f := range fs {
 		if f != nil {
@@ -64,51 +60,50 @@ func closeFiles(fs ...*os.File) {
 	}
 }
 
+// Linux watchdog (Setsid + O_CLOEXEC death pipe + PR_SET_CHILD_SUBREAPER): on runner SIGKILL
+// terminates target PG and adopted children until ESRCH+ECHILD; remote calls are out-of-band.
 func runProcessPlatform(ctx context.Context, argv []string, opts ProcOpts, env []string, grace, waitDelay time.Duration, outW, errW io.Writer) ProcResult {
-	parentR, parentW, e1 := os.Pipe()
-	ctrlR, ctrlW, e2 := os.Pipe()
+	pR, pW, e1 := os.Pipe()
+	cR, cW, e2 := os.Pipe()
 	if err := cmp.Or(e1, e2); err != nil {
-		closeFiles(parentR, parentW, ctrlR, ctrlW)
+		closeFiles(pR, pW, cR, cW)
 		return ProcResult{ExitCode: -1, Err: err}
 	}
-
 	wdCmd := exec.Command("/proc/self/exe")
-	wdEnv, hasGoRace := make([]string, 0, len(env)+3), false
+	wdEnv, hasGR := make([]string, 0, len(env)+3), false
 	for _, kv := range env {
 		k, _, _ := strings.Cut(kv, "=")
 		if k == wdEnvKey || k == wdClearGoRace {
 			continue
 		}
-		hasGoRace = hasGoRace || k == "GORACE"
+		hasGR = hasGR || k == "GORACE"
 		wdEnv = append(wdEnv, kv)
 	}
-	if !hasGoRace {
+	if !hasGR {
 		wdEnv = append(wdEnv, "GORACE=atexit_sleep_ms=0", wdClearGoRace+"=1")
 	}
 	wdCmd.Env = append(wdEnv, wdEnvKey+"=1")
 	wdCmd.Stdout, wdCmd.Stderr, wdCmd.WaitDelay = outW, errW, max(waitDelay, 500*time.Millisecond)
-	wdCmd.ExtraFiles = []*os.File{parentR, ctrlW}
+	wdCmd.ExtraFiles = []*os.File{pR, cW}
 	wdCmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	if opts.Stdin != "" {
 		wdCmd.Stdin = strings.NewReader(opts.Stdin)
 	}
 	if err := wdCmd.Start(); err != nil {
-		closeFiles(parentR, parentW, ctrlR, ctrlW)
+		closeFiles(pR, pW, cR, cW)
 		return ProcResult{ExitCode: -1, Err: err}
 	}
-	closeFiles(parentR, ctrlW)
+	closeFiles(pR, cW)
 
-	cfgBytes, _ := json.Marshal(wdConfig{Argv: slices.Clone(argv), Dir: opts.Dir, GraceNs: int64(grace), WaitDelayNs: int64(waitDelay)})
-	cfgDone := make(chan error, 1)
-	go func() { _, wErr := parentW.Write(append(cfgBytes, '\n')); cfgDone <- wErr }()
-	ctrlCh := make(chan []byte, 1)
+	cfgB, _ := json.Marshal(wdConfig{Argv: slices.Clone(argv), Dir: opts.Dir, GraceNs: int64(grace), WaitDelayNs: int64(waitDelay)})
+	cfgDone, ctrlCh, waitCh := make(chan error, 1), make(chan []byte, 1), make(chan error, 1)
+	go func() { _, e := pW.Write(append(cfgB, '\n')); cfgDone <- e }()
 	go func() {
-		raw, _ := io.ReadAll(io.LimitReader(ctrlR, 64<<10))
-		_, _ = io.Copy(io.Discard, ctrlR)
-		_ = ctrlR.Close()
+		raw, _ := io.ReadAll(io.LimitReader(cR, 64<<10))
+		_, _ = io.Copy(io.Discard, cR)
+		_ = cR.Close()
 		ctrlCh <- raw
 	}()
-	waitCh := make(chan error, 1)
 	go func() { waitCh <- wdCmd.Wait() }()
 
 	var waitErr, ctxErr error
@@ -119,19 +114,18 @@ func runProcessPlatform(ctx context.Context, argv []string, opts ProcOpts, env [
 	case <-ctx.Done():
 		killed, ctxErr = true, ctx.Err()
 		<-cfgDone
-		_, _ = parentW.Write([]byte{'G'})
-		timer := time.NewTimer(grace + 3*time.Second)
+		_, _ = pW.Write([]byte{'G'})
+		t := time.NewTimer(grace + 3*time.Second)
 		select {
 		case waitErr = <-waitCh:
-			timer.Stop()
-		case <-timer.C:
-			_ = parentW.Close()
+			t.Stop()
+		case <-t.C:
+			_ = pW.Close()
 			waitErr = <-waitCh
 		}
 	}
-	_ = parentW.Close()
+	_ = pW.Close()
 	rawCtrl := <-ctrlCh
-
 	if killed {
 		return ProcResult{ExitCode: -1, Killed: true, Err: ctxErr}
 	}
@@ -204,17 +198,23 @@ func runLinuxWatchdogAndExit() {
 			tEnv = append(tEnv, kv)
 		}
 	}
-	tOutR, tOutW, e1 := os.Pipe()
-	tErrR, tErrW, e2 := os.Pipe()
+	oR, oW, e1 := os.Pipe()
+	eR, eW, e2 := os.Pipe()
 	if err := cmp.Or(e1, e2); err != nil {
-		closeFiles(tOutR, tOutW, tErrR, tErrW)
+		closeFiles(oR, oW, eR, eW)
 		finish(wdResult{ExitCode: -1, StartErr: "target pipe: " + err.Error()})
 	}
 	tCmd := exec.Command(cfg.Argv[0], cfg.Argv[1:]...)
-	tCmd.Dir, tCmd.Env, tCmd.Stdin, tCmd.Stdout, tCmd.Stderr = cfg.Dir, tEnv, os.Stdin, tOutW, tErrW
+	tCmd.Dir, tCmd.Env, tCmd.Stdin, tCmd.Stdout, tCmd.Stderr = cfg.Dir, tEnv, os.Stdin, oW, eW
 	tCmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true, Pdeathsig: syscall.SIGKILL}
 
 	var mu sync.Mutex
+	var termOnce sync.Once
+	sendTerm := func(p int) {
+		if p > 0 {
+			termOnce.Do(func() { _ = syscall.Kill(-p, syscall.SIGTERM) })
+		}
+	}
 	pgid, pd, gr := 0, false, false
 	pdCh, gCh := make(chan struct{}), make(chan struct{})
 	go func() {
@@ -241,9 +241,7 @@ func runLinuxWatchdogAndExit() {
 				if first {
 					close(gCh)
 				}
-				if p > 0 {
-					_ = syscall.Kill(-p, syscall.SIGTERM)
-				}
+				sendTerm(p)
 			}
 		}
 	}()
@@ -269,16 +267,16 @@ func runLinuxWatchdogAndExit() {
 		if isPD {
 			_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		} else if isGR {
-			_ = syscall.Kill(-pgid, syscall.SIGTERM)
+			sendTerm(pgid)
 		}
 		startCh <- nil
 		waitCh <- tCmd.Wait()
 	}()
 
 	sErr := <-startCh
-	closeFiles(tOutW, tErrW)
+	closeFiles(oW, eW)
 	if sErr != nil {
-		closeFiles(tOutR, tErrR)
+		closeFiles(oR, eR)
 		mu.Lock()
 		isPD := pd
 		mu.Unlock()
@@ -286,23 +284,22 @@ func runLinuxWatchdogAndExit() {
 			os.Exit(137)
 		}
 		ek := ""
-		for _, pair := range []struct {
+		for _, p := range []struct {
 			t error
 			k string
 		}{{exec.ErrNotFound, "not_found"}, {os.ErrNotExist, "not_exist"}, {os.ErrPermission, "permission"}} {
-			if errors.Is(sErr, pair.t) {
-				ek = pair.k
+			if errors.Is(sErr, p.t) {
+				ek = p.k
 				break
 			}
 		}
 		finish(wdResult{ExitCode: -1, StartErr: sErr.Error(), ErrKind: ek})
 	}
-
 	var ioMu sync.Mutex
 	var ioErr error
 	ioDone := make(chan struct{})
 	var ioWG sync.WaitGroup
-	pipeFwd := func(dst, src *os.File) {
+	fwd := func(dst, src *os.File) {
 		defer ioWG.Done()
 		if _, err := io.Copy(dst, src); err != nil {
 			ioMu.Lock()
@@ -311,8 +308,8 @@ func runLinuxWatchdogAndExit() {
 		}
 	}
 	ioWG.Add(2)
-	go pipeFwd(os.Stdout, tOutR)
-	go pipeFwd(os.Stderr, tErrR)
+	go fwd(os.Stdout, oR)
+	go fwd(os.Stderr, eR)
 	go func() { ioWG.Wait(); close(ioDone) }()
 
 	grace, waitDelay := time.Duration(cfg.GraceNs), time.Duration(cfg.WaitDelayNs)
@@ -329,13 +326,13 @@ func runLinuxWatchdogAndExit() {
 		case <-gCh:
 			wdT.Stop()
 			killed = true
-			_ = syscall.Kill(-pgid, syscall.SIGTERM)
+			sendTerm(pgid)
 			waitPGGrace(pgid, time.Now().Add(grace), pdCh)
 		case <-wdT.C:
 			wdHit = true
 		}
 		if !killed && !errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH) {
-			_ = syscall.Kill(-pgid, syscall.SIGTERM)
+			sendTerm(pgid)
 			waitPGGrace(pgid, time.Now().Add(grace), pdCh)
 		}
 	case <-pdCh:
@@ -345,7 +342,7 @@ func runLinuxWatchdogAndExit() {
 	case <-gCh:
 		killed = true
 		graceDL := time.Now().Add(grace)
-		_ = syscall.Kill(-pgid, syscall.SIGTERM)
+		sendTerm(pgid)
 		timer := time.NewTimer(grace)
 		select {
 		case <-waitCh:
@@ -360,6 +357,7 @@ func runLinuxWatchdogAndExit() {
 			<-waitCh
 		}
 	}
+	myPID, myPGRP := os.Getpid(), syscall.Getpgrp()
 	for {
 		pgAlive := !errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH)
 		if pgAlive {
@@ -369,17 +367,20 @@ func runLinuxWatchdogAndExit() {
 		if !pgAlive && noMore {
 			break
 		}
+		if !noMore {
+			killAdoptedChildren(myPID, myPGRP)
+		}
 		if !reaped {
 			time.Sleep(15 * time.Millisecond)
 		}
 	}
 	if killed || wdHit {
 		now := time.Now()
-		_ = tOutR.SetReadDeadline(now)
-		_ = tErrR.SetReadDeadline(now)
+		_ = oR.SetReadDeadline(now)
+		_ = eR.SetReadDeadline(now)
 	}
 	<-ioDone
-	closeFiles(tOutR, tErrR)
+	closeFiles(oR, eR)
 
 	mu.Lock()
 	isPD := pd
@@ -400,6 +401,32 @@ func runLinuxWatchdogAndExit() {
 		ioMu.Unlock()
 	}
 	finish(wdResult{ExitCode: exitCode, WaitDelay: wdHit, Killed: killed, IOErr: ioErrStr})
+}
+
+func killAdoptedChildren(myPID, myPGRP int) {
+	ents, err := os.ReadDir("/proc")
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		pid, err := strconv.Atoi(e.Name())
+		if err != nil || pid <= 0 || pid == myPID {
+			continue
+		}
+		b, err := os.ReadFile("/proc/" + e.Name() + "/stat")
+		i := bytes.LastIndexByte(b, ')')
+		if err != nil || i < 0 {
+			continue
+		}
+		if fs := strings.Fields(string(b[i+1:])); len(fs) >= 3 {
+			if pp, _ := strconv.Atoi(fs[1]); pp == myPID {
+				if pg, _ := strconv.Atoi(fs[2]); pg > 0 && pg != myPGRP {
+					_ = syscall.Kill(-pg, syscall.SIGKILL)
+				}
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	}
 }
 
 func reapAdoptedOnce() (reapedAny, noMore bool) {
@@ -542,17 +569,17 @@ type bundleHandle struct{ dirFD int }
 func openBundleHandle(artRoot, digest string) (*bundleHandle, error) {
 	artFD, err := openDirNoFollow(-1, artRoot)
 	if err != nil {
-		return nil, fmt.Errorf("artifact root invalid: %w", err)
+		return nil, fmt.Errorf("artifact root: %w", err)
 	}
 	defer syscall.Close(artFD)
 	shaFD, err := openDirNoFollow(artFD, "sha256")
 	if err != nil {
-		return nil, fmt.Errorf("artifact sha256 dir invalid: %w", err)
+		return nil, fmt.Errorf("artifact sha256: %w", err)
 	}
 	defer syscall.Close(shaFD)
 	bFD, err := openDirNoFollow(shaFD, digest)
 	if err != nil {
-		return nil, fmt.Errorf("bundle dir invalid: %w", err)
+		return nil, fmt.Errorf("bundle dir: %w", err)
 	}
 	return &bundleHandle{dirFD: bFD}, nil
 }
