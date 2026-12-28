@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { ReadPool, isSqliteBusyError } from "./read_pool.ts";
-import { initSchema } from "./schema.ts";
+import { assertSupportedSchemaVersion, initSchema } from "./schema.ts";
 
 export type WalSyncMode = "normal" | "full";
 export type SyncWriteResult<T> = T extends PromiseLike<unknown> ? never : T;
@@ -166,6 +166,10 @@ export class WalEngine {
     this.#writer = writer;
 
     try {
+      // Sec 5.9: Preflight user_version BEFORE modifying journal_mode/synchronous.
+      if (shouldInitSchema) {
+        assertSupportedSchemaVersion(writer);
+      }
       const modeRow = writer
         .prepare("PRAGMA journal_mode = WAL;")
         .get() as { journal_mode?: unknown } | undefined;
@@ -457,11 +461,15 @@ export class WalEngine {
     }
   }
 
+  #makeTypedError(code: string, message: string, cause?: unknown): Error {
+    const err = new Error(message, cause !== undefined ? { cause } : undefined) as Error & { code: string };
+    err.code = code;
+    return err;
+  }
+
   #poisonWriter(reason: unknown): Error {
-    const err =
-      reason instanceof Error
-        ? reason
-        : new Error(`WalEngine writer poisoned: ${String(reason)}`);
+    const msg = reason instanceof Error ? reason.message : String(reason);
+    const err = this.#makeTypedError("UNAVAILABLE", `WalEngine writer poisoned: ${msg}`, reason);
     this.#poisoned = true;
     this.#poisonError = err;
     this.#clearScheduledTimers();
@@ -558,7 +566,8 @@ export class WalEngine {
           } catch {
             // Ignore rejection handler attachment errors on foreign thenables.
           }
-          throw new Error(
+          throw this.#makeTypedError(
+            "INTERNAL_ERROR",
             "WalEngine.enqueueWrite callback must be synchronous (returned a Promise/thenable)",
           );
         }

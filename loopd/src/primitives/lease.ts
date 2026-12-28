@@ -1,8 +1,12 @@
 import type { DatabaseSync } from "node:sqlite";
 
-import { LoopdError, optionalNonNegativeInt, requireNonEmptyString, requirePositiveInt } from "./errors.ts";
+import { assertPersistedOwnership, resolveBoundPrincipal } from "./auth.ts";
+import { LoopdError, optionalNonNegativeInt, optionalString, requireNonEmptyString, requirePositiveInt } from "./errors.ts";
 import { parseStoredWaitSpec, reclaimExpiredTaskLease } from "./tx_helpers.ts";
-import { appendLedgerEvent, prepareCached, type Clock, type LeaseRecord, type StorageBackend } from "./types.ts";
+import {
+  TRUSTED_LOCAL_CTX, appendLedgerEvent, prepareCached,
+  type Clock, type LeaseRecord, type RpcExecContext, type StorageBackend,
+} from "./types.ts";
 
 interface LeaseRow {
   resource_key: string; owner: string | null; fencing_token: number;
@@ -34,13 +38,14 @@ function timerOnlyResumeAt(waitSpecJson: string | null, cutoff: number): number 
 
 export function createLeaseHandlers(storage: StorageBackend, clock: Clock) {
   return {
-    "lease.acquire": async (params: Record<string, unknown>): Promise<{ lease: LeaseRecord }> => {
+    "lease.acquire": async (params: Record<string, unknown>, ctx: RpcExecContext = TRUSTED_LOCAL_CTX): Promise<{ lease: LeaseRecord }> => {
       const resourceKey = requireNonEmptyString(params.resource_key, "resource_key");
-      const owner = requireNonEmptyString(params.owner, "owner");
+      const owner = resolveBoundPrincipal(ctx, optionalString(params.owner, "owner"), "owner", true)!;
       const ttlMs = requirePositiveInt(params.ttl_ms, "ttl_ms");
-      const backoffMs = optionalNonNegativeInt(params.backoff_ms, "backoff_ms") ?? 0;
+      const backoffMs = optionalNonNegativeInt(params.backoff_ms, "backoff_ms") ?? 5_000;
 
       const lease = await storage.enqueueWrite((db) => {
+        ctx.verifyInTx?.(db);
         const now = clock();
         const existing = loadLease(db, resourceKey);
         if (existing && existing.owner !== null && existing.expires_at_ms > now) {
@@ -50,7 +55,6 @@ export function createLeaseHandlers(storage: StorageBackend, clock: Clock) {
           });
         }
 
-        // Unify expired lease reclamation with lease.sweep_expired before issuing the next generation.
         if (existing && existing.owner !== null && existing.expires_at_ms <= now) {
           reclaimExpiredTaskLease(db, existing, now, backoffMs);
         }
@@ -64,28 +68,39 @@ export function createLeaseHandlers(storage: StorageBackend, clock: Clock) {
       return { lease };
     },
 
-    "lease.renew": async (params: Record<string, unknown>): Promise<{ lease: LeaseRecord }> => {
+    "lease.renew": async (params: Record<string, unknown>, ctx: RpcExecContext = TRUSTED_LOCAL_CTX): Promise<{ lease: LeaseRecord }> => {
       const resourceKey = requireNonEmptyString(params.resource_key, "resource_key");
-      const owner = requireNonEmptyString(params.owner, "owner");
+      const owner = resolveBoundPrincipal(ctx, optionalString(params.owner, "owner"), "owner", true)!;
       const fencingToken = requirePositiveInt(params.fencing_token, "fencing_token");
       const ttlMs = requirePositiveInt(params.ttl_ms, "ttl_ms");
 
       const lease = await storage.enqueueWrite((db) => {
+        ctx.verifyInTx?.(db);
         const now = clock();
         const existing = loadLease(db, resourceKey);
         if (!existing) throw new LoopdError("NOT_FOUND", `Lease not found for ${resourceKey}`, { resource_key: resourceKey });
         if (existing.owner === null || existing.expires_at_ms <= now) {
-          throw new LoopdError("LEASE_EXPIRED", `Lease for ${resourceKey} has expired or been released`, {
-            resource_key: resourceKey, expires_at_ms: existing.expires_at_ms, now_ms: now,
+          throw new LoopdError("LEASE_EXPIRED", "LEASE_NOT_CURRENT", {
+            reason: "LEASE_NOT_CURRENT", resource_key: resourceKey, expires_at_ms: existing.expires_at_ms, now_ms: now,
           });
         }
-        if (existing.owner !== owner || existing.fencing_token !== fencingToken) {
-          throw new LoopdError("CONFLICT", `Lease renew rejected: owner or fencing_token mismatch for ${resourceKey}`, {
+        if (existing.owner !== owner) {
+          assertPersistedOwnership(ctx, existing.owner, resourceKey);
+          throw new LoopdError("CONFLICT", `Lease renew rejected: owner mismatch for ${resourceKey}`, {
+            resource_key: resourceKey, expected_owner: owner, expected_fencing_token: fencingToken, actual_fencing_token: existing.fencing_token,
+          });
+        }
+        if (existing.fencing_token !== fencingToken) {
+          if (fencingToken < existing.fencing_token) {
+            throw new LoopdError("LEASE_EXPIRED", "LEASE_NOT_CURRENT", {
+              reason: "LEASE_NOT_CURRENT", resource_key: resourceKey, expected_fencing_token: fencingToken, actual_fencing_token: existing.fencing_token,
+            });
+          }
+          throw new LoopdError("CONFLICT", `Lease renew rejected: fencing_token mismatch for ${resourceKey}`, {
             resource_key: resourceKey, expected_owner: owner, expected_fencing_token: fencingToken, actual_fencing_token: existing.fencing_token,
           });
         }
 
-        // In-place renewal preserves single row & fencing_token (zero lease leak: INV-9).
         const expiresAt = now + ttlMs;
         db.prepare("UPDATE leases SET expires_at_ms = ?, updated_at_ms = ? WHERE resource_key = ? AND owner = ? AND fencing_token = ?")
           .run(expiresAt, now, resourceKey, owner, fencingToken);
@@ -94,22 +109,46 @@ export function createLeaseHandlers(storage: StorageBackend, clock: Clock) {
       return { lease };
     },
 
-    "lease.release": async (params: Record<string, unknown>): Promise<{ released: true; resource_key: string; fencing_token: number }> => {
+    "lease.release": async (params: Record<string, unknown>, ctx: RpcExecContext = TRUSTED_LOCAL_CTX): Promise<{ released: true; resource_key: string; fencing_token: number }> => {
       const resourceKey = requireNonEmptyString(params.resource_key, "resource_key");
-      const owner = requireNonEmptyString(params.owner, "owner");
+      const owner = resolveBoundPrincipal(ctx, optionalString(params.owner, "owner"), "owner", true)!;
       const fencingToken = requirePositiveInt(params.fencing_token, "fencing_token");
 
       return storage.enqueueWrite((db) => {
+        ctx.verifyInTx?.(db);
         const now = clock();
         const existing = loadLease(db, resourceKey);
         if (!existing) throw new LoopdError("NOT_FOUND", `Lease not found for ${resourceKey}`, { resource_key: resourceKey });
-        if (existing.owner === null) {
-          throw new LoopdError("LEASE_EXPIRED", `Lease for ${resourceKey} already released or expired`, { resource_key: resourceKey });
+        if (existing.owner === null || existing.expires_at_ms <= now) {
+          throw new LoopdError("LEASE_EXPIRED", "LEASE_NOT_CURRENT", { reason: "LEASE_NOT_CURRENT", resource_key: resourceKey });
         }
-        if (existing.owner !== owner || existing.fencing_token !== fencingToken) {
-          throw new LoopdError("CONFLICT", `Lease release rejected: owner or fencing_token mismatch for ${resourceKey}`, {
+        if (existing.owner !== owner) {
+          assertPersistedOwnership(ctx, existing.owner, resourceKey);
+          throw new LoopdError("CONFLICT", `Lease release rejected: owner mismatch for ${resourceKey}`, {
             resource_key: resourceKey, expected_owner: owner, expected_fencing_token: fencingToken, actual_fencing_token: existing.fencing_token,
           });
+        }
+        if (existing.fencing_token !== fencingToken) {
+          if (fencingToken < existing.fencing_token) {
+            throw new LoopdError("LEASE_EXPIRED", "LEASE_NOT_CURRENT", {
+              reason: "LEASE_NOT_CURRENT", resource_key: resourceKey, expected_fencing_token: fencingToken, actual_fencing_token: existing.fencing_token,
+            });
+          }
+          throw new LoopdError("CONFLICT", `Lease release rejected: fencing_token mismatch for ${resourceKey}`, {
+            resource_key: resourceKey, expected_owner: owner, expected_fencing_token: fencingToken, actual_fencing_token: existing.fencing_token,
+          });
+        }
+
+        if (resourceKey.startsWith("task:") && resourceKey.length > 5) {
+          const taskId = resourceKey.slice(5);
+          const taskRow = db
+            .prepare("SELECT status, owner, lease_fencing_token FROM tasks WHERE id = ?")
+            .get(taskId) as { status: string; owner: string | null; lease_fencing_token: number | null } | undefined;
+          if (taskRow && taskRow.status === "claimed" && taskRow.owner === owner && taskRow.lease_fencing_token === fencingToken) {
+            throw new LoopdError("CONFLICT", "CLAIM_ACTIVE", {
+              reason: "CLAIM_ACTIVE", resource_key: resourceKey, task_id: taskId,
+            });
+          }
         }
 
         db.prepare("UPDATE leases SET owner = NULL, expires_at_ms = 0, updated_at_ms = ? WHERE resource_key = ? AND owner = ? AND fencing_token = ?")
@@ -117,21 +156,19 @@ export function createLeaseHandlers(storage: StorageBackend, clock: Clock) {
         if (resourceKey.startsWith("task:") && resourceKey.length > 5) {
           const taskId = resourceKey.slice(5);
           db.prepare(
-            "UPDATE tasks SET owner = NULL, lease_fencing_token = NULL, updated_at_ms = ? WHERE id = ? AND status IN ('failed', 'superseded') AND lease_fencing_token = ?",
-          ).run(now, taskId, fencingToken);
-          db.prepare(
-            "UPDATE tasks SET lease_fencing_token = NULL, updated_at_ms = ? WHERE id = ? AND status = 'completed' AND lease_fencing_token = ?",
+            "UPDATE tasks SET last_owner = COALESCE(last_owner, owner), owner = NULL, lease_fencing_token = NULL, updated_at_ms = ? WHERE id = ? AND status IN ('failed', 'superseded', 'completed') AND lease_fencing_token = ?",
           ).run(now, taskId, fencingToken);
         }
         return { released: true, resource_key: resourceKey, fencing_token: fencingToken };
       });
     },
 
-    "lease.sweep_expired": async (params: Record<string, unknown>): Promise<SweepExpiredResult> => {
+    "lease.sweep_expired": async (params: Record<string, unknown>, ctx: RpcExecContext = TRUSTED_LOCAL_CTX): Promise<SweepExpiredResult> => {
       const explicitNow = optionalNonNegativeInt(params.now_ms, "now_ms");
       const baseBackoff = optionalNonNegativeInt(params.backoff_ms, "backoff_ms") ?? 5_000;
 
       return storage.enqueueWrite((db) => {
+        ctx.verifyInTx?.(db);
         const cutoff = explicitNow ?? clock();
         const expired = db
           .prepare("SELECT resource_key, owner, fencing_token FROM leases WHERE owner IS NOT NULL AND expires_at_ms <= ? ORDER BY resource_key ASC")

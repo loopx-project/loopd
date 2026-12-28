@@ -191,7 +191,7 @@ test("goal.{create,get,list,transition}: state machine, expected_version CAS, an
 test("task.{add,get,list,claim,complete,fail,supersede}: DAG cycles, dep readiness, CAS, and lease fencing", async () => {
   const { router, db, advanceClock } = createTestEnv(50_000);
   try {
-    await router.dispatch("goal.create", { id: "g1", title: "DAG Goal" });
+    await router.dispatch("goal.create", { id: "g1", title: "DAG Goal", status: "active" });
 
     // Self-dependency cycle rejected immediately
     await expectLoopdError(
@@ -245,10 +245,13 @@ test("task.{add,get,list,claim,complete,fail,supersede}: DAG cycles, dep readine
     advanceClock(6_000);
     await expectLoopdError(router.dispatch("task.complete", { id: "A", owner: "agent-1", fencing_token: 1 }), "LEASE_EXPIRED");
 
-    const l2 = (await router.dispatch("lease.acquire", { resource_key: "task:A", owner: "agent-2", ttl_ms: 5_000 })) as {
+    const l2 = (await router.dispatch("lease.acquire", { resource_key: "task:A", owner: "agent-2", ttl_ms: 10_000 })) as {
       lease: { fencing_token: number };
     };
     assert.equal(l2.lease.fencing_token, 2);
+    // Reclaim during expired lease.acquire applies standard 5_000ms retry backoff before takeover claim.
+    await expectLoopdError(router.dispatch("task.claim", { id: "A", owner: "agent-2", fencing_token: 2 }), "CONFLICT");
+    advanceClock(5_000);
 
     const takeoverA = (await router.dispatch("task.claim", { id: "A", owner: "agent-2", fencing_token: 2 })) as {
       task: { owner: string; lease_fencing_token: number; version: number };
@@ -416,7 +419,7 @@ test("lease.{acquire,renew,release,sweep_expired}: mutual exclusion, monotonic t
 test("turn.{begin,record_event,settle,recover,ledger}: idempotent CAS, key-permutation invariance, and safe recovery", async () => {
   const { router, db, advanceClock } = createTestEnv(200_000);
   try {
-    await router.dispatch("goal.create", { id: "g1", title: "Turn Goal" });
+    await router.dispatch("goal.create", { id: "g1", title: "Turn Goal", status: "active" });
     await router.dispatch("task.add", { id: "t1", goal_id: "g1", title: "Work" });
 
     const b1 = (await router.dispatch("turn.begin", { id: "turn-1", goal_id: "g1", task_id: "t1", agent_id: "a1" })) as {

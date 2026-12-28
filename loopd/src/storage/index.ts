@@ -8,6 +8,7 @@ export {
   SCHEMA_DDL,
   SCHEMA_TABLES,
   SCHEMA_VERSION,
+  assertSupportedSchemaVersion,
   initSchema,
   migrateSchema,
   type SchemaTableName,

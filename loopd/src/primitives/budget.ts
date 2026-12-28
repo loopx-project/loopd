@@ -1,15 +1,16 @@
 import type { DatabaseSync } from "node:sqlite";
 
+import { assertPersistedOwnership } from "./auth.ts";
 import {
-  LoopdError, optionalBoolean, optionalObject, optionalString,
-  requireNonEmptyString, requireNonNegativeInt,
+  LoopdError, optionalBoolean, optionalNonNegativeInt, optionalObject, optionalPositiveInt,
+  optionalString, requireNonEmptyString, requireNonNegativeInt,
 } from "./errors.ts";
-import { releaseTurnReservations } from "./tx_helpers.ts";
+import { assertFreshLedger, releaseTurnReservations } from "./tx_helpers.ts";
 import {
-  appendLedgerEvent, canonicalJson, checkIdempotencyReceipt, prepareCached, requireGoalExists,
-  sha256Hex, storeIdempotencyReceipt,
+  TRUSTED_LOCAL_CTX, appendLedgerEvent, canonicalJson, checkIdempotencyReceipt, prepareCached,
+  receiptBindingFromCtx, requireGoalExists, sha256Hex, storeIdempotencyReceipt,
   type BudgetEntryRecord, type BudgetReservationRecord, type BudgetReservationStatus,
-  type BudgetStatusRecord, type Clock, type StorageBackend,
+  type BudgetStatusRecord, type Clock, type RpcExecContext, type StorageBackend,
 } from "./types.ts";
 
 interface BudgetRow {
@@ -81,13 +82,20 @@ function assertWithinBudget(row: BudgetRow, effectiveReserved: number, units: nu
   );
 }
 
+function assertTurnOwnershipIfEnforced(db: DatabaseSync, ctx: RpcExecContext, turnId: string | null): void {
+  if (ctx.authMode !== "enforce" || turnId === null) return;
+  const tRow = prepareCached(db, "SELECT agent_id FROM turns WHERE id = ?").get(turnId) as { agent_id: string } | undefined;
+  assertPersistedOwnership(ctx, tRow?.agent_id ?? null, `turn:${turnId}`);
+}
+
 export function createBudgetHandlers(storage: StorageBackend, clock: Clock) {
   return {
-    "budget.configure": async (params: Record<string, unknown>): Promise<{ budget: BudgetStatusRecord }> => {
+    "budget.configure": async (params: Record<string, unknown>, ctx: RpcExecContext = TRUSTED_LOCAL_CTX): Promise<{ budget: BudgetStatusRecord }> => {
       const goalId = requireNonEmptyString(params.goal_id, "goal_id");
       const limitUnits = requireNonNegativeInt(params.limit_units, "limit_units");
 
       const budget = await storage.enqueueWrite((db) => {
+        ctx.verifyInTx?.(db);
         requireGoalExists(db, goalId);
         const now = clock();
         const existing = db.prepare(SELECT_BUDGET_SQL).get(goalId) as BudgetRow | undefined;
@@ -117,7 +125,7 @@ export function createBudgetHandlers(storage: StorageBackend, clock: Clock) {
       return { budget };
     },
 
-    "budget.admit": (params: Record<string, unknown>): BudgetAdmitResult | Promise<BudgetAdmitReserveResult> => {
+    "budget.admit": (params: Record<string, unknown>, ctx: RpcExecContext = TRUSTED_LOCAL_CTX): BudgetAdmitResult | Promise<BudgetAdmitReserveResult> => {
       const goalId = requireNonEmptyString(params.goal_id, "goal_id");
       const units = requireNonNegativeInt(params.units, "units");
       const reserve = optionalBoolean(params.reserve, "reserve", false);
@@ -132,39 +140,61 @@ export function createBudgetHandlers(storage: StorageBackend, clock: Clock) {
 
       const effectId = requireNonEmptyString(params.effect_id, "effect_id");
       const turnId = optionalString(params.turn_id, "turn_id");
+      const fencingToken = optionalPositiveInt(params.fencing_token ?? params.lease_fencing_token, "fencing_token");
+      const ifLedgerSeq = optionalNonNegativeInt(params.if_ledger_seq, "if_ledger_seq");
       const requestDigest = sha256Hex(canonicalJson({ op: "budget.admit", goal_id: goalId, turn_id: turnId, units, reserve: true }));
+      const binding = receiptBindingFromCtx("budget.admit", ctx);
 
       return storage.enqueueWrite((db) => {
-        const replayed = checkIdempotencyReceipt<BudgetAdmitReserveResult>(db, effectId, requestDigest);
+        ctx.verifyInTx?.(db);
+        // Sec 5.6 strict order: 1) receipt lookup, 2) turn exists, 3) goal matches, 4) turn running, 5) ownership & fence, 6) ledger & budget cap, 7) mutate.
+        const replayed = checkIdempotencyReceipt<BudgetAdmitReserveResult>(db, effectId, requestDigest, binding);
         if (replayed) return replayed;
 
+        const now = clock();
         if (turnId !== null) {
           const turnRow = prepareCached(
             db,
-            "SELECT id, goal_id, status, settled_at_ms FROM turns WHERE id = ?",
-          ).get(turnId) as { id: string; goal_id: string; status: string; settled_at_ms: number | null } | undefined;
-          if (turnRow) {
-            if (turnRow.goal_id !== goalId) {
-              throw new LoopdError(
-                "INVALID_ARGUMENT",
-                `turn_id ${turnId} belongs to goal ${turnRow.goal_id}, not ${goalId}`,
-                { turn_id: turnId, goal_id: goalId, turn_goal_id: turnRow.goal_id },
-              );
+            "SELECT id, goal_id, task_id, agent_id, status, settled_at_ms FROM turns WHERE id = ?",
+          ).get(turnId) as
+            | { id: string; goal_id: string; task_id: string | null; agent_id: string; status: string; settled_at_ms: number | null }
+            | undefined;
+          if (!turnRow) {
+            throw new LoopdError("CONFLICT", "TURN_NOT_FOUND", { reason: "TURN_NOT_FOUND", turn_id: turnId });
+          }
+          if (turnRow.goal_id !== goalId) {
+            throw new LoopdError("CONFLICT", "TURN_GOAL_MISMATCH", {
+              reason: "TURN_GOAL_MISMATCH", turn_id: turnId, goal_id: goalId, turn_goal_id: turnRow.goal_id,
+            });
+          }
+          if (turnRow.settled_at_ms !== null || (turnRow.status !== "running" && turnRow.status !== "active")) {
+            throw new LoopdError("CONFLICT", "TURN_NOT_RUNNING", {
+              reason: "TURN_NOT_RUNNING", turn_id: turnId, status: turnRow.status,
+            });
+          }
+          assertPersistedOwnership(ctx, turnRow.agent_id, `turn:${turnId}`);
+          if (fencingToken !== undefined && turnRow.task_id !== null) {
+            const taskRow = prepareCached(db, "SELECT lease_fencing_token FROM tasks WHERE id = ?").get(turnRow.task_id) as
+              | { lease_fencing_token: number | null } | undefined;
+            if (!taskRow || taskRow.lease_fencing_token !== fencingToken) {
+              throw new LoopdError("LEASE_EXPIRED", "LEASE_NOT_CURRENT", {
+                reason: "LEASE_NOT_CURRENT", turn_id: turnId, task_id: turnRow.task_id, fencing_token: fencingToken,
+              });
             }
-            if (turnRow.settled_at_ms !== null || (turnRow.status !== "running" && turnRow.status !== "active")) {
-              throw new LoopdError(
-                "CONFLICT",
-                `Cannot reserve budget for settled or non-running turn ${turnId} (status=${turnRow.status})`,
-                { turn_id: turnId, goal_id: goalId, status: turnRow.status },
-              );
+            const leaseRow = prepareCached(db, "SELECT owner, fencing_token, expires_at_ms FROM leases WHERE resource_key = ?")
+              .get(`task:${turnRow.task_id}`) as { owner: string | null; fencing_token: number; expires_at_ms: number } | undefined;
+            if (leaseRow && (leaseRow.owner === null || leaseRow.expires_at_ms <= now || leaseRow.fencing_token !== fencingToken)) {
+              throw new LoopdError("LEASE_EXPIRED", "LEASE_NOT_CURRENT", {
+                reason: "LEASE_NOT_CURRENT", turn_id: turnId, task_id: turnRow.task_id, fencing_token: fencingToken,
+              });
             }
           }
         }
 
+        assertFreshLedger(db, goalId, ifLedgerSeq);
         const budgetRow = loadBudgetOrThrow(db, goalId);
         assertWithinBudget(budgetRow, budgetRow.reserved_units, units);
 
-        const now = clock();
         const nextReserved = budgetRow.reserved_units + units;
         prepareCached(db, "INSERT INTO budget_reservations (effect_id, goal_id, turn_id, units, status, request_digest, created_at_ms, resolved_at_ms) VALUES (?, ?, ?, ?, 'active', ?, ?, NULL)")
           .run(effectId, goalId, turnId, units, requestDigest, now);
@@ -188,12 +218,12 @@ export function createBudgetHandlers(storage: StorageBackend, clock: Clock) {
           admitted: true, reserved: true, requested_units: units, remaining_units: budget.remaining_units,
           reservation, budget, effect_id: effectId, request_digest: requestDigest, replayed: false,
         };
-        storeIdempotencyReceipt(db, effectId, requestDigest, response, now);
+        storeIdempotencyReceipt(db, effectId, requestDigest, response, now, binding);
         return response;
       });
     },
 
-    "budget.spend": async (params: Record<string, unknown>): Promise<BudgetSpendResult> => {
+    "budget.spend": async (params: Record<string, unknown>, ctx: RpcExecContext = TRUSTED_LOCAL_CTX): Promise<BudgetSpendResult> => {
       const effectId = requireNonEmptyString(params.effect_id, "effect_id");
       const goalId = requireNonEmptyString(params.goal_id, "goal_id");
       const units = requireNonNegativeInt(params.units, "units");
@@ -218,19 +248,23 @@ export function createBudgetHandlers(storage: StorageBackend, clock: Clock) {
       if (meta !== undefined) digestInput.meta = meta;
       if (reservationEffectId !== null) digestInput.reservation_effect_id = reservationEffectId;
       const requestDigest = sha256Hex(canonicalJson(digestInput));
+      const binding = receiptBindingFromCtx("budget.spend", ctx);
 
       return storage.enqueueWrite((db) => {
-        const replayed = checkIdempotencyReceipt<BudgetSpendResult>(db, effectId, requestDigest);
+        ctx.verifyInTx?.(db);
+        const replayed = checkIdempotencyReceipt<BudgetSpendResult>(db, effectId, requestDigest, binding);
         if (replayed) return replayed;
 
+        assertTurnOwnershipIfEnforced(db, ctx, turnId);
         const budgetRow = loadBudgetOrThrow(db, goalId);
         let resUnits = 0;
         let settleMode: "none" | "by_effect" | "by_turn" = "none";
 
         if (reservationEffectId !== null) {
-          const resRow = prepareCached(db, "SELECT effect_id, goal_id, units, status FROM budget_reservations WHERE effect_id = ?")
-            .get(reservationEffectId) as { effect_id: string; goal_id: string; units: number; status: BudgetReservationStatus } | undefined;
+          const resRow = prepareCached(db, "SELECT effect_id, goal_id, turn_id, units, status FROM budget_reservations WHERE effect_id = ?")
+            .get(reservationEffectId) as { effect_id: string; goal_id: string; turn_id: string | null; units: number; status: BudgetReservationStatus } | undefined;
           if (!resRow) throw new LoopdError("NOT_FOUND", `Budget reservation not found: ${reservationEffectId}`, { reservation_effect_id: reservationEffectId });
+          assertTurnOwnershipIfEnforced(db, ctx, resRow.turn_id);
           if (resRow.goal_id !== goalId || resRow.status !== "active") {
             throw new LoopdError("CONFLICT", `Budget reservation ${reservationEffectId} cannot be settled for goal ${goalId} (status=${resRow.status})`, {
               reservation_effect_id: reservationEffectId, goal_id: goalId, reservation_goal_id: resRow.goal_id, status: resRow.status,
@@ -280,16 +314,17 @@ export function createBudgetHandlers(storage: StorageBackend, clock: Clock) {
           budget: rowToBudget({ ...budgetRow, spent_units: nextSpent, reserved_units: effectiveReserved, updated_at_ms: now }),
           settled_reserved_units: resUnits, request_digest: requestDigest, replayed: false,
         };
-        storeIdempotencyReceipt(db, effectId, requestDigest, response, now);
+        storeIdempotencyReceipt(db, effectId, requestDigest, response, now, binding);
         return response;
       });
     },
 
-    "budget.void": async (params: Record<string, unknown>): Promise<{ entry: BudgetEntryRecord; budget: BudgetStatusRecord; voided: true }> => {
+    "budget.void": async (params: Record<string, unknown>, ctx: RpcExecContext = TRUSTED_LOCAL_CTX): Promise<{ entry: BudgetEntryRecord; budget: BudgetStatusRecord; voided: true }> => {
       const effectId = requireNonEmptyString(params.effect_id, "effect_id");
       const reason = optionalString(params.reason, "reason");
 
       return storage.enqueueWrite((db) => {
+        ctx.verifyInTx?.(db);
         const entryRow = db
           .prepare("SELECT effect_id, goal_id, turn_id, todo_id, replan_id, effect_ref, units, kind, request_digest, voided, created_at_ms FROM budget_entries WHERE effect_id = ?")
           .get(effectId) as BudgetEntryRow | undefined;
@@ -317,7 +352,7 @@ export function createBudgetHandlers(storage: StorageBackend, clock: Clock) {
       return { budget: storage.read((db) => rowToBudget(loadBudgetOrThrow(db, goalId))) };
     },
 
-    "budget.release": async (params: Record<string, unknown>): Promise<BudgetReleaseResult> => {
+    "budget.release": async (params: Record<string, unknown>, ctx: RpcExecContext = TRUSTED_LOCAL_CTX): Promise<BudgetReleaseResult> => {
       const effectId = optionalString(params.effect_id, "effect_id");
       const turnId = optionalString(params.turn_id, "turn_id");
       const reason = optionalString(params.reason, "reason") ?? "manual_release";
@@ -326,12 +361,14 @@ export function createBudgetHandlers(storage: StorageBackend, clock: Clock) {
       }
 
       return storage.enqueueWrite((db) => {
+        ctx.verifyInTx?.(db);
         const now = clock();
         if (effectId !== null) {
           const row = db
             .prepare("SELECT effect_id, goal_id, turn_id, units, status, request_digest, created_at_ms, resolved_at_ms FROM budget_reservations WHERE effect_id = ?")
             .get(effectId) as BudgetReservationRow | undefined;
           if (!row) throw new LoopdError("NOT_FOUND", `Budget reservation not found: ${effectId}`, { effect_id: effectId });
+          assertTurnOwnershipIfEnforced(db, ctx, row.turn_id);
           if (turnId !== null && row.turn_id !== turnId) {
             throw new LoopdError("CONFLICT", `Budget reservation ${effectId} does not belong to turn ${turnId}`, { effect_id: effectId, turn_id: turnId });
           }
@@ -350,6 +387,7 @@ export function createBudgetHandlers(storage: StorageBackend, clock: Clock) {
           return { released_count: 1, released_units: row.units, budget: rowToBudget({ ...budgetRow, reserved_units: nextReserved, updated_at_ms: now }) };
         }
 
+        assertTurnOwnershipIfEnforced(db, ctx, turnId);
         const goalRow =
           (db.prepare("SELECT goal_id FROM budget_reservations WHERE turn_id = ? ORDER BY created_at_ms ASC LIMIT 1").get(turnId!) as { goal_id: string } | undefined) ??
           (db.prepare("SELECT goal_id FROM turns WHERE id = ?").get(turnId!) as { goal_id: string } | undefined);

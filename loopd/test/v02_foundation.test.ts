@@ -140,8 +140,8 @@ function makeMemoryV2Db(): DatabaseSync {
   return db;
 }
 
-test("schema v4: lossless idempotent upgrade from v0.1 DB matches fresh v4 schema", async () => {
-  assert.equal(SCHEMA_VERSION, 4);
+test("schema v5: lossless idempotent upgrade from v0.1 DB matches fresh v5 schema", async () => {
+  assert.equal(SCHEMA_VERSION, 5);
   assert.equal(SCHEMA_TABLES.length, 15);
 
   const dir = makeTempDir();
@@ -580,7 +580,7 @@ test("LedgerWatchHub: zero missed wakeups, MAX(seq) gating, 512 capacity cap, ti
   assert.equal(hub2.activeCount, 0);
 });
 
-test("UdsServer & daemon: health exposes schema_version=4 and onShuttingDown aborts parked watchers immediately", async () => {
+test("UdsServer & daemon: health exposes schema_version=5 and onShuttingDown aborts parked watchers immediately", async () => {
   const dir = makeTempDir();
   const socketPath = path.join(dir, "loopd.sock");
   const dbPath = path.join(dir, "loopd.sqlite");
@@ -601,7 +601,7 @@ test("UdsServer & daemon: health exposes schema_version=4 and onShuttingDown abo
       if (healthResp.ok) {
         const res = healthResp.result as Record<string, unknown>;
         assert.equal(res["protocol_version"], PROTOCOL_VERSION);
-        assert.equal(res["schema_version"], 4);
+        assert.equal(res["schema_version"], 5);
         assert.equal(res["sweep_interval_ms"], 5000);
       }
 

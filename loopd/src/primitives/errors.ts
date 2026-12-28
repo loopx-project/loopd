@@ -1,7 +1,8 @@
 export type LoopdErrorCode =
   | "INVALID_ARGUMENT" | "NOT_FOUND" | "CONFLICT" | "LEASE_EXPIRED"
   | "CYCLE_DETECTED" | "BUDGET_EXCEEDED" | "GATE_FAILED"
-  | "METHOD_NOT_FOUND" | "UNAVAILABLE" | "INTERNAL_ERROR";
+  | "METHOD_NOT_FOUND" | "UNAUTHENTICATED" | "PERMISSION_DENIED"
+  | "UNAVAILABLE" | "INTERNAL_ERROR";
 
 export interface SerializedLoopdError {
   code: LoopdErrorCode;

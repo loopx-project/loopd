@@ -20,7 +20,13 @@ import {
 export type RpcDispatcher = (
   method: string,
   params: Record<string, unknown>,
+  authToken?: string,
 ) => Promise<unknown> | unknown;
+
+export type SystemRpcAuthorizer = (
+  method: "system.stats" | "system.shutdown",
+  authToken?: string,
+) => void;
 
 export interface LatencySnapshot {
   count: number;
@@ -38,7 +44,10 @@ export interface UdsServerOptions {
   pidPath?: string;
   schemaVersion?: number;
   sweepIntervalMs?: number;
+  authMode?: "trusted_local" | "enforce";
+  synchronous?: string;
   dispatch: RpcDispatcher;
+  authorizeSystemRpc?: SystemRpcAuthorizer;
   getStorageStats?: () => Record<string, unknown>;
   onShuttingDown?: () => void;
   onFlush?: () => Promise<void> | void;
@@ -213,12 +222,15 @@ export class UdsServer {
   readonly pidPath: string | undefined;
 
   private readonly dispatch: RpcDispatcher;
+  private readonly authorizeSystemRpc: SystemRpcAuthorizer | undefined;
   private readonly getStorageStats: (() => Record<string, unknown>) | undefined;
   private readonly onShuttingDown: (() => void) | undefined;
   private readonly onFlush: (() => Promise<void> | void) | undefined;
   private readonly onShutdown: (() => Promise<void> | void) | undefined;
   private readonly schemaVersion: number;
   private readonly sweepIntervalMs: number;
+  private readonly authMode: "trusted_local" | "enforce";
+  private readonly synchronous: string;
   private readonly maxLineBytes: number;
   private readonly maxInFlightPerConnection: number;
   private readonly shutdownDrainTimeoutMs: number;
@@ -253,12 +265,15 @@ export class UdsServer {
     this.dbPath = options.dbPath ?? "";
     this.pidPath = options.pidPath ? path.resolve(options.pidPath) : undefined;
     this.dispatch = options.dispatch;
+    this.authorizeSystemRpc = options.authorizeSystemRpc;
     this.getStorageStats = options.getStorageStats;
     this.onShuttingDown = options.onShuttingDown;
     this.onFlush = options.onFlush;
     this.onShutdown = options.onShutdown;
     this.schemaVersion = options.schemaVersion ?? SCHEMA_VERSION;
     this.sweepIntervalMs = options.sweepIntervalMs ?? 0;
+    this.authMode = options.authMode ?? "trusted_local";
+    this.synchronous = options.synchronous ?? "NORMAL";
     this.maxLineBytes = options.maxLineBytes ?? MAX_LINE_BYTES;
     this.maxInFlightPerConnection = options.maxInFlightPerConnection ?? 1024;
     this.shutdownDrainTimeoutMs = options.shutdownDrainTimeoutMs ?? 5000;
@@ -373,6 +388,8 @@ export class UdsServer {
       protocol_version: PROTOCOL_VERSION,
       schema_version: this.schemaVersion,
       sweep_interval_ms: this.sweepIntervalMs,
+      auth_mode: this.authMode,
+      synchronous: this.synchronous,
     };
   }
 
@@ -548,14 +565,28 @@ export class UdsServer {
     let connInFlight = 0;
     let paused = false;
     let clientEnded = false;
+    let needsDrain = false;
 
     const resumeThreshold = Math.max(1, Math.floor(this.maxInFlightPerConnection / 2));
 
     const maybeFinishHalfOpen = (): void => {
-      if (clientEnded && connInFlight === 0 && !socket.destroyed && socket.writable && !socket.writableEnded) {
+      if (clientEnded && connInFlight === 0 && !needsDrain && !socket.destroyed && socket.writable && !socket.writableEnded) {
         socket.end();
       }
     };
+
+    const writeTracked = (response: RpcResponse): void => {
+      if (socket.destroyed || !socket.writable) return;
+      try {
+        const ok = socket.write(encodeMessage(response));
+        if (!ok) needsDrain = true;
+      } catch { /* ignore closing socket errors */ }
+    };
+
+    socket.on("drain", () => {
+      needsDrain = false;
+      maybeFinishHalfOpen();
+    });
 
     const onRequestDone = (): void => {
       connInFlight = Math.max(0, connInFlight - 1);
@@ -570,8 +601,7 @@ export class UdsServer {
       for (const item of items) {
         if (item.kind === "oversized") {
           this.totalErrors += 1;
-          this.writeResponse(
-            socket,
+          writeTracked(
             makeErrorResponse(
               null,
               "INVALID_ARGUMENT",
@@ -585,7 +615,7 @@ export class UdsServer {
         const parsed = parseRpcRequest(item.line);
         if (!parsed.ok) {
           this.totalErrors += 1;
-          this.writeResponse(socket, parsed.response);
+          writeTracked(parsed.response);
           continue;
         }
 
@@ -595,7 +625,7 @@ export class UdsServer {
           socket.pause();
         }
 
-        void this.executeRequest(socket, parsed.request).finally(onRequestDone);
+        void this.executeRequest(socket, parsed.request, writeTracked).finally(onRequestDone);
       }
     };
 
@@ -605,7 +635,8 @@ export class UdsServer {
 
     socket.on("end", () => {
       clientEnded = true;
-      processItems(parser.flush());
+      // Sec 5.8: Never execute an unterminated trailing fragment; discard buffered incomplete bytes.
+      parser.flush();
       maybeFinishHalfOpen();
     });
 
@@ -618,7 +649,11 @@ export class UdsServer {
     });
   }
 
-  private async executeRequest(socket: net.Socket, req: RpcRequest): Promise<void> {
+  private async executeRequest(
+    socket: net.Socket,
+    req: RpcRequest,
+    writeFn: (resp: RpcResponse) => void = (resp) => this.writeResponse(socket, resp),
+  ): Promise<void> {
     const startMs = performance.now();
     const isShutdown = req.method === "system.shutdown";
     this.totalRequests += 1;
@@ -629,6 +664,7 @@ export class UdsServer {
 
     try {
       if (isShutdown) {
+        this.authorizeSystemRpc?.("system.shutdown", req.auth_token);
         await this.handleShutdownRpc(socket, req, startMs);
         return;
       }
@@ -636,10 +672,7 @@ export class UdsServer {
       if (this.shuttingDown) {
         this.totalErrors += 1;
         this.histogram.record(performance.now() - startMs);
-        this.writeResponse(
-          socket,
-          makeErrorResponse(req.id, "UNAVAILABLE", "Daemon is shutting down"),
-        );
+        writeFn(makeErrorResponse(req.id, "UNAVAILABLE", "Daemon is shutting down"));
         return;
       }
 
@@ -647,21 +680,19 @@ export class UdsServer {
       if (req.method === "system.health") {
         result = this.health();
       } else if (req.method === "system.stats") {
+        this.authorizeSystemRpc?.("system.stats", req.auth_token);
         result = this.stats();
       } else {
-        result = await this.dispatch(req.method, req.params);
+        result = await this.dispatch(req.method, req.params, req.auth_token);
       }
 
       this.histogram.record(performance.now() - startMs);
-      this.writeResponse(socket, makeSuccessResponse(req.id, result));
+      writeFn(makeSuccessResponse(req.id, result));
     } catch (err) {
       this.totalErrors += 1;
       const normalized = normalizeRpcError(err);
       this.histogram.record(performance.now() - startMs);
-      this.writeResponse(
-        socket,
-        makeErrorResponse(req.id, normalized.code, normalized.message, normalized.details),
-      );
+      writeFn(makeErrorResponse(req.id, normalized.code, normalized.message, normalized.details));
     } finally {
       if (!isShutdown) {
         this.regularInFlight = Math.max(0, this.regularInFlight - 1);

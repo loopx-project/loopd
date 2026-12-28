@@ -36,8 +36,69 @@ export type TurnStatus =
   | "running" | "active" | "completed" | "settled" | "failed"
   | "canceled" | "aborted" | "handover" | "outcome_unknown";
 
-export type FailureClass = "retryable" | "fatal" | "outcome_unknown";
-export const FAILURE_CLASSES: readonly FailureClass[] = ["retryable", "fatal", "outcome_unknown"] as const;
+export type FailureClass =
+  | "retryable" | "fatal" | "outcome_unknown"
+  | "preserve_failed" | "lease_lost" | "subject_unresolved" | "subject_mismatch"
+  | "artifact_invalid" | "invalid_verdict" | "review_rejected" | "review_exec_failed"
+  | "task_timeout" | "task_wait" | "task_requeue" | "task_fail" | "lease_expired"
+  | "begin_rejected" | "admit_rejected" | "spend_rejected" | "settle_rejected"
+  | "verification_rejected" | "rpc_outcome_unknown";
+export const FAILURE_CLASSES: readonly FailureClass[] = [
+  "retryable", "fatal", "outcome_unknown",
+  "preserve_failed", "lease_lost", "subject_unresolved", "subject_mismatch",
+  "artifact_invalid", "invalid_verdict", "review_rejected", "review_exec_failed",
+  "task_timeout", "task_wait", "task_requeue", "task_fail", "lease_expired",
+  "begin_rejected", "admit_rejected", "spend_rejected", "settle_rejected",
+  "verification_rejected", "rpc_outcome_unknown",
+] as const;
+
+export type AuthMode = "trusted_local" | "enforce";
+export const AUTH_MODES: readonly AuthMode[] = ["trusted_local", "enforce"] as const;
+
+export interface VerifiedIdentity {
+  principal: string;
+  scopes: ReadonlySet<string>;
+  isAdmin: boolean;
+  generation?: number;
+}
+
+export interface RpcExecContext {
+  authMode: AuthMode;
+  identity: VerifiedIdentity | null;
+  verifyInTx?: (db: DatabaseSync) => VerifiedIdentity;
+}
+
+export const TRUSTED_LOCAL_CTX: RpcExecContext = Object.freeze({
+  authMode: "trusted_local",
+  identity: null,
+});
+
+export interface ReceiptBinding {
+  method: string;
+  principal: string | null;
+  authMode: AuthMode;
+}
+
+export interface IntegrationSourceRef {
+  task_id: string;
+  candidate_sha: string;
+}
+
+export interface CandidateManifest {
+  repo_id: string;
+  base_sha: string;
+  candidate_sha: string;
+  artifact_digest: string;
+  verifier_version: string;
+  integration_of?: IntegrationSourceRef[];
+}
+
+export interface DeliveryGatePolicy {
+  scope: "task" | "integration";
+  repo_id: string;
+  expected_base_sha: string;
+  verifier_version?: string;
+}
 
 export type CircuitBreakerAction = "waiting_human" | "paused" | "failed";
 export const CIRCUIT_BREAKER_ACTIONS: readonly CircuitBreakerAction[] = ["waiting_human", "paused", "failed"] as const;
@@ -116,6 +177,7 @@ export interface GoalRecord {
   wait_spec?: WaitSpec | null;
   max_no_progress_turns?: number;
   no_progress_streak?: number;
+  candidate?: CandidateManifest | null;
 }
 
 export interface TaskRecord {
@@ -130,6 +192,9 @@ export interface TaskRecord {
   last_failure_class?: FailureClass | null;
   role?: string;
   tags?: string[];
+  last_owner?: string | null;
+  last_owner_verified?: boolean;
+  candidate?: CandidateManifest | null;
 }
 
 export interface LeaseRecord {
@@ -143,6 +208,7 @@ export interface TurnRecord {
   started_at_ms: number; settled_at_ms: number | null;
   failure_class?: FailureClass | null;
   progress_made?: boolean;
+  worktree_path?: string | null;
 }
 
 export interface LedgerEventRecord {
@@ -186,6 +252,7 @@ export interface VerifierResultRecord {
   effect_id?: string | null;
   subject_sha?: string | null;
   artifact_refs?: string[];
+  candidate?: CandidateManifest | null;
 }
 
 export interface VerifierGateEvaluation {
@@ -201,6 +268,7 @@ export interface VerifierGateEvaluation {
 export interface VerifierEvaluationRecord {
   goal_id: string; passed: boolean; required_total: number; required_passed: number;
   missing_gates: string[]; failed_gates: string[]; stale_gates?: string[]; gates: VerifierGateEvaluation[];
+  candidate?: CandidateManifest | null;
 }
 
 export interface BoardMemberRecord {
@@ -296,25 +364,63 @@ export function requireGoalExists(db: DatabaseSync, goalId: string): void {
   }
 }
 
+export function receiptBindingFromCtx(method: string, ctx?: RpcExecContext): ReceiptBinding {
+  const mode = ctx?.authMode ?? "trusted_local";
+  return { method, principal: mode === "enforce" ? (ctx?.identity?.principal ?? null) : null, authMode: mode };
+}
+
 export function checkIdempotencyReceipt<T extends object>(
-  db: DatabaseSync, effectId: string, requestDigest: string,
+  db: DatabaseSync, effectId: string, requestDigest: string, binding?: ReceiptBinding,
 ): (T & { request_digest: string; replayed: true }) | null {
-  const row = prepareCached(db, "SELECT request_digest, response_json FROM idempotency_receipts WHERE effect_id = ?")
-    .get(effectId) as { request_digest: string; response_json: string } | undefined;
+  const row = prepareCached(db, "SELECT request_digest, response_json, binding_json FROM idempotency_receipts WHERE effect_id = ?")
+    .get(effectId) as { request_digest: string; response_json: string; binding_json: string | null } | undefined;
   if (!row) return null;
+
+  if (binding) {
+    if (binding.authMode === "enforce") {
+      if (!row.binding_json) {
+        throw new LoopdError("PERMISSION_DENIED", "RECEIPT_PRINCIPAL_MISMATCH", {
+          reason: "RECEIPT_PRINCIPAL_MISMATCH", effect_id: effectId,
+        });
+      }
+      const parsed = JSON.parse(row.binding_json) as [unknown, unknown];
+      if (!Array.isArray(parsed) || parsed[1] !== binding.principal) {
+        throw new LoopdError("PERMISSION_DENIED", "RECEIPT_PRINCIPAL_MISMATCH", {
+          reason: "RECEIPT_PRINCIPAL_MISMATCH", effect_id: effectId,
+        });
+      }
+      if (parsed[0] !== binding.method) {
+        throw new LoopdError("CONFLICT", "EFFECT_ID_REUSED", {
+          reason: "EFFECT_ID_REUSED", effect_id: effectId,
+        });
+      }
+    } else if (row.binding_json) {
+      const parsed = JSON.parse(row.binding_json) as [unknown, unknown];
+      if (Array.isArray(parsed) && parsed[0] !== binding.method) {
+        throw new LoopdError("CONFLICT", "EFFECT_ID_REUSED", {
+          reason: "EFFECT_ID_REUSED", effect_id: effectId,
+        });
+      }
+    }
+  }
+
   if (row.request_digest !== requestDigest) {
-    throw new LoopdError("CONFLICT", `Idempotency conflict for effect_id ${effectId}: request digest mismatch`, {
-      effect_id: effectId, expected_digest: row.request_digest, actual_digest: requestDigest,
+    throw new LoopdError("CONFLICT", "EFFECT_ID_REUSED", {
+      reason: "EFFECT_ID_REUSED", effect_id: effectId,
+      expected_digest: row.request_digest, actual_digest: requestDigest,
     });
   }
   return { ...(JSON.parse(row.response_json) as T), request_digest: requestDigest, replayed: true };
 }
 
 export function storeIdempotencyReceipt(
-  db: DatabaseSync, effectId: string, requestDigest: string, response: unknown, nowMs: number,
+  db: DatabaseSync, effectId: string, requestDigest: string, response: unknown, nowMs: number, binding?: ReceiptBinding,
 ): void {
-  prepareCached(db, "INSERT INTO idempotency_receipts (effect_id, request_digest, response_json, created_at_ms) VALUES (?, ?, ?, ?)")
-    .run(effectId, requestDigest, canonicalJson(response), nowMs);
+  const bindingJson = binding ? canonicalJson([binding.method, binding.authMode === "enforce" ? binding.principal : null]) : null;
+  prepareCached(
+    db,
+    "INSERT INTO idempotency_receipts (effect_id, request_digest, response_json, created_at_ms, binding_json) VALUES (?, ?, ?, ?, ?)",
+  ).run(effectId, requestDigest, canonicalJson(response), nowMs, bindingJson);
 }
 
 export function appendLedgerEvent(

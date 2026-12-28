@@ -44,8 +44,8 @@ async function expectLoopdError(promise: Promise<unknown>, expectedCode: string)
 test("turn.watch: instant return, post-COMMIT wakeup, goal/kinds filtering, clamping, timeout, and shutdown UNAVAILABLE", async () => {
   const { wal, router } = await createWalEnv(10_000);
   try {
-    await router.dispatch("goal.create", { id: "g1", title: "Watch Goal 1" });
-    await router.dispatch("goal.create", { id: "g2", title: "Watch Goal 2" });
+    await router.dispatch("goal.create", { id: "g1", title: "Watch Goal 1", status: "active" });
+    await router.dispatch("goal.create", { id: "g2", title: "Watch Goal 2", status: "active" });
 
     // 1. Immediate return when events already exist after_seq=0
     const initial = (await router.dispatch("turn.watch", {
@@ -382,7 +382,7 @@ test("turn.settle: late_outcome non-clobbering, replay, handover, fencing, fresh
 test("budget.admit(reserve:true): concurrent overspend prevention, idempotency, and configure floor", async () => {
   const { wal, router } = await createWalEnv(100_000);
   try {
-    await router.dispatch("goal.create", { id: "g-conc", title: "Concurrent Budget" });
+    await router.dispatch("goal.create", { id: "g-conc", title: "Concurrent Budget", status: "active" });
     await router.dispatch("budget.configure", { goal_id: "g-conc", limit_units: 100 });
 
     // reserve:true without effect_id rejected
@@ -392,6 +392,9 @@ test("budget.admit(reserve:true): concurrent overspend prevention, idempotency, 
     );
 
     // 20 parallel callers each trying to reserve 15 units against limit=100 -> strictly 6 succeed (90 <= 100)!
+    for (let i = 0; i < 20; i++) {
+      await router.dispatch("turn.begin", { id: `turn-conc-${i}`, goal_id: "g-conc", agent_id: `w-${i}` });
+    }
     const contenders = Array.from({ length: 20 }, (_, i) =>
       router.dispatch("budget.admit", {
         goal_id: "g-conc", units: 15, reserve: true, effect_id: `res-conc-${i}`, turn_id: `turn-conc-${i}`,
@@ -462,10 +465,13 @@ test("budget.admit(reserve:true): concurrent overspend prevention, idempotency, 
 test("budget.spend, budget.release, and auto-release on turn.settle(failed): zero double-counting", async () => {
   const { wal, router } = await createWalEnv(200_000);
   try {
-    await router.dispatch("goal.create", { id: "g-b", title: "Spend & Release" });
-    await router.dispatch("goal.create", { id: "g-other", title: "Other Goal" });
+    await router.dispatch("goal.create", { id: "g-b", title: "Spend & Release", status: "active" });
+    await router.dispatch("goal.create", { id: "g-other", title: "Other Goal", status: "active" });
     await router.dispatch("budget.configure", { goal_id: "g-b", limit_units: 100 });
     await router.dispatch("budget.configure", { goal_id: "g-other", limit_units: 100 });
+    for (const [id, gid] of [["turn-1", "g-b"], ["turn-2", "g-b"], ["t-multi", "g-other"], ["t-other", "g-other"], ["t-rel", "g-other"]]) {
+      await router.dispatch("turn.begin", { id, goal_id: gid, agent_id: "a1" });
+    }
 
     // Case 1: actual < reserved (reserve 80, spend 50 -> spent=50, reserved=0, remaining=50)
     await router.dispatch("budget.admit", {

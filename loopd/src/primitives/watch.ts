@@ -162,7 +162,10 @@ export class LedgerWatchHub implements WatchHub {
         const readHead = w.getHeadSeq();
         headSeq = timedOut ? readHead : Math.max(readHead, fallbackHeadSeq);
       } catch (e) {
-        this.#reject(this.#boardWaiters, w, e);
+        const wrapped = e instanceof LoopdError
+          ? e
+          : new LoopdError("UNAVAILABLE", e instanceof Error ? e.message : String(e));
+        this.#reject(this.#boardWaiters, w, wrapped);
         return;
       }
     }

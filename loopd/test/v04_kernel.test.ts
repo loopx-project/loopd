@@ -85,8 +85,8 @@ CREATE TABLE board_members (goal_id TEXT NOT NULL, agent_id TEXT NOT NULL, role 
 CREATE TABLE board_messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, goal_id TEXT NOT NULL, channel TEXT NOT NULL DEFAULT 'main', sender TEXT NOT NULL, mentions_json TEXT NOT NULL DEFAULT '[]', kind TEXT NOT NULL DEFAULT 'update', refs_json TEXT NOT NULL DEFAULT '[]', artifacts_json TEXT NOT NULL DEFAULT '[]', visibility TEXT NOT NULL DEFAULT 'public', body TEXT NOT NULL, effect_id TEXT, created_at_ms INTEGER NOT NULL);
 `;
 
-test("v0.4 schema: lossless v3->v4 migration, 15 tables, 42 primitive RPCs, column parity", async () => {
-  assert.equal(SCHEMA_VERSION, 4);
+test("v0.4 schema: lossless v3->v5 migration, 15 tables, 42 primitive RPCs, column parity", async () => {
+  assert.equal(SCHEMA_VERSION, 5);
   assert.equal(SCHEMA_TABLES.length, 15);
   assert.equal(PRIMITIVE_METHODS.length, 42);
   for (const method of ["verify.list_results", "auth.status", "auth.lease", "auth.revoke"]) {
@@ -159,7 +159,7 @@ test("v0.4 daemon: --sweep-interval-ms parsing, automatic lease reclaim, disable
       assert.equal(health.ok, true);
       if (health.ok) {
         const res = health.result as Record<string, unknown>;
-        assert.equal(res["schema_version"], 4);
+        assert.equal(res["schema_version"], 5);
         assert.equal(res["sweep_interval_ms"], 60);
       }
       await c1.call("goal.create", { id: "g1", title: "AutoSweep", status: "active" });
@@ -373,36 +373,39 @@ test("v0.4 verify: anti-self-review, artifact URI validation, verify.list_result
       "INVALID_ARGUMENT",
     );
 
-    // Anti-self-review on verify.record_result: omitted actor, owner match, whitespace spoof, turn author match ALL rejected!
+    // Anti-self-review on verify.record_result: omitted actor, owner match, whitespace spoof, turn author match ALL rejected with GATE_FAILED!
     const errOmitted = await expectErr(
       router.dispatch("verify.record_result", { gate_id: "g-ind", passed: true, subject_sha: "sha-v1" }),
-      "CONFLICT",
+      "GATE_FAILED",
     );
     assert.ok(errOmitted.message.includes("SELF_REVIEW_FORBIDDEN"));
 
     const errOwner = await expectErr(
       router.dispatch("verify.record_result", { gate_id: "g-ind", passed: true, actor: "builder-1", subject_sha: "sha-v1" }),
-      "CONFLICT",
+      "GATE_FAILED",
     );
     assert.ok(errOwner.message.includes("SELF_REVIEW_FORBIDDEN"));
 
     const errTrimSpoof = await expectErr(
       router.dispatch("verify.record_result", { gate_id: "g-ind", passed: true, actor: "  builder-1  ", subject_sha: "sha-v1" }),
-      "CONFLICT",
+      "GATE_FAILED",
     );
     assert.ok(errTrimSpoof.message.includes("SELF_REVIEW_FORBIDDEN"));
 
     const errTurnAuthor = await expectErr(
       router.dispatch("verify.record_result", { gate_id: "g-ind", passed: true, actor: "turn-author-1", subject_sha: "sha-v1" }),
-      "CONFLICT",
+      "GATE_FAILED",
     );
     assert.ok(errTurnAuthor.message.includes("SELF_REVIEW_FORBIDDEN"));
 
-    // Explicit allow_self_review=true overrides cleanly
-    const selfAllowed = (await router.dispatch("verify.record_result", {
-      gate_id: "g-ind", passed: false, actor: "builder-1", allow_self_review: true, subject_sha: "sha-v0",
-    })) as { result: VerifierResultRecord };
-    assert.equal(selfAllowed.result.subject_sha, "sha-v0");
+    // v0.5 Sec 2.5: allow_self_review=true CANNOT override an explicitly independent gate!
+    const errAllowBypass = await expectErr(
+      router.dispatch("verify.record_result", {
+        gate_id: "g-ind", passed: false, actor: "builder-1", allow_self_review: true, subject_sha: "sha-v0",
+      }),
+      "GATE_FAILED",
+    );
+    assert.ok(errAllowBypass.message.includes("SELF_REVIEW_FORBIDDEN"));
 
     // Independent reviewer succeeds with valid artifact_refs
     advanceClock(100);
@@ -420,7 +423,7 @@ test("v0.4 verify: anti-self-review, artifact URI validation, verify.list_result
       router.dispatch("verify.decide_human", {
         gate_id: "g-human", decision: "approve", actor: "builder-1", effect_id: "eff-self", subject_sha: "sha-v1",
       }),
-      "CONFLICT",
+      "GATE_FAILED",
     );
     assert.ok(errHumanSelf.message.includes("SELF_REVIEW_FORBIDDEN"));
 
@@ -428,7 +431,7 @@ test("v0.4 verify: anti-self-review, artifact URI validation, verify.list_result
       router.dispatch("verify.decide_human", {
         gate_id: "g-human", decision: "approve", actor: "turn-author-1", effect_id: "eff-self-turn", subject_sha: "sha-v1",
       }),
-      "CONFLICT",
+      "GATE_FAILED",
     );
     assert.ok(errHumanTurnAuthor.message.includes("SELF_REVIEW_FORBIDDEN"));
 
@@ -479,18 +482,18 @@ test("v0.4 verify: anti-self-review, artifact URI validation, verify.list_result
 
     // verify.list_results returns append-only history newest first with filters
     const listAll = (await router.dispatch("verify.list_results", { goal_id: "g1" })) as { results: VerifierResultRecord[] };
-    assert.equal(listAll.results.length, 5);
+    assert.equal(listAll.results.length, 4);
     assert.equal(listAll.results[0]!.gate_id, "g-auto");
     assert.equal(listAll.results[0]!.subject_sha, "sha-v1");
-    assert.equal(listAll.results[4]!.gate_id, "g-ind");
-    assert.equal(listAll.results[4]!.subject_sha, "sha-v0");
+    assert.equal(listAll.results[3]!.gate_id, "g-ind");
+    assert.equal(listAll.results[3]!.subject_sha, "sha-v1");
 
     const listInd = (await router.dispatch("verify.list_results", { goal_id: "g1", gate_id: "g-ind", limit: 1 })) as { results: VerifierResultRecord[] };
     assert.equal(listInd.results.length, 1);
     assert.equal(listInd.results[0]!.actor, "reviewer-1");
 
     const listByTask = (await router.dispatch("verify.list_results", { goal_id: "g1", task_id: "t1" })) as { results: VerifierResultRecord[] };
-    assert.equal(listByTask.results.length, 5);
+    assert.equal(listByTask.results.length, 4);
     await expectErr(router.dispatch("verify.list_results", { goal_id: "no-such-goal" }), "NOT_FOUND");
   } finally { await wal.close(); }
 });
