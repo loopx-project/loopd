@@ -210,8 +210,8 @@ func TestOrphanGrandchildReaped(t *testing.T) {
 		start := time.Now()
 		res := RunProcess(context.Background(), []string{"sh", "-c", script}, ProcOpts{KillGrace: 150 * time.Millisecond})
 		elapsed := time.Since(start)
-		if res.ExitCode != 0 || res.Err != nil {
-			t.Fatalf("expected clean exit 0, got exit=%d err=%v", res.ExitCode, res.Err)
+		if res.ExitCode != 0 || !errors.Is(res.Err, exec.ErrWaitDelay) {
+			t.Fatalf("expected exit 0 with preserved exec.ErrWaitDelay, got exit=%d err=%v", res.ExitCode, res.Err)
 		}
 		if !strings.Contains(res.Stdout, "ok_before_exit") {
 			t.Fatalf("expected stdout captured, got %q", res.Stdout)

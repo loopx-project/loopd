@@ -107,7 +107,7 @@ func (r *Runner) boardAdvance(ctx context.Context, msgs []BoardMessage, bs *boar
 		}
 	}
 }
-func (r *Runner) boardPost(kind, effectID, body, mentionsRaw string, artifacts []string) {
+func (r *Runner) boardPost(kind, effectID, body, mentionsRaw string, artifacts []string) error {
 	p := M{"goal_id": r.Cfg.GoalID, "sender": r.Cfg.Owner, "channel": cmp.Or(r.Cfg.Channel, "main"), "kind": kind, "body": body, "effect_id": effectID}
 	if m := strings.FieldsFunc(mentionsRaw, func(r rune) bool { return r == ',' || r == ' ' || r == '\t' || r == '@' }); len(m) > 0 {
 		p["mentions"] = m
@@ -115,20 +115,38 @@ func (r *Runner) boardPost(kind, effectID, body, mentionsRaw string, artifacts [
 	if len(artifacts) > 0 {
 		p["artifacts"] = artifacts
 	}
-	if err := r.Client.Call(context.Background(), 5*time.Second, "board.post", p, nil); err != nil {
+	var lastErr error
+	backoffs := []time.Duration{0, 100 * time.Millisecond, 250 * time.Millisecond}
+	for attempt, delay := range backoffs {
+		if delay > 0 {
+			time.Sleep(delay)
+		}
+		err := r.Client.Call(context.Background(), 5*time.Second, "board.post", p, nil)
+		if err == nil {
+			return nil
+		}
+		lastErr = err
 		if r.Log != nil {
-			r.Log.Printf("board.post failed (kind=%s): %v", kind, err)
+			r.Log.Printf("board.post failed (kind=%s attempt=%d): %v", kind, attempt+1, err)
 		}
 		var re *RPCError
-		if errors.As(err, &re) && re.Code == "INVALID_ARGUMENT" && p["mentions"] != nil {
-			p["strict_mentions"] = false
-			if err2 := r.Client.Call(context.Background(), 5*time.Second, "board.post", p, nil); err2 != nil && r.Log != nil {
-				r.Log.Printf("board.post retry (strict_mentions=false) failed (kind=%s): %v", kind, err2)
+		if errors.As(err, &re) {
+			if re.Code == "INVALID_ARGUMENT" && p["mentions"] != nil && p["strict_mentions"] == nil {
+				p["strict_mentions"] = false
+				if err2 := r.Client.Call(context.Background(), 5*time.Second, "board.post", p, nil); err2 != nil {
+					if r.Log != nil {
+						r.Log.Printf("board.post retry (strict_mentions=false) failed (kind=%s): %v", kind, err2)
+					}
+					return err2
+				}
+				return nil
 			}
+			return err
 		}
 	}
+	return lastErr
 }
-func (r *Runner) boardPostOutcome(taskID, turnID string, out Outcome, ev EvidenceResult, reviewVerdict *ReviewVerdict, fallbackArtifacts []string) {
+func (r *Runner) boardPostOutcome(taskID, turnID string, out Outcome, ev EvidenceResult, reviewVerdict *ReviewVerdict, fallbackArtifacts []string) error {
 	snippetSrc := cmp.Or(out.Output, out.Reason, out.Stderr)
 	if reviewVerdict != nil && strings.TrimSpace(reviewVerdict.Summary) != "" {
 		snippetSrc = reviewVerdict.Summary
@@ -155,7 +173,7 @@ func (r *Runner) boardPostOutcome(taskID, turnID string, out Outcome, ev Evidenc
 	if len(artifacts) == 0 {
 		artifacts = fallbackArtifacts
 	}
-	r.boardPost(kind, "board-post-"+turnID, fmt.Sprintf("task=%s turn=%s status=%s reason=%s%s: %s", taskID, turnID, out.Status, cmp.Or(out.Reason, "-"), meta, string(s)), r.Cfg.NotifyOnDone, artifacts)
+	return r.boardPost(kind, "board-post-"+turnID, fmt.Sprintf("task=%s turn=%s status=%s reason=%s%s: %s", taskID, turnID, out.Status, cmp.Or(out.Reason, "-"), meta, string(s)), r.Cfg.NotifyOnDone, artifacts)
 }
 func (r *Runner) boardCheckHops(acted bool, bs *boardState) bool {
 	if acted && bs.prog {
@@ -163,7 +181,7 @@ func (r *Runner) boardCheckHops(acted bool, bs *boardState) bool {
 	} else if (acted && (bs.trig || bs.unread)) || (!acted && bs.trig) {
 		bs.hops, bs.trig = bs.hops+1, false
 		if maxHops := int64(cmp.Or(r.Cfg.MaxHops, 3)); bs.hops >= maxHops {
-			r.boardPost("blocker", fmt.Sprintf("board-hop-%s-%s-%d-%d", r.Cfg.GoalID, r.Cfg.Owner, bs.seq, bs.hops), fmt.Sprintf("wake-loop guard triggered: %d consecutive no-progress board rounds (max_hops=%d); stopping", bs.hops, maxHops), cmp.Or(r.Cfg.NotifyOnDone, "all"), nil)
+			_ = r.boardPost("blocker", fmt.Sprintf("board-hop-%s-%s-%d-%d", r.Cfg.GoalID, r.Cfg.Owner, bs.seq, bs.hops), fmt.Sprintf("wake-loop guard triggered: %d consecutive no-progress board rounds (max_hops=%d); stopping", bs.hops, maxHops), cmp.Or(r.Cfg.NotifyOnDone, "all"), nil)
 			return true
 		}
 	}

@@ -195,14 +195,16 @@ func (c *Client) CallRaw(ctx context.Context, method string, rawParams json.RawM
 	if timeout <= 0 {
 		timeout = DefaultTimeout
 	}
-	deadline := time.Now().Add(timeout)
-	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
-		deadline = ctxDeadline
-	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	deadline, _ := cctx.Deadline()
 
-	dialer := &net.Dialer{Timeout: time.Until(deadline)}
-	conn, err := dialer.DialContext(ctx, "unix", c.SocketPath)
+	dialer := &net.Dialer{}
+	conn, err := dialer.DialContext(cctx, "unix", c.SocketPath)
 	if err != nil {
+		if ctxErr := cctx.Err(); ctxErr != nil {
+			err = ctxErr
+		}
 		return nil, &TransportError{Op: fmt.Sprintf("connect %s", c.SocketPath), Err: err}
 	}
 	defer conn.Close()
@@ -210,8 +212,13 @@ func (c *Client) CallRaw(ctx context.Context, method string, rawParams json.RawM
 	if err := conn.SetDeadline(deadline); err != nil {
 		return nil, &TransportError{Op: "set deadline", Err: err}
 	}
+	stopCancel := context.AfterFunc(cctx, func() { _ = conn.SetDeadline(time.Now()) })
+	defer stopCancel()
 
 	if err := writeAll(conn, frame); err != nil {
+		if ctxErr := cctx.Err(); ctxErr != nil {
+			err = ctxErr
+		}
 		return nil, &TransportError{Op: "write request", Err: err}
 	}
 
@@ -219,6 +226,9 @@ func (c *Client) CallRaw(ctx context.Context, method string, rawParams json.RawM
 	reader := bufio.NewReaderSize(limited, 4096)
 	line, err := reader.ReadBytes('\n')
 	if err != nil {
+		if ctxErr := cctx.Err(); ctxErr != nil {
+			return nil, &TransportError{Op: "read response", Err: ctxErr}
+		}
 		if errors.Is(err, io.EOF) && len(bytes.TrimSpace(line)) > 0 {
 			// Accept a clean JSON response immediately followed by EOF.
 		} else if errors.Is(err, io.EOF) {

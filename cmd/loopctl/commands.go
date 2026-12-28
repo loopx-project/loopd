@@ -195,6 +195,10 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return ExitUsageConn
 	}
 	if showVersion {
+		if len(rootFS.Args()) > 0 {
+			fmt.Fprintf(stderr, "loopctl version: unexpected arguments: %s\n", strings.Join(rootFS.Args(), " "))
+			return ExitUsageConn
+		}
 		fmt.Fprintf(stdout, "loopctl %s\n", Version)
 		return ExitOK
 	}
@@ -207,9 +211,17 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 
 	switch rest[0] {
 	case "help":
+		if len(rest) > 1 {
+			fmt.Fprintf(stderr, "loopctl help: unexpected arguments: %s\n", strings.Join(rest[1:], " "))
+			return ExitUsageConn
+		}
 		printRootUsage(stdout)
 		return ExitOK
 	case "version":
+		if len(rest) > 1 {
+			fmt.Fprintf(stderr, "loopctl version: unexpected arguments: %s\n", strings.Join(rest[1:], " "))
+			return ExitUsageConn
+		}
 		fmt.Fprintf(stdout, "loopctl %s\n", Version)
 		return ExitOK
 	case "health":
@@ -463,7 +475,7 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
-func fillPos(pos []string, targets ...*string) {
+func fillPos(pos []string, targets ...*string) error {
 	idx := 0
 	for _, t := range targets {
 		if strings.TrimSpace(*t) == "" && idx < len(pos) {
@@ -471,6 +483,17 @@ func fillPos(pos []string, targets ...*string) {
 			idx++
 		}
 	}
+	if idx < len(pos) {
+		return &UsageError{Msg: "unexpected arguments: " + strings.Join(pos[idx:], " ")}
+	}
+	return nil
+}
+
+func rejectExtraPos(pos []string) error {
+	if len(pos) > 0 {
+		return &UsageError{Msg: "unexpected arguments: " + strings.Join(pos, " ")}
+	}
+	return nil
 }
 
 func validateEnum(flagName, value string, allowed ...string) error {
@@ -865,7 +888,9 @@ func runGoal(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					bindStr(fs, &circuitBreakerAction, "Circuit breaker action (waiting_human|paused|failed)", "circuit-breaker-action")
 				},
 				func(pos []string) (map[string]any, error) {
-					fillPos(pos, &title)
+					if err := fillPos(pos, &title); err != nil {
+						return nil, err
+					}
 					if strings.TrimSpace(title) == "" {
 						return nil, &UsageError{Msg: "--title (or positional title) is required"}
 					}
@@ -913,7 +938,9 @@ func runGoal(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 			return runSubRPC(cfg, "goal get", "loopctl goal get <id>", "goal.get", a,
 				func(fs *flag.FlagSet) { bindStr(fs, &id, "Goal ID", "id") },
 				func(pos []string) (map[string]any, error) {
-					fillPos(pos, &id)
+					if err := fillPos(pos, &id); err != nil {
+						return nil, err
+					}
 					if id == "" {
 						return nil, &UsageError{Msg: "goal id is required"}
 					}
@@ -929,7 +956,10 @@ func runGoal(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					bindInt(fs, &limit, "Max goals", "limit")
 					bindInt(fs, &offset, "Offset", "offset")
 				},
-				func([]string) (map[string]any, error) {
+				func(pos []string) (map[string]any, error) {
+					if err := rejectExtraPos(pos); err != nil {
+						return nil, err
+					}
 					p := map[string]any{}
 					if status != "" {
 						p["status"] = status
@@ -958,7 +988,9 @@ func runGoal(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					bindInt(fs, &ifLedgerSeq, "Freshness gate max ledger sequence", "if-ledger-seq")
 				},
 				func(pos []string) (map[string]any, error) {
-					fillPos(pos, &id, &toStatus)
+					if err := fillPos(pos, &id, &toStatus); err != nil {
+						return nil, err
+					}
 					if id == "" || toStatus == "" {
 						return nil, &UsageError{Msg: "goal id and target status (--to/--status) are required"}
 					}
@@ -1014,7 +1046,9 @@ func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					bindInt(fs, &ifLedgerSeq, "Freshness gate max ledger sequence", "if-ledger-seq")
 				},
 				func(pos []string) (map[string]any, error) {
-					fillPos(pos, &goalID, &title)
+					if err := fillPos(pos, &goalID, &title); err != nil {
+						return nil, err
+					}
 					if goalID == "" || title == "" {
 						return nil, &UsageError{Msg: "--goal and --title are required"}
 					}
@@ -1064,7 +1098,9 @@ func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 			return runSubRPC(cfg, "task get", "loopctl task get <id>", "task.get", a,
 				func(fs *flag.FlagSet) { bindStr(fs, &id, "Task ID", "id") },
 				func(pos []string) (map[string]any, error) {
-					fillPos(pos, &id)
+					if err := fillPos(pos, &id); err != nil {
+						return nil, err
+					}
 					if id == "" {
 						return nil, &UsageError{Msg: "task id is required"}
 					}
@@ -1085,7 +1121,10 @@ func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					fs.Var(&readyOnly, "ready-only", "Return only runnable pending tasks")
 					bindInt(fs, &limit, "Max tasks", "limit")
 				},
-				func([]string) (map[string]any, error) {
+				func(pos []string) (map[string]any, error) {
+					if err := rejectExtraPos(pos); err != nil {
+						return nil, err
+					}
 					p := map[string]any{}
 					if goalID != "" {
 						p["goal_id"] = goalID
@@ -1124,7 +1163,9 @@ func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					bindInt(fs, &ifLedgerSeq, "Freshness gate max ledger sequence", "if-ledger-seq")
 				},
 				func(pos []string) (map[string]any, error) {
-					fillPos(pos, &id, &owner)
+					if err := fillPos(pos, &id, &owner); err != nil {
+						return nil, err
+					}
 					if id == "" || owner == "" {
 						return nil, &UsageError{Msg: "task id and --owner are required"}
 					}
@@ -1160,7 +1201,9 @@ func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					bindInt(fs, &ifLedgerSeq, "Freshness gate max ledger sequence", "if-ledger-seq")
 				},
 				func(pos []string) (map[string]any, error) {
-					fillPos(pos, &id)
+					if err := fillPos(pos, &id); err != nil {
+						return nil, err
+					}
 					if id == "" {
 						return nil, &UsageError{Msg: "task id is required"}
 					}
@@ -1208,7 +1251,9 @@ func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					bindInt(fs, &ifLedgerSeq, "Freshness gate max ledger sequence", "if-ledger-seq")
 				},
 				func(pos []string) (map[string]any, error) {
-					fillPos(pos, &id)
+					if err := fillPos(pos, &id); err != nil {
+						return nil, err
+					}
 					if id == "" {
 						return nil, &UsageError{Msg: "task id is required"}
 					}
@@ -1278,7 +1323,9 @@ func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					bindInt(fs, &ifLedgerSeq, "Freshness gate max ledger sequence", "if-ledger-seq")
 				},
 				func(pos []string) (map[string]any, error) {
-					fillPos(pos, &id, &newTaskID)
+					if err := fillPos(pos, &id, &newTaskID); err != nil {
+						return nil, err
+					}
 					if id == "" || (newTaskID == "" && title == "") {
 						return nil, &UsageError{Msg: "task id and --new-task-id/--by (or --title) are required"}
 					}
@@ -1333,7 +1380,9 @@ func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					fs.Var(&keepLease, "keep-lease", "Keep active task lease instead of releasing it")
 				},
 				func(pos []string) (map[string]any, error) {
-					fillPos(pos, &id)
+					if err := fillPos(pos, &id); err != nil {
+						return nil, err
+					}
 					if id == "" || status == "" {
 						return nil, &UsageError{Msg: "task id and --status (waiting_external|waiting_human) are required"}
 					}
@@ -1388,7 +1437,9 @@ func runTask(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					fs.Var(&force, "force", "Force requeue even from fatal/exhausted failure or without lease")
 				},
 				func(pos []string) (map[string]any, error) {
-					fillPos(pos, &id)
+					if err := fillPos(pos, &id); err != nil {
+						return nil, err
+					}
 					if id == "" {
 						return nil, &UsageError{Msg: "task id is required"}
 					}
@@ -1459,7 +1510,10 @@ func runLease(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 				bindInt(fs, &backoffMS, "Base backoff delay in ms for reclaimed tasks", "backoff-ms")
 				bindInt(fs, &limit, "Max leases to sweep", "limit")
 			},
-			func([]string) (map[string]any, error) {
+			func(pos []string) (map[string]any, error) {
+				if err := rejectExtraPos(pos); err != nil {
+					return nil, err
+				}
 				if err := validateNonNegative("backoff-ms", backoffMS); err != nil {
 					return nil, err
 				}
@@ -1490,7 +1544,9 @@ func runLease(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					fs.DurationVar(&ttlDur, "ttl", 0, "TTL duration")
 				},
 				func(pos []string) (map[string]any, error) {
-					fillPos(pos, &resourceKey, &owner)
+					if err := fillPos(pos, &resourceKey, &owner); err != nil {
+						return nil, err
+					}
 					if resourceKey == "" || owner == "" {
 						return nil, &UsageError{Msg: "resource key and --owner are required"}
 					}
@@ -1514,7 +1570,9 @@ func runLease(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					fs.DurationVar(&ttlDur, "ttl", 0, "TTL duration")
 				},
 				func(pos []string) (map[string]any, error) {
-					fillPos(pos, &resourceKey)
+					if err := fillPos(pos, &resourceKey); err != nil {
+						return nil, err
+					}
 					if resourceKey == "" || owner == "" || !fencingToken.set {
 						return nil, &UsageError{Msg: "resource key, --owner, and --fencing-token are required"}
 					}
@@ -1536,7 +1594,9 @@ func runLease(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					bindInt(fs, &fencingToken, "Fencing token", "fencing-token", "token")
 				},
 				func(pos []string) (map[string]any, error) {
-					fillPos(pos, &resourceKey)
+					if err := fillPos(pos, &resourceKey); err != nil {
+						return nil, err
+					}
 					if resourceKey == "" || owner == "" || !fencingToken.set {
 						return nil, &UsageError{Msg: "resource key, --owner, and --fencing-token are required"}
 					}
@@ -1573,6 +1633,10 @@ func runTurn(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 				}
 				if kind == "" && posIdx < len(pos) {
 					kind = pos[posIdx]
+					posIdx++
+				}
+				if posIdx < len(pos) {
+					return nil, &UsageError{Msg: "unexpected arguments: " + strings.Join(pos[posIdx:], " ")}
 				}
 				if (turnID == "" && goalID == "") || kind == "" {
 					return nil, &UsageError{Msg: "(--goal or --turn) and --kind are required"}
@@ -1616,7 +1680,10 @@ func runTurn(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					bindStr(fs, &effectID, "Effect ID", "effect-id")
 					bindInt(fs, &ifLedgerSeq, "Freshness gate max ledger sequence", "if-ledger-seq")
 				},
-				func([]string) (map[string]any, error) {
+				func(pos []string) (map[string]any, error) {
+					if err := rejectExtraPos(pos); err != nil {
+						return nil, err
+					}
 					if goalID == "" || agentID == "" {
 						return nil, &UsageError{Msg: "--goal and --agent are required"}
 					}
@@ -1658,7 +1725,9 @@ func runTurn(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					bindStr(fs, &resultStr, "JSON result", "result")
 				},
 				func(pos []string) (map[string]any, error) {
-					fillPos(pos, &turnID)
+					if err := fillPos(pos, &turnID); err != nil {
+						return nil, err
+					}
 					if turnID == "" || effectID == "" {
 						return nil, &UsageError{Msg: "--turn and --effect-id are required"}
 					}
@@ -1705,7 +1774,10 @@ func runTurn(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					bindStr(fs, &agentID, "Agent ID", "agent", "agent-id")
 					bindInt(fs, &staleBeforeMS, "Stale cutoff epoch ms", "stale-before-ms")
 				},
-				func([]string) (map[string]any, error) {
+				func(pos []string) (map[string]any, error) {
+					if err := rejectExtraPos(pos); err != nil {
+						return nil, err
+					}
 					p := map[string]any{}
 					if goalID != "" {
 						p["goal_id"] = goalID
@@ -1729,7 +1801,10 @@ func runTurn(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					bindInt(fs, &afterSeq, "After sequence number", "after-seq")
 					bindInt(fs, &limit, "Max events", "limit")
 				},
-				func([]string) (map[string]any, error) {
+				func(pos []string) (map[string]any, error) {
+					if err := rejectExtraPos(pos); err != nil {
+						return nil, err
+					}
 					p := map[string]any{}
 					if goalID != "" {
 						p["goal_id"] = goalID
@@ -1768,7 +1843,10 @@ func runTurn(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 				fmt.Fprintf(stderr, "loopctl turn watch: %v\n", err)
 				return ExitUsageConn
 			}
-			fillPos(pos, &goalID)
+			if err := fillPos(pos, &goalID); err != nil {
+				fmt.Fprintf(stderr, "loopctl turn watch: %v\n", err)
+				return ExitUsageConn
+			}
 			if err := validateNonNegative("after-seq", afterSeq); err != nil {
 				fmt.Fprintf(stderr, "loopctl turn watch: %v\n", err)
 				return ExitUsageConn
@@ -1819,7 +1897,9 @@ func runBudget(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					bindInt(fs, &limitUnits, "Limit units", "limit", "limit-units")
 				},
 				func(pos []string) (map[string]any, error) {
-					fillPos(pos, &goalID)
+					if err := fillPos(pos, &goalID); err != nil {
+						return nil, err
+					}
 					if goalID == "" || !limitUnits.set {
 						return nil, &UsageError{Msg: "--goal and --limit are required"}
 					}
@@ -1839,7 +1919,9 @@ func runBudget(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					bindStr(fs, &turnID, "Turn ID associated with reservation", "turn-id", "turn")
 				},
 				func(pos []string) (map[string]any, error) {
-					fillPos(pos, &goalID)
+					if err := fillPos(pos, &goalID); err != nil {
+						return nil, err
+					}
 					if goalID == "" || !units.set {
 						return nil, &UsageError{Msg: "--goal and --units are required"}
 					}
@@ -1873,7 +1955,10 @@ func runBudget(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					bindStr(fs, &kind, "Spend kind", "kind")
 					bindStr(fs, &reservationEffectID, "Active reservation effect ID to settle", "reservation-effect-id")
 				},
-				func([]string) (map[string]any, error) {
+				func(pos []string) (map[string]any, error) {
+					if err := rejectExtraPos(pos); err != nil {
+						return nil, err
+					}
 					if goalID == "" || effectID == "" || !units.set {
 						return nil, &UsageError{Msg: "--goal, --effect-id, and --units are required"}
 					}
@@ -1905,7 +1990,9 @@ func runBudget(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					bindStr(fs, &reason, "Void reason", "reason")
 				},
 				func(pos []string) (map[string]any, error) {
-					fillPos(pos, &effectID)
+					if err := fillPos(pos, &effectID); err != nil {
+						return nil, err
+					}
 					if effectID == "" {
 						return nil, &UsageError{Msg: "effect id is required"}
 					}
@@ -1929,7 +2016,11 @@ func runBudget(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 				},
 				func(pos []string) (map[string]any, error) {
 					if turnID == "" {
-						fillPos(pos, &effectID)
+						if err := fillPos(pos, &effectID); err != nil {
+							return nil, err
+						}
+					} else if err := rejectExtraPos(pos); err != nil {
+						return nil, err
 					}
 					if effectID == "" && turnID == "" {
 						return nil, &UsageError{Msg: "--effect-id or --turn-id is required"}
@@ -1952,7 +2043,9 @@ func runBudget(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 			return runSubRPC(cfg, "budget status", "loopctl budget status <goal_id>", "budget.status", a,
 				func(fs *flag.FlagSet) { bindStr(fs, &goalID, "Goal ID", "goal", "goal-id") },
 				func(pos []string) (map[string]any, error) {
-					fillPos(pos, &goalID)
+					if err := fillPos(pos, &goalID); err != nil {
+						return nil, err
+					}
 					if goalID == "" {
 						return nil, &UsageError{Msg: "goal id is required"}
 					}
@@ -1982,7 +2075,9 @@ func runVerify(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 				bindInt(fs, &ifLedgerSeq, "Freshness gate max ledger sequence", "if-ledger-seq")
 			},
 			func(pos []string) (map[string]any, error) {
-				fillPos(pos, &goalID, &name)
+				if err := fillPos(pos, &goalID, &name); err != nil {
+					return nil, err
+				}
 				if goalID == "" || name == "" {
 					return nil, &UsageError{Msg: "--goal and --name are required"}
 				}
@@ -2046,7 +2141,10 @@ func runVerify(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 				bindStr(fs, &evidenceStr, "JSON evidence", "evidence")
 				bindInt(fs, &ifLedgerSeq, "Freshness gate max ledger sequence", "if-ledger-seq")
 			},
-			func([]string) (map[string]any, error) {
+			func(pos []string) (map[string]any, error) {
+				if err := rejectExtraPos(pos); err != nil {
+					return nil, err
+				}
 				if gateID == "" || goalID == "" || !passed.set {
 					return nil, &UsageError{Msg: "--gate, --goal, and --passed are required"}
 				}
@@ -2105,7 +2203,9 @@ func runVerify(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 				bindInt(fs, &ifLedgerSeq, "Freshness gate max ledger sequence", "if-ledger-seq")
 			},
 			func(pos []string) (map[string]any, error) {
-				fillPos(pos, &gateID)
+				if err := fillPos(pos, &gateID); err != nil {
+					return nil, err
+				}
 				if gateID == "" || decision == "" || actor == "" || effectID == "" {
 					return nil, &UsageError{Msg: "gate id, --decision, --actor, and --effect-id are required"}
 				}
@@ -2161,7 +2261,9 @@ func runVerify(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 				bindInt(fs, &limit, "Max results to return", "limit")
 			},
 			func(pos []string) (map[string]any, error) {
-				fillPos(pos, &goalID)
+				if err := fillPos(pos, &goalID); err != nil {
+					return nil, err
+				}
 				if goalID == "" {
 					return nil, &UsageError{Msg: "--goal is required"}
 				}
@@ -2193,7 +2295,9 @@ func runVerify(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 				fs.Var(&strict, "strict", "Fail with GATE_FAILED when required gates fail")
 			},
 			func(pos []string) (map[string]any, error) {
-				fillPos(pos, &goalID)
+				if err := fillPos(pos, &goalID); err != nil {
+					return nil, err
+				}
 				if goalID == "" {
 					return nil, &UsageError{Msg: "goal id is required"}
 				}
@@ -2260,7 +2364,10 @@ func runBoard(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "loopctl board wait: %v\n", err)
 			return ExitUsageConn
 		}
-		fillPos(pos, &goalID, &agentID)
+		if err := fillPos(pos, &goalID, &agentID); err != nil {
+			fmt.Fprintf(stderr, "loopctl board wait: %v\n", err)
+			return ExitUsageConn
+		}
 		if goalID == "" || agentID == "" {
 			fmt.Fprintln(stderr, "loopctl board wait: --goal and --agent are required")
 			return ExitUsageConn
@@ -2324,7 +2431,9 @@ func runBoard(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					fs.Var(&mentionsOnly, "mentions-only", "Wake only on mentions (default true)")
 				},
 				func(pos []string) (map[string]any, error) {
-					fillPos(pos, &goalID, &agentID)
+					if err := fillPos(pos, &goalID, &agentID); err != nil {
+						return nil, err
+					}
 					if goalID == "" || agentID == "" {
 						return nil, &UsageError{Msg: "--goal and --agent are required"}
 					}
@@ -2447,7 +2556,9 @@ func runBoard(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					fs.Var(&advanceCursor, "advance-cursor", "Advance agent last_read_seq cursor safely")
 				},
 				func(pos []string) (map[string]any, error) {
-					fillPos(pos, &goalID)
+					if err := fillPos(pos, &goalID); err != nil {
+						return nil, err
+					}
 					if goalID == "" {
 						return nil, &UsageError{Msg: "--goal is required"}
 					}
@@ -2522,7 +2633,9 @@ func runBoard(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					bindStr(fs, &visibility, "Visibility filter (all|human|agent)", "visibility", "visibility-filter")
 				},
 				func(pos []string) (map[string]any, error) {
-					fillPos(pos, &goalID)
+					if err := fillPos(pos, &goalID); err != nil {
+						return nil, err
+					}
 					if goalID == "" {
 						return nil, &UsageError{Msg: "--goal is required"}
 					}
@@ -2579,7 +2692,9 @@ func runAuth(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					bindStr(fs, &principal, "Principal identifier", "principal")
 				},
 				func(pos []string) (map[string]any, error) {
-					fillPos(pos, &principal)
+					if err := fillPos(pos, &principal); err != nil {
+						return nil, err
+					}
 					principal = strings.TrimSpace(principal)
 					if principal == "" {
 						return nil, &UsageError{Msg: "--principal is required"}
@@ -2600,7 +2715,9 @@ func runAuth(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					bindInt(fs, &ttlMS, "Requested lease TTL in ms", "ttl-ms")
 				},
 				func(pos []string) (map[string]any, error) {
-					fillPos(pos, &principal)
+					if err := fillPos(pos, &principal); err != nil {
+						return nil, err
+					}
 					principal = strings.TrimSpace(principal)
 					if principal == "" {
 						return nil, &UsageError{Msg: "--principal is required"}
@@ -2633,7 +2750,9 @@ func runAuth(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					bindInt(fs, &generation, "Expected generation CAS guard", "generation")
 				},
 				func(pos []string) (map[string]any, error) {
-					fillPos(pos, &principal)
+					if err := fillPos(pos, &principal); err != nil {
+						return nil, err
+					}
 					principal = strings.TrimSpace(principal)
 					if principal == "" {
 						return nil, &UsageError{Msg: "--principal is required"}
