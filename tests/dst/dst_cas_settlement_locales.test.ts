@@ -63,7 +63,7 @@ class LocaleDigestWorker {
       `let now = 1700000000000;`,
       `const router = primitives.createPrimitivesRouter(engine, () => ++now);`,
       `const call = async (m, p) => typeof router === "function" ? router(m, p) : (router.dispatch ?? router.handle ?? router.call).call(router, m, p);`,
-      `await call("goal.create", { id: "g-loc", title: "locale goal" });`,
+      `await call("goal.create", { id: "g-loc", title: "locale goal", status: "active" });`,
       `await call("budget.configure", { goal_id: "g-loc", limit_units: 1000000 });`,
       `for await (const line of createInterface({ input: process.stdin })) {`,
       `  if (!line) continue;`,
@@ -129,7 +129,7 @@ test("DST CAS settlement & locales: 120 trials proving INV-4, INV-5 symmetry, an
 
   try {
     const goalId = "goal-cas-locales";
-    await call("goal.create", { id: goalId, title: "CAS locale invariants" });
+    await call("goal.create", { id: goalId, title: "CAS locale invariants", status: "active" });
     await call("budget.configure", { goal_id: goalId, limit_units: 1_000_000 });
 
     const res = await runDstTraces("cas_settlement_locales_120", 120, async (ctx) => {

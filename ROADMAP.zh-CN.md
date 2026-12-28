@@ -2,118 +2,87 @@
 
 [English](ROADMAP.md) · **简体中文**
 
-`loopd` 是受 `.github/ratchet.json` 约束的单运行时 Node.js 24 + Go 控制面守护进程（`AF_UNIX 0600`、单写者 SQLite WAL、零运行时依赖）。内核仅负责持久化协调状态与硬执行不变量；运行时适配器、元控制器与传输桥接均在 `loopd/src/` 之外演进。
+`loopd` 是受 `.github/ratchet.json` 约束的单运行时**面向长程 AI 执行的可信交付裁决与故障恢复内核（Agent Delivery & Recovery Kernel）**（Node.js `>= 24.19.0` + Go `>= 1.24.0`、`AF_UNIX 0600`、单写者 SQLite WAL、零运行时依赖）。
 
-本路线图汇总了多类长程 Agent 生产系统的工程实践——LoopX 的五条持久化与隔离教训、Botiverse Raft v1.45、Google Antigravity `/swarm`、腾讯 `agent-harness`/WorkBuddy、MiniMax Code（`arXiv:2612.13801`）、Claude Code、Codex、Meta `mini-swarm`——以及 `v0.4` 真实多工作器实测暴露出的摩擦点。
+**收缩后的产品判断**：强模型可以自行安排探索分工、拆解步骤与草稿记录，但不能仅凭自身判断获得权限、改变外部 Git 事实或证明组合成果值得交付。`loopd` 将公共协议冻结在 **9 命名空间 / 45 RPC**（`board.*` 降为可选且冻结扩张），将工程投入集中于可信权限边界、崩溃恢复与集成候选验收。
 
 ---
 
-## 已交付基线（`v0.1`–`v0.4`，已合入 `main`）
+## 已交付基线（`v0.1`–`v0.5`）
 
-| 版本 | 已交付能力 | `main` 实测基线 |
+| 版本 | 已交付能力 | 实测基线 |
 | --- | --- | --- |
-| **`v0.1`** | 确立硬范围边界、Unix 手册风格文档、纯标准库 `scripts/ratchet_check.py` 与 `.github/ratchet.json` | 彻底移除历史 GUI/工作台、安装器、skills 与未执行 `.lean` 形式化演示 |
-| **`v0.2`** | 预编译 Node 24 守护进程（`loopd/dist/`）、静态 Go `loopctl`/`loop-runner`、单写者 SQLite WAL 组提交（`64-op / 2 ms`，每操作独立 `SAVEPOINT`）、`4x query_only` 只读连接池 | CLI P95 `4.94 ms`（`71.5x`）、热 `goal.get` `0.32 ms`、64 Agent 并发写 `12,291 ops/s`（`0 SQLITE_BUSY`） |
-| **`v0.3`** | 状态面板优先 `board.*`（`if_channel_seq`、`body_cut`、`Park Blocked`、`@mention` 监听、`│ ` 防伪造前缀）、带种子确定性故障仿真 DST（`tests/dst/`）、0 Token 混沌测试（`tests/long_horizon/`）、`benchmarks/live_pareto/`、清除历史 `loopx/` 与 Python | `loopd/src/` 零 `O_EXCL`/`flock`/`.localeCompare()`，静默 ABBA 压测工具（`scripts/perf/`） |
-| **`v0.4`** | Schema v4（`9` 命名空间 / `45` RPC / `15` 张表）、内置 `--sweep-interval-ms` 租约回收器、多工作器 `loop-runner --workers N`（`--role-filter`/`--tag-filter`、持久化 `loopd-work/*` 分支、`artifact://sha256` 证据包、`--mode reviewer`）、`SELF_REVIEW_FORBIDDEN` 反自审与 `subject_sha` 新鲜度、`auth.{status,lease,revoke}`、看板 `visibility_filter`、6 信号 `RunawayGuard`、`scripts/experiment_ratchet.mjs`、ByteByteGo 矢量架构/流程图 | **`7,250` 核心 LOC**（`loopd/src/`）、`0` 运行时依赖、`main` 分支 5 项必过 GitHub Actions 门禁 + DCO 签核 |
+| **`v0.1`** | 确立硬范围边界、Unix 手册风格文档、纯标准库 `scripts/ratchet_check.py` 与 `.github/ratchet.json` | 彻底清除历史 GUI/工作台、安装器、skills 与未执行 `.lean` 形式化演示 |
+| **`v0.2`** | 预编译 Node 24 守护进程（`loopd/dist/`）、静态 Go `loopctl`/`loop-runner`、单写者 SQLite WAL 组提交（`64-op / 2 ms`，单操作 `SAVEPOINT`）、`4x query_only` 只读连接池 | CLI P95 `4.94 ms`（`71.5x`）、热 `goal.get` `0.32 ms`、64 Agent 并发写 `12,291 ops/s`（`0 SQLITE_BUSY`） |
+| **`v0.3`** | 可选 `board.*` 总线（`if_channel_seq`、`body_cut`、`Park Blocked`、`@mention`、`│ ` 前缀）、带种子 DST（`tests/dst/`）、0 Token 混沌测试（`tests/long_horizon/`）、清除历史 `loopx/` 与 Python | `loopd/src/` 零 `O_EXCL`/`flock`/`.localeCompare()`，静默 ABBA 压测工具（`scripts/perf/`） |
+| **`v0.4`** | 内置 `--sweep-interval-ms` 租约回收器、多工作器 `loop-runner --workers N`、`artifact://sha256` 证据包、`SELF_REVIEW_FORBIDDEN`、`auth.{status,lease,revoke}`、6 信号 `RunawayGuard`、`scripts/experiment_ratchet.mjs` | `7,250` 核心 LOC 基线、`0` 运行时依赖、5 项必过 CI 检查 + DCO |
+| **`v0.5`** | **可信交付与恢复内核**（Schema v5 / `PRAGMA user_version = 5`，维持 9 命名空间 / 45 RPC）：`--auth-mode enforce` + `--admin-token` + 主体绑定 + `UNAUTHENTICATED`/`PERMISSION_DENIED`/`GATE_FAILED`（`SELF_REVIEW_FORBIDDEN`/`AUTHOR_UNKNOWN`）；可选**候选交付屏障**（`CandidateManifest`、`spec.delivery` 任务/集成门禁、原子 `goal.transition` 确保 `V(B+A)=1` 且 `V(B+C)=1` 绝不放行 `V(B+A+C)`）；5 项内核 P1 修复 + `allowHalfOpen` + `--sync normal\|full` + `rowid DESC` 排序；失败关闭 Go Runner（P0 工作树保全、私有 `refs/loopd/recovery/<K>`、端到端 SHA-256 与严格 JSON 判定、Go `1.24.0`）；失败关闭棘轮 + 禁止集单调性 + 4 套独立 Oracle/负对照 DST | 核心内核 `<= 8,750` LOC（硬顶 `12k`）、总计 `<= 42,000` LOC、3 组双向 ABBA、Git Trailer 解析 DCO |
 
 ---
 
-## `v0.5` — 外部运行时适配、OS 级沙盒与凭证隔离、多工作器实时 Pareto
+## `v0.6` — 18–72 小时真实 A/B 对照、私有 Verifier 交接与有界增量恢复
 
-**核心目标**：在不膨胀 `loopd/src/` 的前提下扩展外部 Agent 运行时接入，补齐本机同 UID 权限边界，消除 `v0.4` 真实联调暴露的工程摩擦。
+**核心目标**：在任何功能扩张之前，通过 18–72 小时真实多执行器工程交付对照，证明 `loopd` 相对普通 Git + CI + SQL 方案具备可测量的可靠性与交付成本优势。
 
-- **一等外部适配器与独立 MCP 桥接** *（严格位于 `loopd/src/` 之外）*：
-  - 在 `cmd/loop-runner/` 中新增 `--adapter agy`（Antigravity CLI，含配额/容量错误分类与防嵌套 swarm 护栏）、`--adapter mcode`（MiniMax Code，`arXiv:2612.13801`）及 `--adapter dsh`。
-  - 提供独立外部 **MCP Bridge** 二进制，将 `loopd` UDS RPC 映射给 MCP 客户端，保持守护进程内部零 HTTP 与零 MCP 协议状态。
-- **OS 级隔离与本机凭证边界加固**：
-  - 堵住同 UID 访问本地 UDS 令牌的边界缺口：Linux 引入 `SO_PEERCRED` 对端 PID/UID 校验并结合 `landlock`/`seccomp` 约束工作子进程，macOS 配套 `seatbelt` 配置。
-  - 将短期 `auth.lease` 令牌通过继承文件描述符（FD）安全传递给工作子进程（禁止经由命令行参数或环境变量泄漏），并在 Windows 侧补齐 Job Object 进程组终止语义以对齐 `-pgid` 零孤儿进程保证。
-- **验证完整性与 `experiment_ratchet.mjs` 加固** *（源自 `v0.4` 真实联调发现）*：
-  - 在 `verify` 与 `task.complete` 结单前强制校验 **`provider_revision` 漂移守卫**，若验证期间上游仓库、规范或注册表版本发生变更则直接拒绝旧结果。
-  - 在 `scripts/experiment_ratchet.mjs` 中拆分**审计门禁与晋级门禁**，确保回退候选轮次的失败记录保留完整审计证据，且不会覆盖晋级前沿上 `verify.evaluate --expected-subject-sha <best_sha>` 的有效结论。
-  - 升级 `benchmarks/live_pareto/` 直接驱动编译后的 Go `bin/loop-runner --workers N --board` 执行端到端基准，并增加原始 HTTP 请求体级 **KV-Cache 前缀稳定性门禁**，校验跨回合系统提示与工具定义字节完全一致。
+- **18–72 小时真实受控 A/B 验证** *（核心继续投入门槛）*：
+  - 使用两类异构执行器（如 Codex 与 Claude Code）执行跨分支并行改动，覆盖基线移动、进程强杀、验证超时与回执丢失，对比 **A 组（普通 Git worktree + 受保护分支 + CI + 简单 SQL/脚本）** 与 **B 组（同栈叠加 `loopd`）**。
+  - 硬门槛：`0` 成果丢失、`0` 失租覆盖、`0` 错对象验收、`0` 无法解释的预算漂移，并显著降低人工恢复耗时与单位有效交付全成本（`C_delivery`）。
+- **外部私有 Verifier 最小交接契约**：
+  - 复用现有 `verify.*` RPC 明确外部验证交接契约（不可变候选引用、规则版本、请求标识、截止时间，严格区分测试失败与验证器不可用/超时/未知），不向守护进程内塞入插件执行引擎。
+- **有界增量恢复投影（`context.project`）**：
+  - 提供确定性、受字节预算约束的增量投影（`since_seq`、`budget_bytes`、截断游标），返回当前目标、可执行任务、阻塞原因、预算、待决门禁与最新候选引用，避免重启后重放全量历史。
+- **OS 级凭证边界与异构适配器** *（位于 `loopd/src/` 之外）*：
+  - 补齐 Linux `SO_PEERCRED` 对端校验与继承 FD 传密（禁止命令行/环境变量暴露）；先用两个异构执行器跑通真实跨执行器接管，再决定是否增加更多适配器或独立 MCP 桥接。
 
-*验收标准*：全部新适配器通过 DST 契约测试；`SO_PEERCRED` 与 FD 传密通过本机对抗测试；实时 Pareto 确认零 KV 前缀漂移；`loopd/src/ <= 9,000` LOC。
-
----
-
-## `v0.6` — 长程上下文经济学、双向注意力预算与可插拔元控制
-
-**核心目标**：解决多 Agent 跑通并发之后的两个结构性瓶颈——跨天运行的 Token 成本失控，以及人机双向注意力过载。
-
-- **结构化上下文投影（`Progressive + Delta`）**：
-  - 提供 `context.project(since_seq, budget_bytes)`，在跨会话重启与续跑时输出确定性增量帧，目标在 200 小时以上长程任务中将**单回合增量税压至 `< 5%`** 且保持 **`> 90%` KV-Cache 前缀命中率**。
-  - 支持内核外可选的 Programmatic Tool Calling（PTC）读聚合，在原始日志与大文件进入模型上下文之前完成确定性压缩。
-- **双层 Owner + 临时 Worker 调度与注意力预算**：
-  - 在 `loop-runner` 中内置非对称模型预设（`coordinator` 与 `worker` 分层），使规划/评审与并行实现独立选择成本与能力档位。
-  - 引入有界单 Agent 在制工作集 **`FOCUS_LIMIT`**（抑制无约束多频道下实测约 72% 的焦点抖动）、**`channelUnmuteWindow`**（记录 `[muted_from_seq, muted_through_seq]` 静音区间，解静音补读时跳过常规流水并仅放行定向 `@mention` 与任务派发），以及 `board.snapshot` 上的 **`to_answer_list`** 人工待答投影视图。
-- **可插拔外部 `governor`（元控制器）与严格离线 RSI**：
-  - 以独立 UDS Sidecar 形态运行 `governor`，执行 Stride **`Deepen / Switch / Verify`** 资源分配策略，并计算代理指标与真实验证结果之间的 **`Kendall τ_b`** 秩相关以检测代理尺子失真。
-  - 强制执行**单线程连贯深潜零干扰护栏**：当单一工作流正持续取得实质进展时，`governor` 禁止插入人为切换打断。
-  - 递归自改进（**RSI**）严格限定为**离线只读流程**（基于封存的 `artifact://sha256` 与账本轨迹执行 `mine -> refine -> human-approve`，产出供人工审批的规则提案；严禁在无审批情况下修改在线提示词、Hook 或内核热路径）。
-- **全局厂商 `quota.cooldown` 与有限期挂起自愈（`every hold has an end`）**：
-  - 按共享登录凭证维度维护 `quota.cooldown` 与单飞 **`DeliveryTrialBreaker`**，避免单一长回合饿死同账号其他工作器或在限流窗口触发重试风暴。
-  - 用 **`1h -> 24h` 指数自愈试探**与有界试探超时取代永久静默挂起，确保任何搁置任务均在有限时间内恢复推进或显式升级至 `waiting_human`。
-
-*验收标准*：多轮重启回放中单回合增量税 `< 5%`、KV 前缀命中率 `> 90%`；0 Token 长程混沌测试零永久死挂起；`governor` 与 RSI 严格驻留 `loopd/src/` 之外。
+*验收标准*：18–72 小时 A/B 对照全部通过零丢件与零误放行红线；`loopd/src/ <= 9,500` LOC；`board.*` 保持冻结。
 
 ---
 
-## `v0.7` — 远端工作器联邦、流式推送订阅与 PR 级性能门禁
+## `v0.7+` — 有条件扩展与流式订阅 *（以 `v0.6` 真实 A/B 证据为前提）*
 
-**核心目标**：支持远端工作器池低开销接入，同时保持零运维单机 SQLite WAL 作为默认权威存储。
+- **`history-300` 线性扩展压测**：在 300+ 历史回合与事件下验证读取/监听延迟与内存线性可控。
+- **可选零轮询流式推送与远端 CAS 镜像**：仅在单机多仓交付可靠性成立后，再评估 `SSE`（`Last-Event-ID`）与 `artifact://sha256/<D>` 远端只读镜像。
 
-- **零轮询流式订阅与轻量远端池**：
-  - 引入持久化服务端推送通道（带 **`Last-Event-ID` 的 `SSE`** 或多帧 UDS/mTLS 隧道），使远端/ECS `loop-runner` 池无需轮询即可实时接收事件，且不引入 Kafka、Redis、RisingWave 或分布式 Postgres 集群。
-  - 为 `artifact://sha256/...` 证据包增加可插拔远端 CAS 镜像接口，使远端评审器可按字节复核构建补丁，本地 SQLite WAL 仍为唯一状态引擎。
-- **规模压测与自动化 PR 性能门禁**：
-  - 落地 **`history-300`** 扩展压测场景（300+ 历史回合与看板记录下验证延迟与内存线性增长，提前拦截二次复杂度退化）。
-  - 为带有 `perf:full` 标签的 PR 自动运行静默 ABBA 基准并上传 V8 `--cpu-prof` 火焰图用于回归定位。
+### 明确暂缓事项（未通过 18–72 小时真实 A/B 验证前不进入主线）
 
-*验收标准*：远端工作器断线重连后经由 `Last-Event-ID` 零漏事件；`history-300` 线性扩展门禁通过；`perf:full` ABBA CI 可稳定产出可复现对比报告。
+- **3B–9B Meta Model 与 Bellman 自动淘汰**：在交付真假标签与反事实样本可靠之前冻结，禁止局部难度估计提前砍掉困难但可行的路线。
+- **看板社交与注意力调度扩展（`FOCUS_LIMIT`、`channelUnmuteWindow`、`to_answer_list`）**：不进入内核状态机；探索协作交给通用工具而非交付账本。
+- **远端工作器联邦 / 分布式共识 / 跨区高可用**：单机跨系统正确性（`SQLite + Git + Verifier`）未充分验证前不扩大故障域。
+- **Go/Rust 守护进程重写**：在 `PROTOCOL.md` v1 稳定且出现明确替换收益之前，不维护第二套守护进程实现。
 
 ---
 
-## `v1.0` — 线缆协议冻结（`v1`）、黑盒一致性套件与运行时可移植性
+## `v1.0` — 线缆协议冻结与黑盒一致性套件
 
-**核心目标**：冻结协议契约，使 `loopd` 的系统语义独立于任何单一实现语言。
-
-- **冻结 `PROTOCOL.md` v1 线缆契约**：
-  - 锁定 NDJSON RPC 请求/响应结构、错误码分类体系与确定性 `effect_id` 哈希规则，确立向后兼容与废弃策略。
-  - 在 `tests/dst/` 中建立自动化跨版本 SQLite Schema 迁移矩阵（`v1 -> vN`），覆盖迁移中途崩溃恢复测试。
-- **黑盒 `loopd-conformance` 一致性测试套件**：
-  - 抽离与实现语言无关的 `AF_UNIX` NDJSON + DST/Oracle 黑盒测试套件。
-  - 支持未来以单二进制 Go 或 Rust 等实现直接替换 Node 24 参考守护进程，无需改动 `loopctl`、`loop-runner` 或外部客户端即可证明 100% 行为一致。
-
-*验收标准*：候选发布周期内零破坏性协议变更；Node 24 参考守护进程及跨版本迁移矩阵 100% 通过 `loopd-conformance`。
+- 在正式向后兼容与废弃策略下冻结 `PROTOCOL.md` v1 NDJSON 线缆结构、错误码体系及 `effect_id` / `request_digest` 规范。
+- 维护跨版本 SQLite Schema 迁移矩阵（`v1 -> vN`）含迁移中途回滚测试，以及实现无关的黑盒 `loopd-conformance` 一致性套件。
 
 ---
 
 ## 永久预算上限、工程铁律与明确非目标
 
-### 棘轮门禁上限（`v0.4` 当前值 / 硬顶）
+### 棘轮门禁上限（`v0.5` 当前值 / 硬顶）
 
 | 检查面 | 当前上限 / 硬顶 | 强制机制 |
 | --- | --- | --- |
-| `loopd/src/` 核心内核 | `<= 7,275` LOC（硬顶 `HARD_KERNEL_CAP_LOC = 12,000`） | `max_loopd_core_loc` |
-| `README.md` / `README.zh-CN.md` | `<= 10,240 B` / `<= 12,288 B`（均 `<= 200` 行） | `max_readme_*`, `max_readme_zh_*` |
-| `ROADMAP.md` / `ROADMAP.zh-CN.md` | `<= 16,384 B` / `<= 18,432 B`（均 `<= 260` 行，独立单调门禁） | `max_roadmap_*`, `max_roadmap_zh_*` |
+| `loopd/src/` 核心内核 | `<= 8,750` LOC（硬顶 `HARD_KERNEL_CAP_LOC = 12,000`） | `max_loopd_core_loc` |
+| `README.md` / `README.zh-CN.md` | `<= 10,240 B` / `<= 12,288 B`（均 `<= 200` 行，跨里程碑只降不升） | `max_readme_*`, `max_readme_zh_*` |
+| `ROADMAP.md` / `ROADMAP.zh-CN.md` | `<= 16,384 B` / `<= 18,432 B`（均 `<= 260` 行，跨里程碑只降不升） | `max_roadmap_*`, `max_roadmap_zh_*` |
 | `AGENTS.md`, `CONTRIBUTING.md` | 单文件 `< 4 KB` | 评审纪律 |
 | 矢量图（`assets/*.svg`） | `<= 3` 个，单文件 `<= 32 KiB`（纯矢量；其余路径禁止） | `allowed_svg_prefix`, `max_svg_*` |
-| 历史 `loopx/`、`docs/`、`packages/`、`man/`、Python 打包文件 | `0` 个文件（永久禁止） | `forbidden_dirs`, `forbidden_files` |
-| 非评测仓库总规模 | `<= 33,400` LOC / `<= 1,518,000 B`（硬顶 `45k` LOC / `2.2 MiB`） | `max_total_loc`, `max_total_bytes` |
-| 评测套件（`tests/long_horizon/`、`benchmarks/`） | `<= 1,649` LOC / `<= 114,478 B`（硬顶 `5,000` LOC / `256 KiB`） | `max_eval_suite_*` |
+| 历史 `loopx/`、`docs/`、`packages/`、`man/`、Python 打包文件 | `0` 个文件（禁止集合单调不减；删减即阻断） | `forbidden_dirs`, `forbidden_files` |
+| 非评测仓库总规模（含 `tests/dst/`） | `<= 42,000` LOC / `<= 1,950,000 B`（硬顶 `45k` LOC / `2.2 MiB`） | `max_total_loc`, `max_total_bytes` |
+| 评测套件（`tests/long_horizon/`、`benchmarks/`） | `<= 2,200` LOC / `<= 163,840 B`（硬顶 `5,000` LOC / `256 KiB`） | `max_eval_suite_*` |
 
 ### 四条不可妥协的工程铁律
 
-1. **单一权威运行时与反熵棘轮** — 严禁重新引入双语言运行时桥接或历史废弃目录；`.github/ratchet.json` 各项上限在同一里程碑内只降不升，且严守硬顶。
-2. **零文件锁与区域无关摘要** — 所有写操作必须经由 SQLite WAL 单写者组提交串行落盘（`loopd/src/` 禁用 `O_EXCL`、`flock`、`.ts-effect.lock`）；CAS 摘要采用 UTF-16 码元排序 + SHA-256（禁用 `.localeCompare()`）。
-3. **以真实执行验证取代形式化表演** — 任何缺陷修复必须先在 `tests/dst/` 中针对真实 SQLite WAL、真实 `loopd` UDS 守护进程或编译后的 `loopctl`/`loop-runner` 二进制构造可复现失败用例。
-4. **阻断式 CI 与零绕过** — 所有 PR 仅在全部阻断式 CI（`ci.yml` + `dco.yml`）变绿后合并；禁止 `--admin` 绕过、跳过检查以及 `runtime-main-*` / `desktop-main-*` 标签。
+1. **单一权威运行时与失败关闭反熵棘轮** — 严禁双语言桥接或历史目录回潮；`scripts/ratchet_check.py` 在 `--base-ref` 不可读时失败关闭，跨里程碑强制禁止集合单调不减，同里程碑内各项上限只降不升。
+2. **零文件锁与区域无关摘要** — 写操作经由 SQLite WAL 单写者 Actor 串行落盘（`loopd/src/` 与评测套件禁用 `O_EXCL`、`flock`、`.ts-effect.lock`、`.localeCompare()`）。
+3. **独立 Oracle 与负对照优先于形式化表演** — 任何正确性承诺均须在 `tests/dst/` 中针对真实 SQLite/UDS/Git 进程提供独立参考模型与负对照测试，证明回归可被检出。
+4. **阻断式 CI 与严格 DCO** — 所有 PR 仅在全部阻断式 CI（`ci.yml` + Git Trailer 校验作者一致的 `dco.yml`）变绿后合并；禁止 `--admin` 绕过与 `runtime-main-*` / `desktop-main-*` 标签。
 
 ### 永久非目标（永不进入 `loopd`）
 
-- **不做 UI 与桌面壳**：不包含 Web 控制台、工作台、Electron/Tauri 应用、系统安装器或自动更新器。
-- **内核不接聊天机器人与厂商 SDK**：不在 `loopd/src/` 中集成飞书/Lark、Slack、企微连接器或各厂商 LLM SDK 封装。
-- **不引入重型分布式基础设施与双运行时**：不强依赖 Postgres/Redis/Kafka/RisingWave 集群，不引入 Python/`pytest` 桥接、遥测上报或未执行的纯形式化证明演示。
+- **不做 UI、桌面壳与安装器**：不包含 Web 控制台、工作台、Electron/Tauri 应用或自动更新器。
+- **不做聊天机器人、厂商 SDK 与 KV-Cache 引擎**：不在 `loopd` 内集成飞书/Slack 连接器、厂商 LLM 封装或 GPU/SSD 物理 KV-Cache 卸载与分页算法。
+- **不强制探索流程、不引入重型分布式基础设施**：不对普通探索任务强制 Planner/Reviewer 仪式，不强依赖 Postgres/Redis/Kafka 集群，不引入 Python 桥接、遥测或未执行的 `.lean` 演示。

@@ -130,8 +130,8 @@ describe(`Long-Horizon Time-Compressed Chaos Suite (DST_SEED=${SEED})`, () => {
           const tok1 = Number(unwrapObj(await client.callOk("lease.acquire", { resource_key: `task:${taskId}`, owner: "w-r", ttl_ms: 30_000 }), "lease").fencing_token);
           await client.callOk("task.claim", { id: taskId, owner: "w-r", fencing_token: tok1 });
           const tFail = `turn-ct-${i}-r`;
-          await client.callOk("budget.admit", { goal_id: goalId, units, reserve: true, effect_id: `res-ct-${i}-r`, turn_id: tFail });
           await client.callOk("turn.begin", { id: tFail, goal_id: goalId, task_id: taskId, agent_id: "w-r" });
+          await client.callOk("budget.admit", { goal_id: goalId, units, reserve: true, effect_id: `res-ct-${i}-r`, turn_id: tFail });
           totalTurns += 1;
           const rep = await llm.invoke({ goal_id: goalId, task_id: taskId, turn_id: tFail, worker_id: "w-r", attempt: 1, fault: retrySet.get(i)!, tokens_hint: units });
           assert.ok(rep.http_status === 429 || rep.http_status === 529);
@@ -149,14 +149,15 @@ describe(`Long-Horizon Time-Compressed Chaos Suite (DST_SEED=${SEED})`, () => {
           const oldTok = Number(unwrapObj(await client.callOk("lease.acquire", { resource_key: `task:${taskId}`, owner: "w-stale", ttl_ms: 35 }), "lease").fencing_token);
           await client.callOk("task.claim", { id: taskId, owner: "w-stale", fencing_token: oldTok });
           const tOrph = `turn-ct-${i}-o`;
-          await client.callOk("budget.admit", { goal_id: goalId, units, reserve: true, effect_id: `res-ct-${i}-o`, turn_id: tOrph });
           await client.callOk("turn.begin", { id: tOrph, goal_id: goalId, task_id: taskId, agent_id: "w-stale" });
+          await client.callOk("budget.admit", { goal_id: goalId, units, reserve: true, effect_id: `res-ct-${i}-o`, turn_id: tOrph });
           totalTurns += 1;
           orphanedTurns.push(tOrph);
           const hang = llm.invoke({ goal_id: goalId, task_id: taskId, turn_id: tOrph, worker_id: "w-stale", attempt: 1, fault: "ambiguous_hang", tokens_hint: units });
           await sleep(45);
           const sw = await client.callOk("lease.sweep_expired", { backoff_ms: 15 });
-          assert.ok((sw.orphaned_turns as string[]).includes(tOrph) && (sw.reclaimed_tasks as string[]).includes(taskId) && Number(sw.released_reservations) >= 1);
+          assert.ok((sw.orphaned_turns as string[]).includes(tOrph) && (sw.reclaimed_tasks as string[]).includes(taskId));
+          expectedSpent += units;
           await hang;
           await client.callExpectError("turn.settle", { turn_id: tOrph, effect_id: `st-clobber-${i}`, status: "completed", result: { spoof: true } }, "CONFLICT");
           const late = await client.callOk("turn.settle", { turn_id: tOrph, effect_id: `st-late-${i}`, status: "completed", late_outcome: true, result: { late: true } });
@@ -173,8 +174,8 @@ describe(`Long-Horizon Time-Compressed Chaos Suite (DST_SEED=${SEED})`, () => {
         const turnId = `turn-ct-${i}-ok`, resEff = `res-ct-${i}-ok`;
         const spendParams = { goal_id: goalId, turn_id: turnId, todo_id: taskId, effect_id: `sp-ct-${i}-ok`, reservation_effect_id: resEff, units };
         const settleParams = { turn_id: turnId, effect_id: `st-ct-${i}-ok`, status: "completed", fencing_token: token, result: { task: taskId } };
-        await client.callOk("budget.admit", { goal_id: goalId, units, reserve: true, effect_id: resEff, turn_id: turnId });
         await client.callOk("turn.begin", { id: turnId, goal_id: goalId, task_id: taskId, agent_id: worker });
+        await client.callOk("budget.admit", { goal_id: goalId, units, reserve: true, effect_id: resEff, turn_id: turnId });
         totalTurns += 1;
         const rep = await llm.invoke({ goal_id: goalId, task_id: taskId, turn_id: turnId, worker_id: worker, attempt: 2, tokens_hint: units });
         await client.callOk("turn.record_event", { goal_id: goalId, turn_id: turnId, kind: "checkpoint", payload: { out: rep.output } });
@@ -207,7 +208,6 @@ describe(`Long-Horizon Time-Compressed Chaos Suite (DST_SEED=${SEED})`, () => {
           assert.equal(Number(unwrapObj(await client.callOk("budget.status", { goal_id: goalId }), "budget").spent_units), before);
         }
         await client.callOk("task.complete", { id: taskId, owner: worker, fencing_token: token });
-        await client.callOk("lease.release", { resource_key: `task:${taskId}`, owner: worker, fencing_token: token });
       }
 
       for (const sp of ackedSpends) assert.equal((await client.callOk("budget.spend", sp)).replayed, true);
@@ -216,24 +216,35 @@ describe(`Long-Horizon Time-Compressed Chaos Suite (DST_SEED=${SEED})`, () => {
 
       const { integrity } = loopd.verifySqliteIntegrity();
       const db = loopd.openDbReadOnly();
-      let zombies = 0, doubleDebits = 0, clobbered = 0, leakedRes = 0, lateEv = 0, receipts = 0;
+      let zombies = 0, clobbered = 0, leakedRes = 0, settledRes = 0, releasedRes = 0, lateEv = 0, receipts = 0;
       try {
         assert.equal((db.prepare("SELECT status FROM goals WHERE id = ?").get(goalId) as { status: string }).status, "completed");
         zombies = Number((db.prepare("SELECT COUNT(*) AS c FROM tasks WHERE goal_id = ? AND status != 'completed'").get(goalId) as { c: number }).c);
         const b = db.prepare("SELECT spent_units, reserved_units FROM budgets WHERE goal_id = ?").get(goalId) as { spent_units: number; reserved_units: number };
         const e = db.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(units), 0) AS s FROM budget_entries WHERE goal_id = ? AND voided = 0").get(goalId) as { n: number; s: number };
-        leakedRes = Number((db.prepare("SELECT COUNT(*) AS c FROM budget_reservations WHERE goal_id = ? AND status = 'active'").get(goalId) as { c: number }).c);
+        const resByStatus = new Map(
+          (db.prepare("SELECT status, COUNT(*) AS c FROM budget_reservations WHERE goal_id = ? GROUP BY status").all(goalId) as Array<{ status: string; c: number }>)
+            .map((r) => [r.status, Number(r.c)]),
+        );
+        leakedRes = resByStatus.get("active") ?? 0;
+        settledRes = resByStatus.get("settled") ?? 0;
+        releasedRes = resByStatus.get("released") ?? 0;
         receipts = Number((db.prepare("SELECT COUNT(*) AS c FROM idempotency_receipts").get() as { c: number }).c);
-        if (b.spent_units !== expectedSpent || e.s !== expectedSpent || e.n !== TOTAL || b.reserved_units !== 0) {
-          doubleDebits = Math.abs(b.spent_units - expectedSpent) + Math.abs(e.n - TOTAL);
-        }
+        const expectedEntries = TOTAL + unknownFaults;
+        assert.equal(b.spent_units, expectedSpent, `budgets.spent_units ${b.spent_units} != expected ${expectedSpent}`);
+        assert.equal(e.s, expectedSpent, `SUM(budget_entries) ${e.s} != expected ${expectedSpent}`);
+        assert.equal(e.n, expectedEntries, `COUNT(budget_entries) ${e.n} != expected ${expectedEntries}`);
+        assert.equal(b.reserved_units, 0, `budgets.reserved_units ${b.reserved_units} != 0`);
+        assert.equal(leakedRes, 0, `active budget_reservations ${leakedRes} != 0`);
+        assert.equal(settledRes, TOTAL + unknownFaults, `settled reservations ${settledRes} != ${TOTAL + unknownFaults}`);
+        assert.equal(releasedRes, retryFaults, `released reservations ${releasedRes} != ${retryFaults}`);
         for (const tid of orphanedTurns) {
           if ((db.prepare("SELECT status FROM turns WHERE id = ?").get(tid) as { status: string }).status !== "outcome_unknown") clobbered += 1;
         }
         lateEv = Number((db.prepare("SELECT COUNT(*) AS c FROM ledger_events WHERE goal_id = ? AND kind = 'turn.late_outcome'").get(goalId) as { c: number }).c);
       } finally { db.close(); }
 
-      assert.deepEqual([sigkills, retryFaults, unknownFaults, zombies, doubleDebits, leakedRes, clobbered, lateEv], [15, 5, 3, 0, 0, 0, 0, 3]);
+      assert.deepEqual([sigkills, retryFaults, unknownFaults, zombies, leakedRes, clobbered, lateEv], [15, 5, 3, 0, 0, 0, 3]);
       assert.equal(integrity, "ok");
 
       REPORTS.record({
@@ -438,6 +449,7 @@ describe(`Long-Horizon Time-Compressed Chaos Suite (DST_SEED=${SEED})`, () => {
           }
 
           const seqNo = ++turnCounter, turnId = `turn-mw-${seqNo}-${workerId}`, resEff = `res-mw-${seqNo}-${workerId}`;
+          await client.callOk("turn.begin", { id: turnId, goal_id: goalId, task_id: taskId, agent_id: workerId });
           const adm = await client.call("budget.admit", { goal_id: goalId, units: RESERVE, reserve: true, effect_id: resEff, turn_id: turnId });
           if (!adm.ok && adm.error?.code === "BUDGET_EXCEEDED") {
             budgetThrottles += 1;
@@ -449,7 +461,6 @@ describe(`Long-Horizon Time-Compressed Chaos Suite (DST_SEED=${SEED})`, () => {
           }
           assert.equal(adm.ok, true, `unexpected budget.admit error: ${JSON.stringify(adm.error)}`);
 
-          await client.callOk("turn.begin", { id: turnId, goal_id: goalId, task_id: taskId, agent_id: workerId });
           const shouldHandover = HANDOVER_TASKS.has(taskId) && !handoverOrigin.has(taskId);
           const reply = await llm.invoke({
             goal_id: goalId, task_id: taskId, turn_id: turnId, worker_id: workerId,
@@ -470,7 +481,6 @@ describe(`Long-Horizon Time-Compressed Chaos Suite (DST_SEED=${SEED})`, () => {
           await client.callOk("budget.spend", { goal_id: goalId, turn_id: turnId, todo_id: taskId, effect_id: `sp-mw-${seqNo}`, reservation_effect_id: resEff, units: ACTUAL });
           await client.callOk("turn.settle", { turn_id: turnId, effect_id: `st-mw-${seqNo}`, status: "completed", fencing_token: token, result: { worker: workerId } });
           await client.callOk("task.complete", { id: taskId, owner: workerId, fencing_token: token });
-          await client.callOk("lease.release", { resource_key: `task:${taskId}`, owner: workerId, fencing_token: token });
         }
         throw new Error(`${workerId} timed out before DAG completion`);
       };
@@ -529,8 +539,8 @@ describe(`Long-Horizon Time-Compressed Chaos Suite (DST_SEED=${SEED})`, () => {
         const tok = Number(unwrapObj(await client.callOk("lease.acquire", { resource_key: "task:t-stuck", owner: `stuck-${a}`, ttl_ms: 35 }), "lease").fencing_token);
         await client.callOk("task.claim", { id: "t-stuck", owner: `stuck-${a}`, fencing_token: tok });
         const tid = `turn-stuck-${a}`;
-        await client.callOk("budget.admit", { goal_id: gStuck, units: 100, reserve: true, effect_id: `res-stuck-${a}`, turn_id: tid });
         await client.callOk("turn.begin", { id: tid, goal_id: gStuck, task_id: "t-stuck", agent_id: `stuck-${a}` });
+        await client.callOk("budget.admit", { goal_id: gStuck, units: 100, reserve: true, effect_id: `res-stuck-${a}`, turn_id: tid });
         const hang = llm.invoke({ goal_id: gStuck, task_id: "t-stuck", turn_id: tid, worker_id: `stuck-${a}`, attempt: a, fault: "infinite_loop" });
         await sleep(45);
         assert.ok(((await client.callOk("lease.sweep_expired", { backoff_ms: 10 })).orphaned_turns as string[]).includes(tid));

@@ -40,6 +40,7 @@ bench: build-loopd build-loopctl
 	$(NODE) --no-warnings scripts/bench_loopd.mjs --markdown --ci-gate
 
 ratchet:
+	$(PYTHON) scripts/ratchet_check.py --self-test
 	$(PYTHON) scripts/ratchet_check.py
 
 clean:
@@ -55,5 +56,5 @@ help:
 	@echo "  test-go        Run Go vet and -race unit tests for cmd/loopctl and cmd/loop-runner"
 	@echo "  dst            Run Deterministic Simulation, SIGKILL, and CLI invariant suites"
 	@echo "  bench          Run UDS latency & WAL contention benchmark (--ci-gate)"
-	@echo "  ratchet        Run hard anti-entropy ratchet gate (v0.4 ceilings, <= 2.2 MiB hard cap)"
+	@echo "  ratchet        Run hard anti-entropy ratchet self-tests and gate (v0.5 caps, <= 2.2 MiB hard cap)"
 	@echo "  clean          Remove build artifacts (bin/, loopd/dist/)"

@@ -27,17 +27,32 @@ jobs:
       - name: Enforce hard anti-entropy ratchet invariants
         env:
           EVENT_NAME: ${{ github.event_name }}
-          BASE_REF: ${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          MG_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
         shell: bash
         run: |
           set -euo pipefail
-          BASE_REF="${BASE_REF#refs/heads/}"
-          if [[ "${EVENT_NAME}" == "pull_request" || "${EVENT_NAME}" == "merge_group" ]] && [[ -n "${BASE_REF}" ]]; then
-            git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
-            python3 scripts/ratchet_check.py --base-ref "refs/remotes/origin/${BASE_REF}"
-          else
-            python3 scripts/ratchet_check.py
+          python3 scripts/ratchet_check.py --self-test
+          python3 -O scripts/ratchet_check.py --self-test
+          ZERO_SHA="0000000000000000000000000000000000000000"
+          case "${EVENT_NAME}" in
+            pull_request) BASE_SHA="${PR_BASE_SHA}" ;;
+            merge_group) BASE_SHA="${MG_BASE_SHA}" ;;
+            push) BASE_SHA="${PUSH_BEFORE_SHA}" ;;
+            workflow_dispatch) BASE_SHA=$(git rev-parse --verify -q HEAD~1 || git rev-parse --verify HEAD) ;;
+            *)
+              echo "::error::Unsupported event for ratchet base resolution: '${EVENT_NAME}'" >&2
+              exit 1
+              ;;
+          esac
+          if [[ ! "${BASE_SHA}" =~ ^[0-9a-f]{40}$ ]] || [[ "${BASE_SHA}" == "${ZERO_SHA}" ]]; then
+            echo "::error::Missing or invalid immutable base SHA for ${EVENT_NAME}: '${BASE_SHA}'" >&2
+            exit 1
           fi
+          git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "${BASE_SHA}"
+          git cat-file -e "${BASE_SHA}^{commit}"
+          python3 scripts/ratchet_check.py --base-ref "${BASE_SHA}"
 
   loopd-build-and-dst:
     name: loopd Build & DST
@@ -47,7 +62,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@v6
         with:
-          node-version: "24"
+          node-version: "24.19.0"
           cache: npm
       - uses: actions/setup-go@v5
         with:
@@ -88,9 +103,10 @@ jobs:
           node benchmarks/live_pareto/observer_proxy.mjs --self-test
           node benchmarks/live_pareto/report.mjs --self-test
           node benchmarks/live_pareto/run_pareto.mjs --mock-upstream --cases 2 --arms plain,loopd-runner --out /tmp/pareto-ci
-      - name: Run ABBA perf report & experiment ratchet self-tests
+      - name: Run ABBA perf report, bench gate & experiment ratchet self-tests
         run: |
           node scripts/perf/report.mjs --self-test
+          node --no-warnings scripts/bench_loopd.mjs --self-test
           node --no-warnings scripts/experiment_ratchet.mjs --self-test
 
   loopctl-go:
@@ -131,7 +147,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@v6
         with:
-          node-version: "24"
+          node-version: "24.19.0"
           cache: npm
       - uses: actions/setup-go@v5
         with:
