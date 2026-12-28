@@ -239,20 +239,20 @@ func (c *Client) CallRaw(ctx context.Context, method string, rawParams json.RawM
 	limited := io.LimitReader(conn, MaxResponseBytes+1)
 	reader := bufio.NewReaderSize(limited, 4096)
 	line, err := reader.ReadBytes('\n')
+	if len(line) > MaxResponseBytes {
+		return nil, &TransportError{Op: "read response", Err: fmt.Errorf("response exceeds %d bytes", MaxResponseBytes)}
+	}
 	if err != nil {
 		if ctxErr := cctx.Err(); ctxErr != nil {
 			return nil, &TransportError{Op: "read response", Err: ctxErr}
 		}
-		if errors.Is(err, io.EOF) && len(bytes.TrimSpace(line)) > 0 {
-			// Accept a clean JSON response immediately followed by EOF.
-		} else if errors.Is(err, io.EOF) {
+		if errors.Is(err, io.EOF) {
 			return nil, &TransportError{Op: "read response", Err: io.ErrUnexpectedEOF}
-		} else {
-			return nil, &TransportError{Op: "read response", Err: err}
 		}
+		return nil, &TransportError{Op: "read response", Err: err}
 	}
-	if len(line) > MaxResponseBytes {
-		return nil, &TransportError{Op: "read response", Err: fmt.Errorf("response exceeds %d bytes", MaxResponseBytes)}
+	if len(line) == 0 || line[len(line)-1] != '\n' {
+		return nil, &TransportError{Op: "read response", Err: io.ErrUnexpectedEOF}
 	}
 
 	rawLine := bytes.TrimSpace(line)
@@ -269,7 +269,7 @@ func (c *Client) CallRaw(ctx context.Context, method string, rawParams json.RawM
 	if err := json.Unmarshal(rawLine, &wire); err != nil {
 		return nil, &TransportError{Op: "decode response", Err: err}
 	}
-	if wire.ID != "" && wire.ID != reqID {
+	if wire.ID != reqID {
 		return nil, &TransportError{
 			Op:  "verify response id",
 			Err: fmt.Errorf("expected %q, got %q", reqID, wire.ID),

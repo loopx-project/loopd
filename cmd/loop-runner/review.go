@@ -8,10 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -40,192 +38,331 @@ type ReviewVerdict struct {
 	ParseErr string   `json:"-"`
 }
 
-var (
-	reBoardSubjectSHA    = regexp.MustCompile(`\bsubject_sha=([0-9a-f]{40}|[0-9a-f]{64})\b`)
-	reBoardBranch        = regexp.MustCompile(`\bbranch=([A-Za-z0-9._/-]+)\b`)
-	reStrictArtifactRoot = regexp.MustCompile(`^artifact://sha256/([0-9a-f]{64})$`)
-)
+var reStrictArtifactRoot = regexp.MustCompile(`^artifact://sha256/([0-9a-f]{64})$`)
 
-func extractStringSlice(v any) []string {
-	var out []string
+// extractStrictArtifactRefs validates raw artifact_refs cardinality and element types BEFORE any normalization.
+func extractStrictArtifactRefs(v any) ([]string, error) {
+	var raw []string
 	switch x := v.(type) {
 	case []string:
-		for _, s := range x {
-			if t := strings.TrimSpace(s); t != "" {
-				out = append(out, t)
-			}
-		}
+		raw = x
 	case []any:
-		for _, item := range x {
-			if s, ok := item.(string); ok {
-				if t := strings.TrimSpace(s); t != "" {
-					out = append(out, t)
-				}
+		raw = make([]string, len(x))
+		for i, item := range x {
+			s, ok := item.(string)
+			if !ok {
+				return nil, fmt.Errorf("artifact_refs[%d] must be a string", i)
 			}
+			raw[i] = s
 		}
-	case string:
-		for _, part := range strings.Split(x, ",") {
-			if t := strings.TrimSpace(part); t != "" {
-				out = append(out, t)
-			}
-		}
+	default:
+		return nil, errors.New("artifact_refs must be a JSON string array")
 	}
-	return out
+	if len(raw) != 1 {
+		return nil, fmt.Errorf("expected exactly 1 artifact URI, got %d", len(raw))
+	}
+	if !reStrictArtifactRoot.MatchString(raw[0]) {
+		return nil, fmt.Errorf("invalid artifact URI %q (expected artifact://sha256/<64-hex>)", raw[0])
+	}
+	return []string{raw[0]}, nil
 }
 
-func parseCandidateFromAny(v any) *CandidateManifest {
+func parseStrictCandidateFromAny(v any) (*CandidateManifest, error) {
 	if v == nil {
-		return nil
+		return nil, errors.New("candidate is null")
 	}
 	b, err := json.Marshal(v)
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("marshal candidate: %w", err)
+	}
+	obj, err := decodeStrictSingleJSONObject(b)
+	if err != nil {
+		return nil, fmt.Errorf("candidate invalid JSON: %w", err)
+	}
+	allowed := map[string]bool{
+		"repo_id": true, "base_sha": true, "candidate_sha": true,
+		"artifact_digest": true, "verifier_version": true, "integration_of": true,
+	}
+	for k := range obj {
+		if !allowed[k] {
+			return nil, fmt.Errorf("candidate unexpected field %q", k)
+		}
 	}
 	var cm CandidateManifest
 	if err := json.Unmarshal(b, &cm); err != nil {
-		return nil
+		return nil, fmt.Errorf("decode candidate: %w", err)
 	}
-	if cm.CandidateSHA == "" && cm.RepoID == "" && cm.ArtifactDigest == "" {
-		return nil
+	if err := ValidateCandidateManifest(cm, true); err != nil {
+		return nil, err
 	}
-	return &cm
+	return &cm, nil
 }
 
-func extractReviewContext(task Task, defaultGateID string, targetTask *Task, snap BoardSnapshot) ReviewContext {
-	var rc ReviewContext
-	if task.Payload != nil {
-		if s, ok := task.Payload["gate_id"].(string); ok {
-			rc.GateID = strings.TrimSpace(s)
+func candidatesEqual(a, b *CandidateManifest) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.RepoID != b.RepoID || a.BaseSHA != b.BaseSHA || a.CandidateSHA != b.CandidateSHA ||
+		a.ArtifactDigest != b.ArtifactDigest || a.VerifierVersion != b.VerifierVersion ||
+		len(a.IntegrationOf) != len(b.IntegrationOf) {
+		return false
+	}
+	for i := range a.IntegrationOf {
+		if a.IntegrationOf[i] != b.IntegrationOf[i] {
+			return false
 		}
+	}
+	return true
+}
+
+// resolveReviewTargetID extracts the target task ID strictly from payload or a single depends_on entry.
+func resolveReviewTargetID(task Task) (string, string, bool, error) {
+	targetID := ""
+	if task.Payload != nil {
 		for _, k := range []string{"target_task_id", "subject_task_id", "review_task_id", "task_id"} {
-			if s, ok := task.Payload[k].(string); ok && strings.TrimSpace(s) != "" && strings.TrimSpace(s) != task.ID {
-				rc.TargetTaskID = strings.TrimSpace(s)
-				break
+			v, exists := task.Payload[k]
+			if !exists {
+				continue
+			}
+			s, ok := v.(string)
+			s = strings.TrimSpace(s)
+			if !ok || s == "" {
+				return "", "subject_unresolved", false, fmt.Errorf("payload.%s must be a non-empty string", k)
+			}
+			if s == task.ID {
+				return "", "subject_mismatch", false, fmt.Errorf("payload.%s cannot reference self (%s)", k, task.ID)
+			}
+			if targetID != "" && targetID != s {
+				return "", "subject_mismatch", false, fmt.Errorf("conflicting target task IDs (%q vs %q)", targetID, s)
+			}
+			targetID = s
+		}
+	}
+	if targetID == "" && len(task.DependsOn) == 1 {
+		if task.DependsOn[0] == task.ID {
+			return "", "subject_mismatch", false, errors.New("depends_on cannot reference self")
+		}
+		targetID = task.DependsOn[0]
+	}
+	return targetID, "", false, nil
+}
+
+// extractReviewSubject performs Sec 4.5 Step 1 subject validation before worktree checkout.
+func extractReviewSubject(task Task, targetTask *Task) (string, string, bool, error) {
+	if targetTask != nil {
+		if targetTask.ID == task.ID {
+			return "", "subject_mismatch", false, errors.New("review target task cannot be self")
+		}
+		if targetTask.Result == nil {
+			return "", "subject_unresolved", true, errors.New("target task has no result")
+		}
+		authSubj, ok := targetTask.Result["subject_sha"].(string)
+		if !ok || ValidateGitOID(authSubj) != nil {
+			return "", "subject_unresolved", true, errors.New("target task missing valid result.subject_sha")
+		}
+		if task.Payload != nil {
+			if v, exists := task.Payload["subject_sha"]; exists {
+				s, ok := v.(string)
+				if !ok || s != authSubj {
+					return "", "subject_mismatch", false, fmt.Errorf("payload subject_sha %v disagrees with target %s", v, authSubj)
+				}
 			}
 		}
-		if s, ok := task.Payload["subject_sha"].(string); ok {
-			rc.SubjectSHA = strings.TrimSpace(s)
+		return authSubj, "", false, nil
+	}
+	if task.Payload == nil {
+		return "", "subject_unresolved", true, errors.New("review task missing payload and target task")
+	}
+	subj, ok := task.Payload["subject_sha"].(string)
+	if !ok || ValidateGitOID(subj) != nil {
+		return "", "subject_unresolved", true, errors.New("review task missing valid subject_sha")
+	}
+	return subj, "", false, nil
+}
+
+// extractReviewContext binds formal review strictly to the authoritative target task record
+// (never board messages or candidate synthesis) and rejects any disagreement in review payload.
+func extractReviewContext(task Task, defaultGateID string, targetTask *Task, requireCandidate bool) (ReviewContext, string, bool, error) {
+	var rc ReviewContext
+	if task.Payload != nil {
+		if v, exists := task.Payload["gate_id"]; exists {
+			s, ok := v.(string)
+			if !ok {
+				return rc, "verification_rejected", false, errors.New("payload.gate_id must be a string")
+			}
+			rc.GateID = strings.TrimSpace(s)
 		}
 		if s, ok := task.Payload["branch"].(string); ok {
 			rc.Branch = strings.TrimSpace(s)
-		}
-		if s, ok := task.Payload["base_sha"].(string); ok {
-			rc.BaseSHA = strings.TrimSpace(s)
-		}
-		rc.ArtifactRefs = append(rc.ArtifactRefs, extractStringSlice(task.Payload["artifact_refs"])...)
-		if len(rc.ArtifactRefs) == 0 {
-			rc.ArtifactRefs = append(rc.ArtifactRefs, extractStringSlice(task.Payload["artifacts"])...)
-		}
-		if cm := parseCandidateFromAny(task.Payload["candidate"]); cm != nil {
-			rc.Candidate = cm
 		}
 	}
 	if rc.GateID == "" {
 		rc.GateID = strings.TrimSpace(defaultGateID)
 	}
 
-	// Authoritative target task binding (Sec 4.5): target task result.subject_sha,
-	// result.artifact_refs, and stored top-level candidate.
-	if targetTask != nil && targetTask.ID != task.ID {
-		if targetTask.Candidate != nil && rc.Candidate == nil {
+	readPayloadArtifacts := func() ([]string, bool, error) {
+		if task.Payload == nil {
+			return nil, false, nil
+		}
+		vRefs, hasRefs := task.Payload["artifact_refs"]
+		vArts, hasArts := task.Payload["artifacts"]
+		if !hasRefs && !hasArts {
+			return nil, false, nil
+		}
+		var out []string
+		if hasRefs {
+			arts, err := extractStrictArtifactRefs(vRefs)
+			if err != nil {
+				return nil, true, err
+			}
+			out = arts
+		}
+		if hasArts {
+			arts, err := extractStrictArtifactRefs(vArts)
+			if err != nil {
+				return nil, true, err
+			}
+			if hasRefs && arts[0] != out[0] {
+				return nil, true, fmt.Errorf("conflicting payload artifact_refs %q vs artifacts %q", out[0], arts[0])
+			}
+			out = arts
+		}
+		return out, true, nil
+	}
+
+	if targetTask != nil {
+		if targetTask.ID == task.ID {
+			return rc, "subject_mismatch", false, errors.New("review target task cannot be self")
+		}
+		rc.TargetTaskID = targetTask.ID
+		if targetTask.Result == nil {
+			return rc, "subject_unresolved", true, errors.New("target task has no result")
+		}
+		authSubj, ok := targetTask.Result["subject_sha"].(string)
+		if !ok || ValidateGitOID(authSubj) != nil {
+			return rc, "subject_unresolved", true, fmt.Errorf("target task missing valid result.subject_sha")
+		}
+		authArts, aErr := extractStrictArtifactRefs(targetTask.Result["artifact_refs"])
+		if aErr != nil {
+			return rc, "artifact_invalid", false, fmt.Errorf("target task result.artifact_refs invalid: %w", aErr)
+		}
+		authBase := ""
+		if v, exists := targetTask.Result["base_sha"]; exists && v != nil {
+			s, ok := v.(string)
+			if !ok || ValidateGitOID(s) != nil {
+				return rc, "artifact_invalid", false, errors.New("target task result.base_sha invalid")
+			}
+			authBase = s
+		}
+		var authCand *CandidateManifest
+		if targetTask.Candidate != nil {
+			if err := ValidateCandidateManifest(*targetTask.Candidate, true); err != nil {
+				return rc, "artifact_invalid", false, fmt.Errorf("target task candidate invalid: %w", err)
+			}
 			cp := *targetTask.Candidate
-			rc.Candidate = &cp
+			if authSubj != cp.CandidateSHA {
+				return rc, "subject_mismatch", false, errors.New("target task result.subject_sha != target candidate.candidate_sha")
+			}
+			if authArts[0] != "artifact://sha256/"+cp.ArtifactDigest {
+				return rc, "artifact_invalid", false, errors.New("target task result.artifact_refs != target candidate.artifact_digest")
+			}
+			if authBase != "" && authBase != cp.BaseSHA {
+				return rc, "artifact_invalid", false, errors.New("target task result.base_sha != target candidate.base_sha")
+			}
+			authBase = cp.BaseSHA
+			authCand = &cp
 		}
-		if rc.SubjectSHA == "" {
-			if targetTask.Result != nil {
-				if s, ok := targetTask.Result["subject_sha"].(string); ok {
-					rc.SubjectSHA = strings.TrimSpace(s)
+
+		// Compare every payload-supplied field against the authoritative target task record.
+		if task.Payload != nil {
+			if v, exists := task.Payload["subject_sha"]; exists {
+				s, ok := v.(string)
+				if !ok || s != authSubj {
+					return rc, "subject_mismatch", false, fmt.Errorf("payload subject_sha %v disagrees with target %s", v, authSubj)
 				}
 			}
-			if rc.SubjectSHA == "" && rc.Candidate != nil {
-				rc.SubjectSHA = rc.Candidate.CandidateSHA
-			}
-		}
-		if rc.BaseSHA == "" {
-			if targetTask.Result != nil {
-				if s, ok := targetTask.Result["base_sha"].(string); ok {
-					rc.BaseSHA = strings.TrimSpace(s)
+			if v, exists := task.Payload["base_sha"]; exists {
+				s, ok := v.(string)
+				if !ok || ValidateGitOID(s) != nil || (authBase != "" && s != authBase) {
+					return rc, "artifact_invalid", false, fmt.Errorf("payload base_sha %v disagrees with target %s", v, authBase)
 				}
 			}
-			if rc.BaseSHA == "" && rc.Candidate != nil {
-				rc.BaseSHA = rc.Candidate.BaseSHA
-			}
-		}
-		if len(rc.ArtifactRefs) == 0 {
-			if targetTask.Result != nil {
-				rc.ArtifactRefs = append(rc.ArtifactRefs, extractStringSlice(targetTask.Result["artifact_refs"])...)
-			}
-			if len(rc.ArtifactRefs) == 0 && rc.Candidate != nil && rc.Candidate.ArtifactDigest != "" {
-				rc.ArtifactRefs = []string{"artifact://sha256/" + rc.Candidate.ArtifactDigest}
-			}
-		}
-	}
-
-	// Single-source board fallback only if no target task was specified and payload lacked target fields.
-	if targetTask == nil && (rc.SubjectSHA == "" || len(rc.ArtifactRefs) == 0) {
-		for i := len(snap.UnreadMessages) - 1; i >= 0; i-- {
-			m := snap.UnreadMessages[i]
-			var msgSHA, msgBranch string
-			if match := reBoardSubjectSHA.FindStringSubmatch(m.Body); len(match) == 2 {
-				msgSHA = match[1]
-			}
-			if match := reBoardBranch.FindStringSubmatch(m.Body); len(match) == 2 {
-				msgBranch = match[1]
-			}
-			var msgArts []string
-			for _, a := range m.Artifacts {
-				if t := strings.TrimSpace(a); t != "" {
-					msgArts = append(msgArts, t)
+			if pArts, hasArts, err := readPayloadArtifacts(); hasArts {
+				if err != nil {
+					return rc, "artifact_invalid", false, fmt.Errorf("payload artifact_refs invalid: %w", err)
+				}
+				if pArts[0] != authArts[0] {
+					return rc, "artifact_invalid", false, fmt.Errorf("payload artifact_refs %q disagrees with target %q", pArts[0], authArts[0])
 				}
 			}
-			if msgSHA == "" && len(msgArts) == 0 {
-				continue
+			if v, exists := task.Payload["candidate"]; exists {
+				pCand, err := parseStrictCandidateFromAny(v)
+				if err != nil {
+					return rc, "artifact_invalid", false, fmt.Errorf("payload candidate invalid: %w", err)
+				}
+				if authCand == nil || !candidatesEqual(pCand, authCand) {
+					return rc, "artifact_invalid", false, errors.New("payload candidate disagrees with target task candidate")
+				}
 			}
-			if rc.SubjectSHA != "" && msgSHA != "" && rc.SubjectSHA != msgSHA {
-				continue
-			}
-			if rc.SubjectSHA == "" {
-				rc.SubjectSHA = msgSHA
-			}
-			if rc.Branch == "" {
-				rc.Branch = msgBranch
-			}
-			if len(rc.ArtifactRefs) == 0 {
-				rc.ArtifactRefs = append(rc.ArtifactRefs, msgArts...)
-			}
-			break
 		}
+		rc.SubjectSHA, rc.BaseSHA, rc.ArtifactRefs, rc.Candidate = authSubj, authBase, authArts, authCand
+	} else {
+		if task.Payload == nil {
+			return rc, "subject_unresolved", true, errors.New("review task missing payload and target task")
+		}
+		subj, ok := task.Payload["subject_sha"].(string)
+		if !ok || ValidateGitOID(subj) != nil {
+			return rc, "subject_unresolved", true, errors.New("review task missing valid subject_sha")
+		}
+		arts, hasArts, aErr := readPayloadArtifacts()
+		if !hasArts || aErr != nil {
+			return rc, "artifact_invalid", false, fmt.Errorf("review task artifact_refs invalid: %v", cmp.Or(aErr, errors.New("missing")))
+		}
+		base := ""
+		if v, exists := task.Payload["base_sha"]; exists && v != nil {
+			s, ok := v.(string)
+			if !ok || ValidateGitOID(s) != nil {
+				return rc, "artifact_invalid", false, errors.New("review task base_sha invalid")
+			}
+			base = s
+		}
+		var cand *CandidateManifest
+		if v, exists := task.Payload["candidate"]; exists {
+			c, err := parseStrictCandidateFromAny(v)
+			if err != nil {
+				return rc, "artifact_invalid", false, fmt.Errorf("review task candidate invalid: %w", err)
+			}
+			if subj != c.CandidateSHA {
+				return rc, "subject_mismatch", false, errors.New("payload subject_sha != candidate.candidate_sha")
+			}
+			if arts[0] != "artifact://sha256/"+c.ArtifactDigest {
+				return rc, "artifact_invalid", false, errors.New("payload artifact_refs != candidate.artifact_digest")
+			}
+			if base != "" && base != c.BaseSHA {
+				return rc, "artifact_invalid", false, errors.New("payload base_sha != candidate.base_sha")
+			}
+			base = c.BaseSHA
+			cand = c
+		}
+		rc.SubjectSHA, rc.BaseSHA, rc.ArtifactRefs, rc.Candidate = subj, base, arts, cand
 	}
 
-	if rc.Candidate != nil {
-		if rc.SubjectSHA == "" {
-			rc.SubjectSHA = rc.Candidate.CandidateSHA
-		}
-		if rc.BaseSHA == "" {
-			rc.BaseSHA = rc.Candidate.BaseSHA
-		}
-		if len(rc.ArtifactRefs) == 0 && rc.Candidate.ArtifactDigest != "" {
-			rc.ArtifactRefs = []string{"artifact://sha256/" + rc.Candidate.ArtifactDigest}
-		}
+	if requireCandidate && rc.Candidate == nil {
+		return rc, "artifact_invalid", false, errors.New("typed review requires authoritative candidate manifest")
 	}
-
-	dedup := make([]string, 0, len(rc.ArtifactRefs))
-	for _, ref := range rc.ArtifactRefs {
-		if !slices.Contains(dedup, ref) {
-			dedup = append(dedup, ref)
-		}
+	if rc.GateID == "" {
+		return rc, "verification_rejected", false, errors.New("formal review requires non-empty gate_id")
 	}
-	rc.ArtifactRefs = dedup
-	return rc
+	return rc, "", false, nil
 }
 
-// decodeStrictSingleJSONObject parses raw as exactly one UTF-8 JSON object with no duplicate keys
-// at any nesting depth and no trailing JSON tokens/prose.
+// decodeStrictSingleJSONObject parses raw as exactly one UTF-8 JSON object with optional
+// RFC 8259 JSON whitespace only (' ', '\t', '\r', '\n'), no duplicate keys, and no trailing tokens.
 func decodeStrictSingleJSONObject(raw []byte) (map[string]any, error) {
 	if !utf8.Valid(raw) {
 		return nil, errors.New("invalid UTF-8")
 	}
-	trimmed := bytes.TrimSpace(raw)
+	trimmed := bytes.Trim(raw, " \t\r\n")
 	if len(trimmed) == 0 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
 		return nil, errors.New("output must be a single JSON object")
 	}
@@ -303,35 +440,7 @@ func decodeStrictJSONValue(dec *json.Decoder, depth int) (any, error) {
 	}
 }
 
-func checkNoSymlinkDir(path string) error {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return err
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("symlink not allowed: %s", path)
-	}
-	if !info.IsDir() {
-		return fmt.Errorf("not a directory: %s", path)
-	}
-	return nil
-}
-
-func checkNoSymlinkRegularFile(path string) (os.FileInfo, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return nil, err
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("symlink not allowed: %s", path)
-	}
-	if !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("not a regular file: %s", path)
-	}
-	return info, nil
-}
-
-func parseStrictManifestBytes(raw []byte) (*EvidenceManifest, error) {
+func parseStrictManifestBytes(raw []byte, allowIntegration bool) (*EvidenceManifest, error) {
 	if len(raw) == 0 || raw[len(raw)-1] != '\n' {
 		return nil, errors.New("manifest.json must end with single LF")
 	}
@@ -341,8 +450,10 @@ func parseStrictManifestBytes(raw []byte) (*EvidenceManifest, error) {
 	}
 	allowed := map[string]bool{
 		"base_sha": true, "candidate_sha": true, "diff_bytes": true,
-		"diff_sha256": true, "format": true, "integration_of": true,
-		"repo_id": true, "verifier_version": true,
+		"diff_sha256": true, "format": true, "repo_id": true, "verifier_version": true,
+	}
+	if allowIntegration {
+		allowed["integration_of"] = true
 	}
 	for k := range obj {
 		if !allowed[k] {
@@ -350,87 +461,41 @@ func parseStrictManifestBytes(raw []byte) (*EvidenceManifest, error) {
 		}
 	}
 	getStr := func(k string) (string, error) {
-		v, ok := obj[k]
-		if !ok {
-			return "", fmt.Errorf("manifest.json missing %q", k)
+		if s, ok := obj[k].(string); ok {
+			return s, nil
 		}
-		s, ok := v.(string)
-		if !ok {
-			return "", fmt.Errorf("manifest.json %q must be string", k)
-		}
-		return s, nil
+		return "", fmt.Errorf("manifest.json missing/non-string %q", k)
 	}
 	getInt64 := func(k string) (int64, error) {
-		v, ok := obj[k]
+		num, ok := obj[k].(json.Number)
 		if !ok {
-			return 0, fmt.Errorf("manifest.json missing %q", k)
+			return 0, fmt.Errorf("manifest.json missing/non-integer %q", k)
 		}
-		num, ok := v.(json.Number)
-		if !ok {
-			return 0, fmt.Errorf("manifest.json %q must be integer", k)
-		}
-		n, err := num.Int64()
-		if err != nil {
-			return 0, fmt.Errorf("manifest.json %q invalid integer: %w", k, err)
-		}
-		return n, nil
+		return num.Int64()
 	}
-
-	baseSHA, err := getStr("base_sha")
-	if err != nil {
+	baseSHA, e1 := getStr("base_sha")
+	candSHA, e2 := getStr("candidate_sha")
+	diffSHA, e3 := getStr("diff_sha256")
+	repoID, e4 := getStr("repo_id")
+	verVersion, e5 := getStr("verifier_version")
+	diffBytes, e6 := getInt64("diff_bytes")
+	formatNum, e7 := getInt64("format")
+	if err := cmp.Or(e1, e2, e3, e4, e5, e6, e7); err != nil {
 		return nil, err
 	}
-	candSHA, err := getStr("candidate_sha")
-	if err != nil {
-		return nil, err
+	if formatNum != 1 || diffBytes < 0 || len(baseSHA) != len(candSHA) {
+		return nil, fmt.Errorf("manifest.json invalid format/diff_bytes/OID widths")
 	}
-	diffSHA, err := getStr("diff_sha256")
-	if err != nil {
-		return nil, err
-	}
-	repoID, err := getStr("repo_id")
-	if err != nil {
-		return nil, err
-	}
-	verVersion, err := getStr("verifier_version")
-	if err != nil {
-		return nil, err
-	}
-	diffBytes, err := getInt64("diff_bytes")
-	if err != nil {
-		return nil, err
-	}
-	formatNum, err := getInt64("format")
-	if err != nil {
-		return nil, err
-	}
-	if formatNum != 1 {
-		return nil, fmt.Errorf("manifest.json unsupported format %d (want 1)", formatNum)
-	}
-	if diffBytes < 0 {
-		return nil, fmt.Errorf("manifest.json negative diff_bytes %d", diffBytes)
-	}
-	if err := ValidateGitOID(baseSHA); err != nil {
-		return nil, fmt.Errorf("manifest.json base_sha: %w", err)
-	}
-	if err := ValidateGitOID(candSHA); err != nil {
-		return nil, fmt.Errorf("manifest.json candidate_sha: %w", err)
-	}
-	if len(baseSHA) != len(candSHA) {
-		return nil, errors.New("manifest.json base_sha and candidate_sha OID widths differ")
-	}
-	if err := ValidateSHA256Hex(diffSHA); err != nil {
-		return nil, fmt.Errorf("manifest.json diff_sha256: %w", err)
-	}
-	if err := ValidateRepoID(repoID); err != nil {
-		return nil, fmt.Errorf("manifest.json repo_id: %w", err)
-	}
-	if err := ValidateVerifierVersion(verVersion); err != nil {
-		return nil, fmt.Errorf("manifest.json verifier_version: %w", err)
+	if err := errors.Join(ValidateGitOID(baseSHA), ValidateGitOID(candSHA), ValidateSHA256Hex(diffSHA), ValidateRepoID(repoID), ValidateVerifierVersion(verVersion)); err != nil {
+		return nil, fmt.Errorf("manifest.json invalid field: %w", err)
 	}
 
 	var integrationOf []IntegrationInput
-	if rawInt, hasInt := obj["integration_of"]; hasInt {
+	if allowIntegration {
+		rawInt, hasInt := obj["integration_of"]
+		if !hasInt {
+			return nil, errors.New("manifest.json missing integration_of for integrated bundle")
+		}
 		arr, ok := rawInt.([]any)
 		if !ok {
 			return nil, errors.New("manifest.json integration_of must be array")
@@ -454,14 +519,8 @@ func parseStrictManifestBytes(raw []byte) (*EvidenceManifest, error) {
 	}
 
 	m := &EvidenceManifest{
-		BaseSHA:         baseSHA,
-		CandidateSHA:    candSHA,
-		DiffBytes:       diffBytes,
-		DiffSHA256:      diffSHA,
-		Format:          1,
-		IntegrationOf:   integrationOf,
-		RepoID:          repoID,
-		VerifierVersion: verVersion,
+		BaseSHA: baseSHA, CandidateSHA: candSHA, DiffBytes: diffBytes, DiffSHA256: diffSHA,
+		Format: 1, IntegrationOf: integrationOf, RepoID: repoID, VerifierVersion: verVersion,
 	}
 	canon, err := SerializeCanonicalManifest(*m)
 	if err != nil {
@@ -473,20 +532,15 @@ func parseStrictManifestBytes(raw []byte) (*EvidenceManifest, error) {
 	return m, nil
 }
 
-// VerifyReviewBundle executes Sec 4.5 steps 3–7:
-// - strict single URI artifact://sha256/<64-hex>
-// - symlink/path-escape-safe bundle resolution under <artifactDir>/sha256/<D>
-// - SHA-256 verification of raw manifest.json bytes == D (and Candidate.ArtifactDigest)
-// - strict canonical manifest validation + subject/repo/base/verifier_version/integration_of match
-// - streaming SHA-256 & byte-count check of diff.patch
-// - streaming verification of actual Git diff against base_sha..subject_sha
+// VerifyReviewBundle executes Sec 4.5 steps 3–7 using capability-FD no-follow opens
+// so validated file descriptors are the exact descriptors read and hashed.
 func VerifyReviewBundle(
 	ctx context.Context,
 	repo, artifactDir, subjectSHA, uri string,
 	expectedCandidate *CandidateManifest,
 	expectedRepoID, expectedBaseSHA, expectedVerifierVersion string,
 ) (*EvidenceManifest, error) {
-	m := reStrictArtifactRoot.FindStringSubmatch(strings.TrimSpace(uri))
+	m := reStrictArtifactRoot.FindStringSubmatch(uri)
 	if len(m) != 2 {
 		return nil, fmt.Errorf("invalid artifact URI %q (expected artifact://sha256/<64-hex>)", uri)
 	}
@@ -494,44 +548,45 @@ func VerifyReviewBundle(
 	if expectedCandidate != nil && expectedCandidate.ArtifactDigest != digest {
 		return nil, fmt.Errorf("artifact URI digest %s != candidate.artifact_digest %s", digest, expectedCandidate.ArtifactDigest)
 	}
-
-	artRoot, err := filepath.Abs(strings.TrimSpace(artifactDir))
-	if err != nil || strings.TrimSpace(artifactDir) == "" {
+	if strings.TrimSpace(artifactDir) == "" {
 		return nil, errors.New("artifact directory must be configured for bundle verification")
 	}
-	if err := checkNoSymlinkDir(artRoot); err != nil {
-		return nil, fmt.Errorf("artifact root invalid: %w", err)
-	}
-	shaDir := filepath.Join(artRoot, "sha256")
-	if err := checkNoSymlinkDir(shaDir); err != nil {
-		return nil, fmt.Errorf("artifact sha256 dir invalid: %w", err)
-	}
-	bundleDir := filepath.Join(shaDir, digest)
-	rel, err := filepath.Rel(artRoot, bundleDir)
-	if err != nil || strings.HasPrefix(rel, "..") || filepath.IsAbs(rel) {
-		return nil, fmt.Errorf("bundle path escape detected: %s", bundleDir)
-	}
-	if err := checkNoSymlinkDir(bundleDir); err != nil {
-		return nil, fmt.Errorf("bundle dir invalid: %w", err)
+	artRoot, err := filepath.Abs(strings.TrimSpace(artifactDir))
+	if err != nil {
+		return nil, fmt.Errorf("resolve artifact root: %w", err)
 	}
 
-	manifestPath := filepath.Join(bundleDir, "manifest.json")
-	mInfo, err := checkNoSymlinkRegularFile(manifestPath)
+	bh, err := openBundleHandle(artRoot, digest)
+	if err != nil {
+		return nil, err
+	}
+	defer bh.Close()
+
+	mf, mInfo, err := bh.OpenRegularFile("manifest.json")
 	if err != nil {
 		return nil, fmt.Errorf("manifest.json invalid: %w", err)
 	}
 	if mInfo.Size() > maxManifestFileBytes {
+		_ = mf.Close()
 		return nil, fmt.Errorf("manifest.json exceeds %d bytes", maxManifestFileBytes)
 	}
-	manifestRaw, err := os.ReadFile(manifestPath)
-	if err != nil {
-		return nil, fmt.Errorf("read manifest.json: %w", err)
+	manifestRaw, readErr := io.ReadAll(io.LimitReader(mf, maxManifestFileBytes+1))
+	closeErr := mf.Close()
+	if readErr != nil {
+		return nil, fmt.Errorf("read manifest.json: %w", readErr)
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("close manifest.json: %w", closeErr)
+	}
+	if len(manifestRaw) > maxManifestFileBytes {
+		return nil, fmt.Errorf("manifest.json exceeds %d bytes", maxManifestFileBytes)
 	}
 	if gotDigest := sha256HexBytes(manifestRaw); gotDigest != digest {
 		return nil, fmt.Errorf("manifest.json sha256 mismatch: disk=%s uri=%s", gotDigest, digest)
 	}
 
-	manifest, err := parseStrictManifestBytes(manifestRaw)
+	allowIntegration := expectedCandidate != nil && len(expectedCandidate.IntegrationOf) > 0
+	manifest, err := parseStrictManifestBytes(manifestRaw, allowIntegration)
 	if err != nil {
 		return nil, err
 	}
@@ -554,11 +609,9 @@ func VerifyReviewBundle(
 		if manifest.RepoID != expectedCandidate.RepoID ||
 			manifest.BaseSHA != expectedCandidate.BaseSHA ||
 			manifest.CandidateSHA != expectedCandidate.CandidateSHA ||
-			manifest.VerifierVersion != expectedCandidate.VerifierVersion {
+			manifest.VerifierVersion != expectedCandidate.VerifierVersion ||
+			len(manifest.IntegrationOf) != len(expectedCandidate.IntegrationOf) {
 			return nil, errors.New("manifest fields disagree with target candidate manifest")
-		}
-		if len(manifest.IntegrationOf) != len(expectedCandidate.IntegrationOf) {
-			return nil, errors.New("manifest integration_of length disagrees with target candidate")
 		}
 		for i := range manifest.IntegrationOf {
 			if manifest.IntegrationOf[i] != expectedCandidate.IntegrationOf[i] {
@@ -567,11 +620,11 @@ func VerifyReviewBundle(
 		}
 	}
 
-	diffPath := filepath.Join(bundleDir, "diff.patch")
-	if _, err := checkNoSymlinkRegularFile(diffPath); err != nil {
+	df, _, err := bh.OpenRegularFile("diff.patch")
+	if err != nil {
 		return nil, fmt.Errorf("diff.patch invalid: %w", err)
 	}
-	diskDiffSHA, diskDiffBytes, err := sha256HexFile(diffPath)
+	diskDiffSHA, diskDiffBytes, err := sha256HexOpenedFile(df)
 	if err != nil {
 		return nil, fmt.Errorf("hash diff.patch: %w", err)
 	}
@@ -579,7 +632,6 @@ func VerifyReviewBundle(
 		return nil, fmt.Errorf("diff.patch mismatch: disk=(%d,%s) manifest=(%d,%s)", diskDiffBytes, diskDiffSHA, manifest.DiffBytes, manifest.DiffSHA256)
 	}
 
-	// Verify actual Git diff matches diff.patch digest and length.
 	gitDiffSHA, gitDiffBytes, err := streamGitDiffToWriter(ctx, repo, canonicalDiffArgs(manifest.BaseSHA, subjectSHA), io.Discard)
 	if err != nil {
 		return nil, fmt.Errorf("recompute git diff for verification: %w", err)
@@ -587,7 +639,6 @@ func VerifyReviewBundle(
 	if gitDiffBytes != manifest.DiffBytes || gitDiffSHA != manifest.DiffSHA256 {
 		return nil, fmt.Errorf("git diff mismatch vs bundle diff.patch: git=(%d,%s) manifest=(%d,%s)", gitDiffBytes, gitDiffSHA, manifest.DiffBytes, manifest.DiffSHA256)
 	}
-
 	return manifest, nil
 }
 
@@ -603,88 +654,45 @@ func formatGutterField(b *strings.Builder, label, value string) {
 func FormatReviewFrame(rc ReviewContext) string {
 	var b strings.Builder
 	b.WriteString("=== REVIEW TARGET ===")
-	if rc.GateID != "" {
-		formatGutterField(&b, "gate_id", rc.GateID)
-	}
-	if rc.SubjectSHA != "" {
-		formatGutterField(&b, "subject_sha", rc.SubjectSHA)
-	}
-	if rc.Branch != "" {
-		formatGutterField(&b, "branch", rc.Branch)
-	}
-	if rc.BaseSHA != "" {
-		formatGutterField(&b, "base_sha", rc.BaseSHA)
-	}
-	if len(rc.ArtifactRefs) > 0 {
-		formatGutterField(&b, "artifact_refs", strings.Join(rc.ArtifactRefs, ", "))
+	for _, kv := range [][2]string{
+		{"gate_id", rc.GateID}, {"subject_sha", rc.SubjectSHA}, {"branch", rc.Branch},
+		{"base_sha", rc.BaseSHA}, {"artifact_refs", strings.Join(rc.ArtifactRefs, ", ")},
+	} {
+		if kv[1] != "" {
+			formatGutterField(&b, kv[0], kv[1])
+		}
 	}
 	b.WriteString("\n│ instructions: Review the target commit/artifacts independently and emit ONLY a single JSON object: {\"passed\": true|false, \"summary\": \"...\", \"issues\": [...]}")
 	b.WriteString("\n=== END REVIEW TARGET ===")
 	return b.String()
 }
 
-// ParseReviewVerdict enforces Sec 4.6 strict formal JSON verdict rules:
-// - clean exit 0, no truncation, valid UTF-8, <= 65536 bytes
-// - exactly one JSON object with optional surrounding whitespace (no fences/prose/trailing tokens)
-// - no duplicate JSON keys at any depth
-// - exact case-sensitive boolean "passed" field
+// ParseReviewVerdict enforces Sec 4.6 strict formal JSON verdict rules.
 func ParseReviewVerdict(out Outcome) ReviewVerdict {
 	s := strings.TrimSpace(strings.ReplaceAll(lineBreakReplacer.Replace(cmp.Or(out.Output, out.Reason, out.Stderr)), "\n", " "))
 	if runes := []rune(s); len(runes) > 240 {
 		s = string(append(runes[:240], '.', '.', '.'))
 	}
+	failV := func(msg string) ReviewVerdict {
+		return ReviewVerdict{Summary: s, Issues: []string{}, ParseErr: msg}
+	}
 	if out.Status != "completed" || out.ExitCode != 0 {
-		return ReviewVerdict{
-			Passed:   false,
-			Summary:  s,
-			Issues:   []string{},
-			FromJSON: false,
-			Valid:    false,
-			ParseErr: fmt.Sprintf("reviewer host did not exit cleanly (status=%s exit_code=%d)", out.Status, out.ExitCode),
-		}
+		return failV(fmt.Sprintf("reviewer host did not exit cleanly (status=%s exit_code=%d)", out.Status, out.ExitCode))
 	}
 	if out.Truncated || len(out.Output) > maxFormalVerdictBytes {
-		return ReviewVerdict{
-			Passed:   false,
-			Summary:  s,
-			Issues:   []string{},
-			FromJSON: false,
-			Valid:    false,
-			ParseErr: "reviewer stdout truncated or exceeds 65536 bytes",
-		}
+		return failV("reviewer stdout truncated or exceeds 65536 bytes")
 	}
 	obj, err := decodeStrictSingleJSONObject([]byte(out.Output))
 	if err != nil {
-		return ReviewVerdict{
-			Passed:   false,
-			Summary:  s,
-			Issues:   []string{},
-			FromJSON: false,
-			Valid:    false,
-			ParseErr: err.Error(),
-		}
+		return failV(err.Error())
 	}
 	passedRaw, exists := obj["passed"]
 	if !exists {
-		return ReviewVerdict{
-			Passed:   false,
-			Summary:  s,
-			Issues:   []string{},
-			FromJSON: false,
-			Valid:    false,
-			ParseErr: "verdict JSON missing required boolean field \"passed\"",
-		}
+		return failV(`verdict JSON missing required boolean field "passed"`)
 	}
 	passedBool, ok := passedRaw.(bool)
 	if !ok {
-		return ReviewVerdict{
-			Passed:   false,
-			Summary:  s,
-			Issues:   []string{},
-			FromJSON: false,
-			Valid:    false,
-			ParseErr: "verdict JSON \"passed\" field must be a boolean",
-		}
+		return failV(`verdict JSON "passed" field must be a boolean`)
 	}
 	summary := ""
 	if v, ok := obj["summary"].(string); ok {
@@ -700,13 +708,7 @@ func ParseReviewVerdict(out Outcome) ReviewVerdict {
 			}
 		}
 	}
-	return ReviewVerdict{
-		Passed:   passedBool,
-		Summary:  summary,
-		Issues:   issues,
-		FromJSON: true,
-		Valid:    true,
-	}
+	return ReviewVerdict{Passed: passedBool, Summary: summary, Issues: issues, FromJSON: true, Valid: true}
 }
 
 func isTargetRefError(err error) bool {

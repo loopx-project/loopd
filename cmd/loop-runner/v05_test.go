@@ -13,23 +13,36 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
 
 type mockCapture struct {
-	mu                     sync.Mutex
-	settle, fail, verify   M
-	complete               M
-	calls                  []rpcRecord
+	mu                           sync.Mutex
+	settle, fail, verify, complete M
+	calls                        []rpcRecord
 }
 
-func startSingleTaskMock(t *testing.T, goalID string, task M, override func(method string, params M) (any, *RPCError, bool)) (*mockServer, *mockCapture) {
+func mkTask(id, goal, cmd string) M {
+	return M{"id": id, "goal_id": goal, "title": id, "status": "pending", "payload": M{"cmd": cmd}}
+}
+
+func mkRunner(sock, goal, owner string, mod func(*Config)) (*Runner, *strings.Builder) {
+	cfg := Config{Socket: sock, GoalID: goal, Owner: owner, Adapter: "cmd", LeaseTTLMs: 60000, Once: true}
+	if mod != nil {
+		mod(&cfg)
+	}
+	var sb strings.Builder
+	return &Runner{Cfg: cfg, Client: &Client{Socket: sock, AuthToken: cfg.AuthToken}, Stderr: &sb}, &sb
+}
+
+func startSingleTaskMock(t *testing.T, goalID string, task M, override func(string, M) (any, *RPCError, bool)) (*mockServer, *mockCapture) {
 	t.Helper()
 	cap := &mockCapture{}
 	ms := startMockUDS(t, func(method string, params map[string]any) (any, *RPCError) {
 		if override != nil {
-			if res, err, handled := override(method, params); handled {
+			if res, err, ok := override(method, params); ok {
 				return res, err
 			}
 		}
@@ -75,31 +88,68 @@ func cleanupRetainedWT(repo, wt string) {
 	_ = os.RemoveAll(filepath.Dir(wt))
 }
 
+type rawReqFrame struct {
+	ID        string         `json:"id"`
+	Method    string         `json:"method"`
+	AuthToken string         `json:"auth_token"`
+	Params    map[string]any `json:"params"`
+}
+
+func startRawUDS(t *testing.T, handler func(net.Conn, rawReqFrame)) string {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "lr-raw-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sock := filepath.Join(dir, "d.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		os.RemoveAll(dir)
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close(); _ = os.RemoveAll(dir) })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				line, err := bufio.NewReader(conn).ReadBytes('\n')
+				if err != nil {
+					return
+				}
+				var req rawReqFrame
+				if json.Unmarshal(line, &req) == nil {
+					handler(conn, req)
+				}
+			}(c)
+		}
+	}()
+	return sock
+}
+
+func writeOKFrame(conn net.Conn, id string, res any) {
+	b, _ := json.Marshal(M{"id": id, "ok": true, "result": res})
+	_, _ = conn.Write(append(b, '\n'))
+}
+
 func TestP001PreserveFailureKeepsWorktreeAndForbidsComplete(t *testing.T) {
-	t.Run("git index.lock failure keeps uncommitted file, emits recovery_required, and survives second sweep", func(t *testing.T) {
+	t.Run("index.lock keeps file, emits recovery_required, survives second sweep", func(t *testing.T) {
 		repo, _ := initTestGitRepo(t)
-		ms, cap := startSingleTaskMock(t, "g-p0", M{
-			"id": "t-p0", "goal_id": "g-p0", "title": "Break git add", "status": "pending",
-			"payload": M{"cmd": `echo "precious-uncommitted-work" > valuable.txt && gitdir=$(git rev-parse --git-dir) && touch "$gitdir/index.lock"`},
-		}, nil)
-		var stderrBuf strings.Builder
-		r := &Runner{
-			Cfg:    Config{Socket: ms.sock, GoalID: "g-p0", Owner: "b-p0", Adapter: "cmd", Repo: repo, ArtifactDir: t.TempDir(), LeaseTTLMs: 60000, Once: true},
-			Client: &Client{Socket: ms.sock}, Stderr: &stderrBuf,
-		}
-		if err := r.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "preserve_failed") {
-			t.Fatalf("expected preserve_failed error (exit 1), got %v", err)
-		}
-		if cap.complete != nil {
-			t.Fatalf("P0-01 VIOLATION: task.complete called after preservation failure")
+		ms, cap := startSingleTaskMock(t, "g-p0", mkTask("t-p0", "g-p0", `echo "precious-uncommitted-work" > valuable.txt && touch "$(git rev-parse --git-dir)/index.lock"`), nil)
+		r, sb := mkRunner(ms.sock, "g-p0", "b-p0", func(c *Config) { c.Repo, c.ArtifactDir = repo, t.TempDir() })
+		if err := r.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "preserve_failed") || cap.complete != nil {
+			t.Fatalf("expected preserve_failed without complete, err=%v complete=%#v", err, cap.complete)
 		}
 		recPath, _ := cap.settle["worktree_path"].(string)
-		if cap.settle["status"] != "failed" || cap.settle["failure_class"] != "preserve_failed" || !filepath.IsAbs(recPath) {
-			t.Fatalf("expected turn.settle(failed, preserve_failed, abs worktree_path), got %#v", cap.settle)
-		}
 		t.Cleanup(func() { cleanupRetainedWT(repo, recPath) })
+		if cap.settle["status"] != "failed" || cap.settle["failure_class"] != "preserve_failed" || !filepath.IsAbs(recPath) {
+			t.Fatalf("bad settle: %#v", cap.settle)
+		}
 		if cap.fail == nil || cap.fail["failure_class"] != "preserve_failed" || cap.fail["auto_requeue"] != false {
-			t.Fatalf("expected task.fail(preserve_failed, auto_requeue=false), got %#v", cap.fail)
+			t.Fatalf("bad fail: %#v", cap.fail)
 		}
 		var diag struct {
 			Event        string `json:"event"`
@@ -107,149 +157,122 @@ func TestP001PreserveFailureKeepsWorktreeAndForbidsComplete(t *testing.T) {
 			FailureClass string `json:"failure_class"`
 			WorktreePath string `json:"worktree_path"`
 		}
-		if err := json.Unmarshal([]byte(strings.TrimSpace(stderrBuf.String())), &diag); err != nil || diag.Event != "recovery_required" || diag.TaskID != "t-p0" || diag.FailureClass != "preserve_failed" || diag.WorktreePath != recPath {
-			t.Fatalf("unexpected recovery_required stderr: %+v err=%v (%q)", diag, err, stderrBuf.String())
+		if err := json.Unmarshal([]byte(strings.TrimSpace(sb.String())), &diag); err != nil || diag.Event != "recovery_required" || diag.TaskID != "t-p0" || diag.FailureClass != "preserve_failed" || diag.WorktreePath != recPath {
+			t.Fatalf("bad recovery_required: %+v err=%v (%q)", diag, err, sb.String())
 		}
 		if got, err := os.ReadFile(filepath.Join(recPath, "valuable.txt")); err != nil || strings.TrimSpace(string(got)) != "precious-uncommitted-work" {
-			t.Fatalf("P0-01 VIOLATION: valuable.txt lost: %q err=%v", string(got), err)
+			t.Fatalf("valuable.txt lost: %q err=%v", string(got), err)
 		}
 		var marker runStateMarker
 		raw, err := os.ReadFile(filepath.Join(filepath.Dir(recPath), runStateFilename))
 		if err != nil || json.Unmarshal(raw, &marker) != nil || marker.CleanupAllowed {
-			t.Fatalf("expected cleanup_allowed=false in state.json, got %+v err=%v", marker, err)
+			t.Fatalf("expected cleanup_allowed=false: %+v err=%v", marker, err)
 		}
 		marker.PID = 999999999
 		_ = writeRunStateMarker(filepath.Dir(recPath), marker)
 		if swept, err := SweepOrphanWorktrees(context.Background(), repo, nil); err != nil || swept != 0 {
-			t.Fatalf("second startup sweep must retain recovery worktree: swept=%d err=%v", swept, err)
+			t.Fatalf("second sweep must retain: swept=%d err=%v", swept, err)
 		}
 		if _, err := os.Stat(filepath.Join(recPath, "valuable.txt")); err != nil {
-			t.Fatalf("valuable.txt vanished after second startup sweep: %v", err)
+			t.Fatalf("valuable.txt vanished after sweep: %v", err)
 		}
 	})
 
-	t.Run("unwritable artifact dir prevents publishing unverified URIs and retains worktree", func(t *testing.T) {
+	t.Run("unwritable artifact dir retains worktree without publishing URIs", func(t *testing.T) {
 		repo, _ := initTestGitRepo(t)
-		blockingFile := filepath.Join(t.TempDir(), "not-a-dir")
-		_ = os.WriteFile(blockingFile, []byte("block"), 0o644)
-		ms, cap := startSingleTaskMock(t, "g-af", M{
-			"id": "t-af", "goal_id": "g-af", "title": "Write", "status": "pending",
-			"payload": M{"cmd": "echo hi > a.txt"},
-		}, nil)
-		var stderrBuf strings.Builder
-		r := &Runner{
-			Cfg:    Config{Socket: ms.sock, GoalID: "g-af", Owner: "b-af", Adapter: "cmd", Repo: repo, ArtifactDir: blockingFile, LeaseTTLMs: 60000, Once: true},
-			Client: &Client{Socket: ms.sock}, Stderr: &stderrBuf,
-		}
+		block := filepath.Join(t.TempDir(), "not-a-dir")
+		_ = os.WriteFile(block, []byte("x"), 0o644)
+		ms, cap := startSingleTaskMock(t, "g-af", mkTask("t-af", "g-af", "echo hi > a.txt"), nil)
+		r, _ := mkRunner(ms.sock, "g-af", "b-af", func(c *Config) { c.Repo, c.ArtifactDir = repo, block })
 		if err := r.Run(context.Background()); err == nil || cap.complete != nil {
-			t.Fatalf("expected error without task.complete, complete=%#v", cap.complete)
+			t.Fatalf("expected fail without complete: %#v", cap.complete)
 		}
 		if resObj, _ := cap.settle["result"].(map[string]any); resObj["artifact_refs"] != nil {
 			t.Fatalf("published unconfirmed artifact_refs: %#v", resObj["artifact_refs"])
 		}
 		recPath, _ := cap.settle["worktree_path"].(string)
 		t.Cleanup(func() { cleanupRetainedWT(repo, recPath) })
-		if recPath == "" {
-			t.Fatalf("expected retained worktree_path")
-		}
-		if _, err := os.Stat(recPath); err != nil {
-			t.Fatalf("retained worktree missing: %v", err)
+		if recPath == "" || func() error { _, e := os.Stat(recPath); return e }() != nil {
+			t.Fatalf("retained worktree missing: %q", recPath)
 		}
 	})
 
-	t.Run("recovery-ref CAS collision leaves existing ref unchanged and fails preservation", func(t *testing.T) {
+	t.Run("recovery-ref CAS collision preserves existing ref and fails", func(t *testing.T) {
 		repo, baseSHA := initTestGitRepo(t)
 		script := fmt.Sprintf(`python3 -c 'import hashlib,os,subprocess; k=hashlib.sha256((os.environ["LOOP_TASK_ID"]+"\x00"+os.environ["LOOP_TURN_ID"]).encode()).hexdigest(); subprocess.check_call(["git","update-ref","refs/loopd/recovery/"+k,%q])' && echo x > c.txt`, baseSHA)
-		ms, cap := startSingleTaskMock(t, "g-cas", M{
-			"id": "t-cas", "goal_id": "g-cas", "title": "CAS", "status": "pending", "payload": M{"cmd": script},
-		}, nil)
-		var stderrBuf strings.Builder
-		r := &Runner{
-			Cfg:    Config{Socket: ms.sock, GoalID: "g-cas", Owner: "b-cas", Adapter: "cmd", Repo: repo, ArtifactDir: t.TempDir(), LeaseTTLMs: 60000, Once: true},
-			Client: &Client{Socket: ms.sock}, Stderr: &stderrBuf,
-		}
+		ms, cap := startSingleTaskMock(t, "g-cas", mkTask("t-cas", "g-cas", script), nil)
+		r, _ := mkRunner(ms.sock, "g-cas", "b-cas", func(c *Config) { c.Repo, c.ArtifactDir = repo, t.TempDir() })
 		if err := r.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "preserve_failed") || cap.complete != nil {
-			t.Fatalf("expected preserve_failed without task.complete")
+			t.Fatalf("expected preserve_failed without complete")
 		}
 		recPath, _ := cap.settle["worktree_path"].(string)
 		t.Cleanup(func() { cleanupRetainedWT(repo, recPath) })
 		recRef := RecoveryRefName(ComputeRunKey("t-cas", fmt.Sprint(cap.settle["turn_id"])))
 		if got := runGitOut(t, repo, "rev-parse", "--verify", recRef); got != baseSHA {
-			t.Fatalf("CAS collision moved existing ref %s from %s to %s", recRef, baseSHA, got)
+			t.Fatalf("CAS collision moved %s: %s -> %s", recRef, baseSHA, got)
 		}
 	})
 }
 
 func TestP102LeaseHeartbeatAndPostLeaseLossProtection(t *testing.T) {
-	t.Run("P2-09 first renew fires when pre-exec RPCs exceed half TTL", func(t *testing.T) {
+	t.Run("P2-09 first renew fires when pre-exec exceeds half TTL", func(t *testing.T) {
 		var renews atomic.Int32
-		ms, cap := startSingleTaskMock(t, "g-p209", M{
-			"id": "t-p209", "goal_id": "g-p209", "title": "Slow setup", "status": "pending", "payload": M{"cmd": "sleep 0.12; echo ok"},
-		}, func(method string, params M) (any, *RPCError, bool) {
-			if method == "task.claim" {
+		ms, cap := startSingleTaskMock(t, "g-p209", mkTask("t-p209", "g-p209", "sleep 0.12; echo ok"), func(m string, p M) (any, *RPCError, bool) {
+			if m == "task.claim" {
 				time.Sleep(130 * time.Millisecond)
 				return M{"task": M{"id": "t-p209", "status": "claimed"}}, nil, true
 			}
-			if method == "lease.renew" {
+			if m == "lease.renew" {
 				renews.Add(1)
 				return M{"lease": M{"fencing_token": 1}}, nil, true
 			}
 			return nil, nil, false
 		})
-		r := &Runner{Cfg: Config{Socket: ms.sock, GoalID: "g-p209", Owner: "w1", Adapter: "cmd", LeaseTTLMs: 220, Once: true}, Client: &Client{Socket: ms.sock}}
+		r, _ := mkRunner(ms.sock, "g-p209", "w1", func(c *Config) { c.LeaseTTLMs = 220 })
 		if err := r.Run(context.Background()); err != nil || renews.Load() < 1 || cap.complete == nil {
-			t.Fatalf("expected renew during slow setup and completion, err=%v renews=%d", err, renews.Load())
+			t.Fatalf("expected renew and complete: err=%v renews=%d", err, renews.Load())
 		}
 	})
 
-	t.Run("P1-02 heartbeat stays alive during slow post-execution RPCs", func(t *testing.T) {
-		var renewsDuringPost atomic.Int32
+	t.Run("P1-02 heartbeat stays alive during slow post-exec RPCs", func(t *testing.T) {
+		var renews atomic.Int32
 		var inPost atomic.Bool
-		ms, cap := startSingleTaskMock(t, "g-post", M{
-			"id": "t-post", "goal_id": "g-post", "title": "Slow post", "status": "pending", "payload": M{"cmd": "echo fast"},
-		}, func(method string, params M) (any, *RPCError, bool) {
-			if method == "turn.record_event" {
+		ms, cap := startSingleTaskMock(t, "g-post", mkTask("t-post", "g-post", "echo fast"), func(m string, p M) (any, *RPCError, bool) {
+			if m == "turn.record_event" {
 				inPost.Store(true)
 				time.Sleep(240 * time.Millisecond)
 				inPost.Store(false)
 				return M{"event": M{"seq": 1}}, nil, true
 			}
-			if method == "lease.renew" {
+			if m == "lease.renew" {
 				if inPost.Load() {
-					renewsDuringPost.Add(1)
+					renews.Add(1)
 				}
 				return M{"lease": M{"fencing_token": 1}}, nil, true
 			}
 			return nil, nil, false
 		})
-		r := &Runner{Cfg: Config{Socket: ms.sock, GoalID: "g-post", Owner: "w1", Adapter: "cmd", LeaseTTLMs: 160, Once: true}, Client: &Client{Socket: ms.sock}}
-		if err := r.Run(context.Background()); err != nil || renewsDuringPost.Load() < 1 || cap.complete == nil {
-			t.Fatalf("expected post-exec renew and completion, err=%v renews=%d", err, renewsDuringPost.Load())
+		r, _ := mkRunner(ms.sock, "g-post", "w1", func(c *Config) { c.LeaseTTLMs = 160 })
+		if err := r.Run(context.Background()); err != nil || renews.Load() < 1 || cap.complete == nil {
+			t.Fatalf("expected post-exec renew and complete: err=%v renews=%d", err, renews.Load())
 		}
 	})
 
-	t.Run("P1-02 lease loss retains worktree, leaves shared branch untouched, and sends zero terminal RPCs", func(t *testing.T) {
+	t.Run("P1-02 lease loss retains worktree, leaves shared branch untouched, sends zero terminal RPCs", func(t *testing.T) {
 		repo, baseSHA := initTestGitRepo(t)
-		sharedBranch := "loopd-work/t-ll-a1"
-		runGitOut(t, repo, "branch", sharedBranch, baseSHA)
-		ms, _ := startSingleTaskMock(t, "g-ll", M{
-			"id": "t-ll", "goal_id": "g-ll", "title": "Lose lease", "status": "pending", "payload": M{"cmd": "echo stale-work > stale.txt && sleep 0.35"},
-		}, func(method string, params M) (any, *RPCError, bool) {
-			if method == "lease.renew" {
+		runGitOut(t, repo, "branch", "loopd-work/t-ll-a1", baseSHA)
+		ms, _ := startSingleTaskMock(t, "g-ll", mkTask("t-ll", "g-ll", "echo stale-work > stale.txt && sleep 0.35"), func(m string, p M) (any, *RPCError, bool) {
+			if m == "lease.renew" {
 				return nil, &RPCError{Code: "LEASE_EXPIRED", Message: "superseded"}, true
 			}
 			return nil, nil, false
 		})
-		var stderrBuf strings.Builder
-		r := &Runner{
-			Cfg:    Config{Socket: ms.sock, GoalID: "g-ll", Owner: "stale-w", Adapter: "cmd", Repo: repo, LeaseTTLMs: 160, Once: true, KillGrace: 80 * time.Millisecond},
-			Client: &Client{Socket: ms.sock}, Stderr: &stderrBuf,
-		}
+		r, sb := mkRunner(ms.sock, "g-ll", "stale-w", func(c *Config) { c.Repo, c.LeaseTTLMs, c.KillGrace = repo, 160, 80*time.Millisecond })
 		if err := r.Run(context.Background()); err == nil || !strings.Contains(err.Error(), "lease_lost") {
-			t.Fatalf("expected lease_lost error, got %v", err)
+			t.Fatalf("expected lease_lost, got %v", err)
 		}
-		if gotSHA := runGitOut(t, repo, "rev-parse", "refs/heads/"+sharedBranch); gotSHA != baseSHA {
-			t.Fatalf("shared branch moved after lease loss: %s -> %s", baseSHA, gotSHA)
+		if got := runGitOut(t, repo, "rev-parse", "refs/heads/loopd-work/t-ll-a1"); got != baseSHA {
+			t.Fatalf("shared branch moved: %s -> %s", baseSHA, got)
 		}
 		for _, c := range ms.Calls() {
 			if strings.Contains("|turn.settle|task.complete|task.fail|task.requeue|budget.spend|budget.release|verify.record_result|lease.release|", "|"+c.Method+"|") {
@@ -261,57 +284,55 @@ func TestP102LeaseHeartbeatAndPostLeaseLossProtection(t *testing.T) {
 			FailureClass string `json:"failure_class"`
 			WorktreePath string `json:"worktree_path"`
 		}
-		if err := json.Unmarshal([]byte(strings.TrimSpace(stderrBuf.String())), &diag); err != nil || diag.Event != "recovery_required" || diag.FailureClass != "lease_lost" || diag.WorktreePath == "" {
-			t.Fatalf("unexpected recovery_required JSON: %+v err=%v", diag, err)
+		if err := json.Unmarshal([]byte(strings.TrimSpace(sb.String())), &diag); err != nil || diag.Event != "recovery_required" || diag.FailureClass != "lease_lost" || diag.WorktreePath == "" {
+			t.Fatalf("bad recovery_required: %+v err=%v", diag, err)
 		}
 		t.Cleanup(func() { cleanupRetainedWT(repo, diag.WorktreePath) })
 		if b, err := os.ReadFile(filepath.Join(diag.WorktreePath, "stale.txt")); err != nil || strings.TrimSpace(string(b)) != "stale-work" {
-			t.Fatalf("retained worktree missing stale.txt: %q err=%v", string(b), err)
+			t.Fatalf("stale.txt lost: %q err=%v", string(b), err)
 		}
 	})
 }
 
 func TestP103P104P105ReviewerStrictVerification(t *testing.T) {
-	t.Run("P1-03 missing subject_sha fails subject_unresolved (auto_requeue=true) without running adapter", func(t *testing.T) {
+	t.Run("P1-03 missing subject_sha fails subject_unresolved (auto_requeue=true)", func(t *testing.T) {
 		repo, _ := initTestGitRepo(t)
-		ranMarker := filepath.Join(t.TempDir(), "ran.txt")
-		ms, cap := startSingleTaskMock(t, "g-miss", M{
-			"id": "t-miss", "goal_id": "g-miss", "title": "Missing SHA", "status": "pending",
-			"payload": M{"gate_id": "gate-1", "subject_sha": strings.Repeat("d", 40), "cmd": fmt.Sprintf(`echo ran > %q; printf '{"passed":true}'`, ranMarker)},
-		}, nil)
-		r := &Runner{Cfg: Config{Socket: ms.sock, GoalID: "g-miss", Owner: "rev-1", Adapter: "cmd", Mode: "reviewer", Repo: repo, LeaseTTLMs: 60000, Once: true}, Client: &Client{Socket: ms.sock}}
-		if err := r.Run(context.Background()); err == nil {
-			t.Fatalf("expected error on subject_unresolved")
+		ran := filepath.Join(t.TempDir(), "ran.txt")
+		tk := M{"id": "t-miss", "goal_id": "g-miss", "title": "Miss", "status": "pending",
+			"payload": M{"gate_id": "gate-1", "subject_sha": strings.Repeat("d", 40), "cmd": fmt.Sprintf(`echo ran > %q; printf '{"passed":true}'`, ran)}}
+		ms, cap := startSingleTaskMock(t, "g-miss", tk, nil)
+		r, _ := mkRunner(ms.sock, "g-miss", "rev-1", func(c *Config) { c.Mode, c.Repo = "reviewer", repo })
+		if err := r.Run(context.Background()); err == nil || cap.verify != nil || cap.fail["failure_class"] != "subject_unresolved" || cap.fail["auto_requeue"] != true {
+			t.Fatalf("bad subject_unresolved: err=%v verify=%#v fail=%#v", err, cap.verify, cap.fail)
 		}
-		if _, err := os.Stat(ranMarker); !errors.Is(err, os.ErrNotExist) || cap.verify != nil {
-			t.Fatalf("adapter ran or verify called on missing subject_sha")
-		}
-		if cap.fail == nil || cap.fail["failure_class"] != "subject_unresolved" || cap.fail["auto_requeue"] != true {
-			t.Fatalf("expected subject_unresolved auto_requeue=true, got %#v", cap.fail)
+		if _, err := os.Stat(ran); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("adapter must not run on missing subject_sha")
 		}
 	})
 
-	t.Run("P1-03 post-run HEAD mutation fails subject_mismatch and blocks verify.record_result", func(t *testing.T) {
+	t.Run("P1-03/P0-01C post-run HEAD mutation fails subject_mismatch and retains worktree", func(t *testing.T) {
 		repo, baseSHA := initTestGitRepo(t)
 		artDir := t.TempDir()
 		digest, _, _, err := publishArtifactBundle(context.Background(), repo, repo, artDir, baseSHA, baseSHA, "local", "v1")
 		if err != nil {
 			t.Fatal(err)
 		}
-		ms, cap := startSingleTaskMock(t, "g-tamp", M{
-			"id": "t-tamp", "goal_id": "g-tamp", "title": "Tamper HEAD", "status": "pending",
-			"payload": M{
-				"gate_id": "gate-1", "subject_sha": baseSHA, "artifact_refs": []string{"artifact://sha256/" + digest},
-				"cmd": `git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit --allow-empty -m tamper >/dev/null && printf '{"passed":true}'`,
-			},
-		}, nil)
-		r := &Runner{Cfg: Config{Socket: ms.sock, GoalID: "g-tamp", Owner: "rev-1", Adapter: "cmd", Mode: "reviewer", Repo: repo, ArtifactDir: artDir, LeaseTTLMs: 60000, Once: true}, Client: &Client{Socket: ms.sock}}
+		tk := M{"id": "t-tamp", "goal_id": "g-tamp", "title": "Tamper", "status": "pending",
+			"payload": M{"gate_id": "gate-1", "subject_sha": baseSHA, "artifact_refs": []string{"artifact://sha256/" + digest},
+				"cmd": `git -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit --allow-empty -m tamper >/dev/null && printf '{"passed":true}'`}}
+		ms, cap := startSingleTaskMock(t, "g-tamp", tk, nil)
+		r, _ := mkRunner(ms.sock, "g-tamp", "rev-1", func(c *Config) { c.Mode, c.Repo, c.ArtifactDir = "reviewer", repo, artDir })
 		if err := r.Run(context.Background()); err == nil || cap.verify != nil || cap.fail["failure_class"] != "subject_mismatch" || cap.fail["auto_requeue"] != false {
-			t.Fatalf("expected subject_mismatch without verify, verify=%#v fail=%#v", cap.verify, cap.fail)
+			t.Fatalf("expected subject_mismatch without verify: verify=%#v fail=%#v", cap.verify, cap.fail)
+		}
+		wtPath, _ := cap.settle["worktree_path"].(string)
+		t.Cleanup(func() { cleanupRetainedWT(repo, wtPath) })
+		if wtPath == "" || func() error { _, e := os.Stat(wtPath); return e }() != nil {
+			t.Fatalf("P0-01C violation: reviewer worktree not retained: %q", wtPath)
 		}
 	})
 
-	t.Run("P1-04 tampered diff, symlink substitution, and verifier contract mismatch fail artifact_invalid", func(t *testing.T) {
+	t.Run("P1-04 tampered diff, symlink substitution, verifier_version mismatch fail artifact_invalid", func(t *testing.T) {
 		repo, baseSHA := initTestGitRepo(t)
 		artDir := t.TempDir()
 		digest, bdir, _, err := publishArtifactBundle(context.Background(), repo, repo, artDir, baseSHA, baseSHA, "local", "v1")
@@ -340,7 +361,7 @@ func TestP103P104P105ReviewerStrictVerification(t *testing.T) {
 		}
 	})
 
-	t.Run("P1-05 invalid verdicts fail closed; valid passed=false records negative result and fails review_rejected", func(t *testing.T) {
+	t.Run("P1-05 invalid verdicts fail closed; passed=false records negative verify", func(t *testing.T) {
 		repo, baseSHA := initTestGitRepo(t)
 		artDir := t.TempDir()
 		digest, _, _, err := publishArtifactBundle(context.Background(), repo, repo, artDir, baseSHA, baseSHA, "local", "v1")
@@ -359,23 +380,22 @@ func TestP103P104P105ReviewerStrictVerification(t *testing.T) {
 			{"valid_false", `printf '{"passed":false,"summary":"bug","issues":["x"]}'`, "review_rejected", true},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
-				ms, cap := startSingleTaskMock(t, "g-v", M{
-					"id": "t-v", "goal_id": "g-v", "title": tc.name, "status": "pending",
-					"payload": M{"gate_id": "gate-1", "subject_sha": baseSHA, "artifact_refs": []string{uri}, "cmd": tc.cmd},
-				}, nil)
-				r := &Runner{Cfg: Config{Socket: ms.sock, GoalID: "g-v", Owner: "rev-1", Adapter: "cmd", Mode: "reviewer", Repo: repo, ArtifactDir: artDir, LeaseTTLMs: 60000, Once: true}, Client: &Client{Socket: ms.sock}}
+				tk := M{"id": "t-v", "goal_id": "g-v", "title": tc.name, "status": "pending",
+					"payload": M{"gate_id": "gate-1", "subject_sha": baseSHA, "artifact_refs": []string{uri}, "cmd": tc.cmd}}
+				ms, cap := startSingleTaskMock(t, "g-v", tk, nil)
+				r, _ := mkRunner(ms.sock, "g-v", "rev-1", func(c *Config) { c.Mode, c.Repo, c.ArtifactDir = "reviewer", repo, artDir })
 				if err := r.Run(context.Background()); err == nil || cap.complete != nil {
-					t.Fatalf("%s must fail without task.complete", tc.name)
+					t.Fatalf("%s must fail without complete", tc.name)
 				}
 				if tc.wantVerify {
 					if cap.verify == nil || cap.verify["passed"] != false {
-						t.Fatalf("%s expected verify.record_result(passed=false), got %#v", tc.name, cap.verify)
+						t.Fatalf("%s expected verify(false), got %#v", tc.name, cap.verify)
 					}
 				} else if cap.verify != nil {
-					t.Fatalf("%s must not call verify.record_result", tc.name)
+					t.Fatalf("%s must not call verify", tc.name)
 				}
 				if cap.fail == nil || cap.fail["failure_class"] != tc.wantFC || cap.fail["auto_requeue"] != false {
-					t.Fatalf("%s expected task.fail(%s, false), got %#v", tc.name, tc.wantFC, cap.fail)
+					t.Fatalf("%s bad fail: %#v", tc.name, cap.fail)
 				}
 			})
 		}
@@ -388,87 +408,49 @@ func TestV05AuthEnforcementAndCandidateManifestWiring(t *testing.T) {
 	t.Setenv("LOOPD_AUTH_TOKEN", "loopd_lease_"+strings.Repeat("a", 48))
 	t.Setenv("LOOPD_ADMIN_TOKEN", strings.Repeat("f", 64))
 
-	dir, err := os.MkdirTemp("", "lr-auth-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
-	sock := filepath.Join(dir, "d.sock")
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
-
 	var mu sync.Mutex
 	var seenAuthTokens []string
 	var seenOwners []any
 	var completeReq, verifyReq map[string]any
 	var phase int
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(conn net.Conn) {
-				defer conn.Close()
-				line, err := bufio.NewReader(conn).ReadBytes('\n')
-				if err != nil {
-					return
-				}
-				var req struct {
-					ID        string         `json:"id"`
-					Method    string         `json:"method"`
-					AuthToken string         `json:"auth_token"`
-					Params    map[string]any `json:"params"`
-				}
-				if json.Unmarshal(line, &req) != nil {
-					return
-				}
-				mu.Lock()
-				seenAuthTokens = append(seenAuthTokens, req.AuthToken)
-				if _, has := req.Params["owner"]; has {
-					seenOwners = append(seenOwners, req.Params["owner"])
-				}
-				var res any = M{"ok": true}
-				switch req.Method {
-				case "goal.get":
-					res = M{"goal": M{"id": "g-auth", "status": "active"}}
-				case "task.list":
-					if phase == 0 {
-						res = M{"tasks": []M{{"id": "t-cand", "goal_id": "g-auth", "title": "Build", "status": "pending",
-							"payload": M{"cmd": `test -z "${LOOPD_AUTH_TOKEN:-}" && test -z "${LOOPD_ADMIN_TOKEN:-}" && echo ok > cand.txt`}}}}
-					} else {
-						res = M{"tasks": []M{{"id": "t-rev-cand", "goal_id": "g-auth", "title": "Review", "status": "pending",
-							"depends_on": []string{"t-cand"},
-							"payload":    M{"gate_id": "gate-c", "cmd": `printf '{"passed":true,"summary":"verified","issues":[]}'`}}}}
-					}
-				case "task.get":
-					res = M{"task": M{"id": "t-cand", "status": "completed", "result": completeReq["result"], "candidate": completeReq["candidate"]}}
-				case "lease.acquire":
-					res = M{"lease": M{"fencing_token": 1}}
-				case "turn.begin":
-					res = M{"turn": M{"id": req.Params["id"]}}
-				case "task.complete":
-					if req.Params["id"] == "t-cand" {
-						completeReq = req.Params
-					}
-				case "verify.record_result":
-					verifyReq = req.Params
-				}
-				mu.Unlock()
-				b, _ := json.Marshal(M{"id": req.ID, "ok": true, "result": res})
-				_, _ = conn.Write(append(b, '\n'))
-			}(c)
+	sock := startRawUDS(t, func(conn net.Conn, req rawReqFrame) {
+		mu.Lock()
+		seenAuthTokens = append(seenAuthTokens, req.AuthToken)
+		if _, has := req.Params["owner"]; has {
+			seenOwners = append(seenOwners, req.Params["owner"])
 		}
-	}()
+		var res any = M{"ok": true}
+		switch req.Method {
+		case "goal.get":
+			res = M{"goal": M{"id": "g-auth", "status": "active"}}
+		case "task.list":
+			if phase == 0 {
+				res = M{"tasks": []M{mkTask("t-cand", "g-auth", `test -z "${LOOPD_AUTH_TOKEN:-}" && test -z "${LOOPD_ADMIN_TOKEN:-}" && echo ok > cand.txt`)}}
+			} else {
+				res = M{"tasks": []M{{"id": "t-rev-cand", "goal_id": "g-auth", "title": "Rev", "status": "pending", "depends_on": []string{"t-cand"},
+					"payload": M{"gate_id": "gate-c", "cmd": `printf '{"passed":true,"summary":"verified","issues":[]}'`}}}}
+			}
+		case "task.get":
+			res = M{"task": M{"id": "t-cand", "status": "completed", "result": completeReq["result"], "candidate": completeReq["candidate"]}}
+		case "lease.acquire":
+			res = M{"lease": M{"fencing_token": 1}}
+		case "turn.begin":
+			res = M{"turn": M{"id": req.Params["id"]}}
+		case "task.complete":
+			if req.Params["id"] == "t-cand" {
+				completeReq = req.Params
+			}
+		case "verify.record_result":
+			verifyReq = req.Params
+		}
+		mu.Unlock()
+		writeOKFrame(conn, req.ID, res)
+	})
 
 	tok := ResolveAuthToken("")
-	rb := &Runner{
-		Cfg:    Config{Socket: sock, AuthToken: tok, GoalID: "g-auth", Adapter: "cmd", Repo: repo, RepoID: "local/example", VerifierVersion: "tests-v1", ArtifactDir: artDir, Workers: 2, LeaseTTLMs: 60000, Once: true},
-		Client: &Client{Socket: sock, AuthToken: tok},
-	}
+	rb, _ := mkRunner(sock, "g-auth", "", func(c *Config) {
+		c.AuthToken, c.Repo, c.RepoID, c.VerifierVersion, c.ArtifactDir, c.Workers = tok, repo, "local/example", "tests-v1", artDir, 2
+	})
 	if err := rb.Run(context.Background()); err != nil {
 		t.Fatalf("builder Run failed: %v", err)
 	}
@@ -476,22 +458,20 @@ func TestV05AuthEnforcementAndCandidateManifestWiring(t *testing.T) {
 	candMap, _ := completeReq["candidate"].(map[string]any)
 	if candMap == nil || candMap["repo_id"] != "local/example" || candMap["base_sha"] != baseSHA || candMap["verifier_version"] != "tests-v1" || len(seenOwners) != 0 {
 		mu.Unlock()
-		t.Fatalf("unexpected candidate/owners: cand=%#v owners=%v", candMap, seenOwners)
+		t.Fatalf("bad candidate/owners: %#v %v", candMap, seenOwners)
 	}
 	for _, st := range seenAuthTokens {
 		if st != tok {
 			mu.Unlock()
-			t.Fatalf("wrong top-level auth_token: %q", st)
+			t.Fatalf("wrong auth_token: %q", st)
 		}
 	}
 	phase = 1
 	mu.Unlock()
 
-	// Reviewer discovers target via single depends_on -> task.get!
-	rr := &Runner{
-		Cfg:    Config{Socket: sock, AuthToken: tok, GoalID: "g-auth", Owner: "reviewer-1", Adapter: "cmd", Mode: "reviewer", Repo: repo, RepoID: "local/example", VerifierVersion: "tests-v1", ArtifactDir: artDir, LeaseTTLMs: 60000, Once: true},
-		Client: &Client{Socket: sock, AuthToken: tok},
-	}
+	rr, _ := mkRunner(sock, "g-auth", "reviewer-1", func(c *Config) {
+		c.AuthToken, c.Mode, c.Repo, c.RepoID, c.VerifierVersion, c.ArtifactDir = tok, "reviewer", repo, "local/example", "tests-v1", artDir
+	})
 	if err := rr.Run(context.Background()); err != nil {
 		t.Fatalf("reviewer Run failed: %v", err)
 	}
@@ -501,86 +481,49 @@ func TestV05AuthEnforcementAndCandidateManifestWiring(t *testing.T) {
 	if verifyReq == nil || verifyReq["passed"] != true || vc == nil || vc["candidate_sha"] != candMap["candidate_sha"] || vc["artifact_digest"] != candMap["artifact_digest"] {
 		t.Fatalf("verify candidate mismatch: %#v vs %#v", verifyReq, candMap)
 	}
-
 	t.Setenv("LOOPD_AUTH_TOKEN", "")
 	if got := ResolveAuthToken(""); got != "" {
-		t.Fatalf("ResolveAuthToken must never read LOOPD_ADMIN_TOKEN, got %q", got)
+		t.Fatalf("ResolveAuthToken read LOOPD_ADMIN_TOKEN: %q", got)
 	}
 }
 
 func TestP106MidFlightRPCReconciliationAndCleanup(t *testing.T) {
-	t.Run("transport EOF on turn.begin, budget.admit, budget.spend, turn.settle reconciles with exact effect_id", func(t *testing.T) {
-		dir, err := os.MkdirTemp("", "lr-rec-*")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer os.RemoveAll(dir)
-		sock := filepath.Join(dir, "d.sock")
-		ln, err := net.Listen("unix", sock)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer ln.Close()
-
+	t.Run("transport EOF reconciles with exact effect_id", func(t *testing.T) {
 		var mu sync.Mutex
-		seen := map[string]int{}
-		effs := map[string][]string{}
-		completed := false
-		go func() {
-			for {
-				c, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				go func(conn net.Conn) {
-					defer conn.Close()
-					line, err := bufio.NewReader(conn).ReadBytes('\n')
-					if err != nil {
-						return
-					}
-					var req struct {
-						ID, Method string
-						Params     map[string]any
-					}
-					if json.Unmarshal(line, &req) != nil {
-						return
-					}
-					mu.Lock()
-					seen[req.Method]++
-					cnt := seen[req.Method]
-					if ef, ok := req.Params["effect_id"].(string); ok {
-						effs[req.Method] = append(effs[req.Method], ef)
-					}
-					if cnt == 1 && strings.Contains("|turn.begin|budget.admit|budget.spend|turn.settle|", "|"+req.Method+"|") {
-						mu.Unlock()
-						return
-					}
-					if req.Method == "task.complete" {
-						completed = true
-					}
-					mu.Unlock()
-					var res any = M{"ok": true}
-					switch req.Method {
-					case "goal.get":
-						res = M{"goal": M{"id": "g-rec", "status": "active"}}
-					case "task.list":
-						res = M{"tasks": []M{{"id": "t-rec", "goal_id": "g-rec", "title": "Reconcile", "payload": M{"cmd": "echo ok"}, "status": "pending"}}}
-					case "lease.acquire":
-						res = M{"lease": M{"fencing_token": 1}}
-					case "turn.begin":
-						res = M{"turn": M{"id": req.Params["id"]}}
-					case "budget.admit":
-						res = M{"admitted": true, "replayed": true}
-					}
-					b, _ := json.Marshal(M{"id": req.ID, "ok": true, "result": res})
-					_, _ = conn.Write(append(b, '\n'))
-				}(c)
+		seen, effs, completed := map[string]int{}, map[string][]string{}, false
+		sock := startRawUDS(t, func(conn net.Conn, req rawReqFrame) {
+			mu.Lock()
+			seen[req.Method]++
+			cnt := seen[req.Method]
+			if ef, ok := req.Params["effect_id"].(string); ok {
+				effs[req.Method] = append(effs[req.Method], ef)
 			}
-		}()
-
-		r := &Runner{Cfg: Config{Socket: sock, GoalID: "g-rec", Owner: "w-rec", Adapter: "cmd", ReserveUnits: 5, LeaseTTLMs: 60000, Once: true}, Client: &Client{Socket: sock}}
+			if cnt == 1 && strings.Contains("|turn.begin|budget.admit|budget.spend|turn.settle|", "|"+req.Method+"|") {
+				mu.Unlock()
+				return
+			}
+			if req.Method == "task.complete" {
+				completed = true
+			}
+			mu.Unlock()
+			var res any = M{"ok": true}
+			switch req.Method {
+			case "goal.get":
+				res = M{"goal": M{"id": "g-rec", "status": "active"}}
+			case "task.list":
+				res = M{"tasks": []M{mkTask("t-rec", "g-rec", "echo ok")}}
+			case "lease.acquire":
+				res = M{"lease": M{"fencing_token": 1}}
+			case "turn.begin":
+				res = M{"turn": M{"id": req.Params["id"]}}
+			case "budget.admit":
+				res = M{"admitted": true, "replayed": true}
+			}
+			writeOKFrame(conn, req.ID, res)
+		})
+		r, _ := mkRunner(sock, "g-rec", "w-rec", func(c *Config) { c.ReserveUnits = 5 })
 		if err := r.Run(context.Background()); err != nil || !completed {
-			t.Fatalf("expected clean reconciliation, err=%v completed=%t", err, completed)
+			t.Fatalf("reconciliation failed: err=%v completed=%t", err, completed)
 		}
 		mu.Lock()
 		defer mu.Unlock()
@@ -591,38 +534,31 @@ func TestP106MidFlightRPCReconciliationAndCleanup(t *testing.T) {
 		}
 	})
 
-	t.Run("deterministic budget.spend rejection settles outcome_unknown/spend_rejected and fails task", func(t *testing.T) {
-		ms, cap := startSingleTaskMock(t, "g-sp", M{
-			"id": "t-sp", "goal_id": "g-sp", "title": "Spend reject", "status": "pending", "payload": M{"cmd": "echo ok"},
-		}, func(method string, params M) (any, *RPCError, bool) {
-			if method == "budget.spend" {
+	t.Run("deterministic budget.spend rejection settles outcome_unknown/spend_rejected", func(t *testing.T) {
+		ms, cap := startSingleTaskMock(t, "g-sp", mkTask("t-sp", "g-sp", "echo ok"), func(m string, p M) (any, *RPCError, bool) {
+			if m == "budget.spend" {
 				return nil, &RPCError{Code: "BUDGET_EXCEEDED", Message: "cap hit"}, true
 			}
 			return nil, nil, false
 		})
-		r := &Runner{Cfg: Config{Socket: ms.sock, GoalID: "g-sp", Owner: "w-sp", Adapter: "cmd", ReserveUnits: 5, LeaseTTLMs: 60000, Once: true}, Client: &Client{Socket: ms.sock}}
-		if err := r.Run(context.Background()); err == nil {
-			t.Fatalf("expected error on spend_rejected")
-		}
-		if cap.settle["status"] != "outcome_unknown" || cap.settle["failure_class"] != "spend_rejected" || cap.fail["failure_class"] != "spend_rejected" || cap.fail["auto_requeue"] != false {
-			t.Fatalf("unexpected settle/fail: settle=%#v fail=%#v", cap.settle, cap.fail)
+		r, _ := mkRunner(ms.sock, "g-sp", "w-sp", func(c *Config) { c.ReserveUnits = 5 })
+		if err := r.Run(context.Background()); err == nil || cap.settle["status"] != "outcome_unknown" || cap.settle["failure_class"] != "spend_rejected" || cap.fail["failure_class"] != "spend_rejected" || cap.fail["auto_requeue"] != false {
+			t.Fatalf("bad spend_rejected: settle=%#v fail=%#v", cap.settle, cap.fail)
 		}
 	})
 }
 
 func TestP107P108AndP2P3Contracts(t *testing.T) {
 	t.Run("P2-11 independent TaskTimeout kills hanging task", func(t *testing.T) {
-		ms, cap := startSingleTaskMock(t, "g-to", M{
-			"id": "t-to", "goal_id": "g-to", "title": "Hang", "status": "pending", "payload": M{"cmd": "sleep 30"},
-		}, nil)
+		ms, cap := startSingleTaskMock(t, "g-to", mkTask("t-to", "g-to", "sleep 30"), nil)
 		start := time.Now()
-		r := &Runner{Cfg: Config{Socket: ms.sock, GoalID: "g-to", Owner: "w-to", Adapter: "cmd", LeaseTTLMs: 60000, TaskTimeout: 120 * time.Millisecond, KillGrace: 80 * time.Millisecond, Once: true}, Client: &Client{Socket: ms.sock}}
+		r, _ := mkRunner(ms.sock, "g-to", "w-to", func(c *Config) { c.TaskTimeout, c.KillGrace = 120*time.Millisecond, 80*time.Millisecond })
 		if err := r.Run(context.Background()); err == nil || time.Since(start) > 2*time.Second || cap.fail == nil {
 			t.Fatalf("timeout failed: elapsed=%v fail=%#v", time.Since(start), cap.fail)
 		}
 	})
 
-	t.Run("P1-07 SweepOrphanWorktrees requires dead PID AND cleanup_allowed=true AND clean worktree", func(t *testing.T) {
+	t.Run("P1-07/P1-01F SweepOrphanWorktrees enforces dead PID, run-key binding, cleanup_allowed, and clean tree", func(t *testing.T) {
 		repo, _ := initTestGitRepo(t)
 		g, err := ResolveGitCommonDir(context.Background(), repo)
 		if err != nil {
@@ -630,7 +566,11 @@ func TestP107P108AndP2P3Contracts(t *testing.T) {
 		}
 		deadCmd := exec.Command("true")
 		_ = deadCmd.Run()
-		makeRun := func(key string, pid int, cleanupAllowed, dirty bool) string {
+		makeRun := func(turnID string, pid int, cleanupAllowed, dirty, badRunKey bool) string {
+			key := ComputeRunKey("t", turnID)
+			if badRunKey {
+				key = ComputeRunKey("other", turnID)
+			}
 			runDir := filepath.Join(g, "loopd", "runs", key)
 			wt := filepath.Join(runDir, "worktree")
 			_ = os.MkdirAll(runDir, 0o755)
@@ -638,15 +578,18 @@ func TestP107P108AndP2P3Contracts(t *testing.T) {
 			if dirty {
 				_ = os.WriteFile(filepath.Join(wt, "dirty.txt"), []byte("unpreserved\n"), 0o644)
 			}
-			_ = writeRunStateMarker(runDir, runStateMarker{PID: pid, TaskID: "t", TurnID: key, WorktreePath: wt, CleanupAllowed: cleanupAllowed})
+			_ = writeRunStateMarker(runDir, runStateMarker{PID: pid, TaskID: "t", TurnID: turnID, WorktreePath: wt, CleanupAllowed: cleanupAllowed})
 			return runDir
 		}
-		eligible := makeRun("run_dead_clean_allowed", deadCmd.Process.Pid, true, false)
-		unconfirmed := makeRun("run_dead_unconfirmed", deadCmd.Process.Pid, false, false)
-		dirtyRun := makeRun("run_dead_dirty", deadCmd.Process.Pid, true, true)
-		liveRun := makeRun("run_live_allowed", os.Getpid(), true, false)
+		eligible := makeRun("turn_ok", deadCmd.Process.Pid, true, false, false)
+		keepDirs := []string{
+			makeRun("turn_unconf", deadCmd.Process.Pid, false, false, false),
+			makeRun("turn_dirty", deadCmd.Process.Pid, true, true, false),
+			makeRun("turn_live", os.Getpid(), true, false, false),
+			makeRun("turn_badkey", deadCmd.Process.Pid, true, false, true),
+		}
 		t.Cleanup(func() {
-			for _, d := range []string{unconfirmed, dirtyRun, liveRun} {
+			for _, d := range keepDirs {
 				cleanupRetainedWT(repo, filepath.Join(d, "worktree"))
 			}
 		})
@@ -656,7 +599,7 @@ func TestP107P108AndP2P3Contracts(t *testing.T) {
 		if _, err := os.Stat(eligible); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("eligible clean dead-PID worktree was not swept")
 		}
-		for _, keep := range []string{unconfirmed, dirtyRun, liveRun} {
+		for _, keep := range keepDirs {
 			if _, err := os.Stat(keep); err != nil {
 				t.Fatalf("worktree %s must NOT be swept: %v", keep, err)
 			}
@@ -677,20 +620,18 @@ func TestP107P108AndP2P3Contracts(t *testing.T) {
 		if err != nil || !ev.PreserveConfirmed || ev.DiffBytes < 2*1024*1024 {
 			t.Fatalf("preserve failed: err=%v ev=%+v", err, ev)
 		}
-		ws.AllowCleanup()
+		_ = ws.AllowCleanup()
 		_ = ws.Cleanup()
 		if _, err := VerifyReviewBundle(context.Background(), repo, artDir, ev.SubjectSHA, ev.ArtifactRefs[0], ev.Candidate, "local/big", ev.BaseSHA, "v1"); err != nil {
 			t.Fatalf("VerifyReviewBundle failed: %v", err)
 		}
 	})
 
-	t.Run("P1-08 shared workdir guard, P3-18 $WORKTREE, P2-15 stdout non-poisoning, P2-14 --once, P3-19 role", func(t *testing.T) {
+	t.Run("P1-08 shared workdir guard, P3-18 $WORKTREE, P2-15 stdout, P2-14 --once, P3-19 role", func(t *testing.T) {
 		repo, _ := initTestGitRepo(t)
 		for _, bad := range []Config{
-			{GoalID: "g1", Workers: 2},
-			{GoalID: "g1", Workers: 2, Repo: repo, NoWorktree: true},
-			{GoalID: "g1", Workers: 1, RepoID: "local/ex"},
-			{GoalID: "g1", Workers: 1, Mode: "reviewer", Repo: repo, NoWorktree: true},
+			{GoalID: "g1", Workers: 2}, {GoalID: "g1", Workers: 2, Repo: repo, NoWorktree: true},
+			{GoalID: "g1", Workers: 1, RepoID: "local/ex"}, {GoalID: "g1", Workers: 1, Mode: "reviewer", Repo: repo, NoWorktree: true},
 			{GoalID: "g1", Workers: 2, Mode: "reviewer", AllowSharedWorkdir: true},
 		} {
 			if err := validateConfig(bad); err == nil {
@@ -698,9 +639,8 @@ func TestP107P108AndP2P3Contracts(t *testing.T) {
 			}
 		}
 		if err := validateConfig(Config{GoalID: "g1", Workers: 2, AllowSharedWorkdir: true}); err != nil {
-			t.Fatalf("unexpected error for AllowSharedWorkdir: %v", err)
+			t.Fatalf("AllowSharedWorkdir failed: %v", err)
 		}
-
 		wt1, wt2 := "/repo/.git/loopd/runs/aaa/worktree", "/repo/.git/loopd/runs/bbb/worktree"
 		p1 := buildProgressProbe("codex", []string{"codex", "exec", "-C", wt1}, "fix", Outcome{Status: "completed"}, EvidenceResult{BaseSHA: "a", WorktreeDir: wt1})
 		p2 := buildProgressProbe("codex", []string{"codex", "exec", "-C", wt2}, "fix", Outcome{Status: "completed"}, EvidenceResult{BaseSHA: "a", WorktreeDir: wt2})
@@ -713,34 +653,306 @@ func TestP107P108AndP2P3Contracts(t *testing.T) {
 		if o := ClassifyOutcome(ProcResult{ExitCode: 1, Stdout: "fatal_host_error\n"}); o.Reason == "fatal_host_error" {
 			t.Fatalf("stdout fatal_host_error poisoned classification: %+v", o)
 		}
-
 		var watchCalled atomic.Bool
-		ms, _ := startSingleTaskMock(t, "g-once", M{"id": "t1", "goal_id": "g-once", "title": "Busy", "status": "pending", "payload": M{"cmd": "echo 1"}}, func(method string, params M) (any, *RPCError, bool) {
-			if method == "lease.acquire" {
+		ms, _ := startSingleTaskMock(t, "g-once", mkTask("t1", "g-once", "echo 1"), func(m string, p M) (any, *RPCError, bool) {
+			if m == "lease.acquire" {
 				return nil, &RPCError{Code: "CONFLICT", Message: "taken"}, true
 			}
-			if method == "turn.watch" {
+			if m == "turn.watch" {
 				watchCalled.Store(true)
 				return M{"timed_out": true}, nil, true
 			}
 			return nil, nil, false
 		})
-		if err := (&Runner{Cfg: Config{Socket: ms.sock, GoalID: "g-once", Owner: "w", Adapter: "cmd", Repo: repo, Workers: 3, Once: true}, Client: &Client{Socket: ms.sock}}).Run(context.Background()); err != nil || watchCalled.Load() {
-			t.Fatalf("--once multi-worker failed or watched: err=%v watch=%t", err, watchCalled.Load())
+		rOnce, _ := mkRunner(ms.sock, "g-once", "w", func(c *Config) { c.Repo, c.Workers = repo, 3 })
+		if err := rOnce.Run(context.Background()); err != nil || watchCalled.Load() {
+			t.Fatalf("--once multi-worker failed/watched: err=%v watch=%t", err, watchCalled.Load())
 		}
-
 		var gotRole string
-		msRole := startMockUDS(t, func(method string, params map[string]any) (any, *RPCError) {
-			if method == "board.register" {
-				gotRole = fmt.Sprint(params["role"])
+		msRole := startMockUDS(t, func(m string, p map[string]any) (any, *RPCError) {
+			if m == "board.register" {
+				gotRole = fmt.Sprint(p["role"])
 			}
-			if method == "goal.get" {
+			if m == "goal.get" {
 				return M{"goal": M{"id": "g-r", "status": "completed"}}, nil
 			}
 			return M{"ok": true}, nil
 		})
-		if err := (&Runner{Cfg: Config{Socket: msRole.sock, GoalID: "g-r", Owner: "rev", Mode: "reviewer", Board: true}, Client: &Client{Socket: msRole.sock}}).Run(context.Background()); err != nil || gotRole != "reviewer" {
-			t.Fatalf("expected reviewer default role, got %q err=%v", gotRole, err)
+		rRole, _ := mkRunner(msRole.sock, "g-r", "rev", func(c *Config) { c.Mode, c.Board, c.Once = "reviewer", true, false })
+		if err := rRole.Run(context.Background()); err != nil || gotRole != "reviewer" {
+			t.Fatalf("expected reviewer role, got %q err=%v", gotRole, err)
+		}
+	})
+}
+
+func TestGate1AuditRegressions(t *testing.T) {
+	t.Run("P0-01A exclusive runDir reservation and canceled setup", func(t *testing.T) {
+		repo, _ := initTestGitRepo(t)
+		ws1, err := prepareWorkSession(context.Background(), nil, WorkSessionOpts{Repo: repo, TaskID: "t-ex", TurnID: "turn-ex"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { cleanupRetainedWT(repo, ws1.Dir) })
+		if ws2, err := prepareWorkSession(context.Background(), nil, WorkSessionOpts{Repo: repo, TaskID: "t-ex", TurnID: "turn-ex"}); err == nil || ws2 != nil {
+			t.Fatalf("expected exclusive runDir collision, got ws=%+v err=%v", ws2, err)
+		}
+		if _, err := os.Stat(ws1.Dir); err != nil {
+			t.Fatalf("existing worktree deleted on collision: %v", err)
+		}
+		cctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := prepareWorkSession(cctx, nil, WorkSessionOpts{Repo: repo, TaskID: "t-can", TurnID: "turn-can"}); err == nil {
+			t.Fatalf("expected canceled prepareWorkSession error")
+		}
+	})
+
+	t.Run("P0-01B untracked files preserved with status.showUntrackedFiles=no", func(t *testing.T) {
+		repo, _ := initTestGitRepo(t)
+		runGitOut(t, repo, "config", "status.showUntrackedFiles", "no")
+		ms, cap := startSingleTaskMock(t, "g-ut", mkTask("t-ut", "g-ut", "echo hidden-work > brand_new.txt"), nil)
+		r, _ := mkRunner(ms.sock, "g-ut", "b-ut", func(c *Config) { c.Repo, c.ArtifactDir = repo, t.TempDir() })
+		if err := r.Run(context.Background()); err != nil || cap.complete == nil {
+			t.Fatalf("Run failed: err=%v complete=%#v", err, cap.complete)
+		}
+		recRef, _ := cap.settle["result"].(map[string]any)["recovery_ref"].(string)
+		if got := runGitOut(t, repo, "show", recRef+":brand_new.txt"); got != "hidden-work" {
+			t.Fatalf("untracked file lost: %q", got)
+		}
+	})
+
+	t.Run("P0-01D local preserve timeout settles preserve_failed and survives spend rejection", func(t *testing.T) {
+		repo, _ := initTestGitRepo(t)
+		ms, cap := startSingleTaskMock(t, "g-pto", mkTask("t-pto", "g-pto", "echo keep > keep.txt"), func(m string, p M) (any, *RPCError, bool) {
+			if m == "budget.spend" {
+				return nil, &RPCError{Code: "BUDGET_EXCEEDED", Message: "over cap"}, true
+			}
+			return nil, nil, false
+		})
+		r, _ := mkRunner(ms.sock, "g-pto", "b-pto", func(c *Config) { c.Repo, c.ArtifactDir, c.ReserveUnits, c.PreserveTimeout = repo, t.TempDir(), 5, time.Nanosecond })
+		if err := r.Run(context.Background()); !isRecoveryError(err) || !strings.Contains(err.Error(), "preserve_failed") {
+			t.Fatalf("expected RecoveryError(preserve_failed), got %v", err)
+		}
+		if cap.settle["status"] != "failed" || cap.settle["failure_class"] != "preserve_failed" || cap.fail["failure_class"] != "preserve_failed" || cap.complete != nil {
+			t.Fatalf("bad settle/fail: %#v %#v", cap.settle, cap.fail)
+		}
+		wtPath, _ := cap.settle["worktree_path"].(string)
+		t.Cleanup(func() { cleanupRetainedWT(repo, wtPath) })
+		if b, err := os.ReadFile(filepath.Join(wtPath, "keep.txt")); err != nil || strings.TrimSpace(string(b)) != "keep" {
+			t.Fatalf("keep.txt lost: %q err=%v", string(b), err)
+		}
+	})
+
+	t.Run("P0-01E recovery error beats parent cancellation", func(t *testing.T) {
+		repo, _ := initTestGitRepo(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		ms, cap := startSingleTaskMock(t, "g-recp", mkTask("t-recp", "g-recp", `echo x > x.txt && touch "$(git rev-parse --git-dir)/index.lock"`), func(m string, p M) (any, *RPCError, bool) {
+			if m == "task.fail" {
+				cancel()
+			}
+			return nil, nil, false
+		})
+		r, _ := mkRunner(ms.sock, "g-recp", "b", func(c *Config) { c.Repo, c.ArtifactDir = repo, t.TempDir() })
+		err := r.Run(ctx)
+		if wt, _ := cap.settle["worktree_path"].(string); wt != "" {
+			t.Cleanup(func() { cleanupRetainedWT(repo, wt) })
+		}
+		if !isRecoveryError(err) {
+			t.Fatalf("expected RecoveryError under canceled ctx, got %v", err)
+		}
+	})
+
+	t.Run("P1-02A genuine heartbeat failure during terminalInFlight cancels immediately", func(t *testing.T) {
+		repo, _ := initTestGitRepo(t)
+		var inTerm atomic.Bool
+		ms, _ := startSingleTaskMock(t, "g-hb", mkTask("t-hb", "g-hb", "echo ok > ok.txt"), func(m string, p M) (any, *RPCError, bool) {
+			if m == "task.complete" {
+				inTerm.Store(true)
+				time.Sleep(300 * time.Millisecond)
+				return M{"ok": true}, nil, true
+			}
+			if m == "lease.renew" && inTerm.Load() {
+				return nil, &RPCError{Code: "PERMISSION_DENIED", Message: "revoked"}, true
+			}
+			return nil, nil, false
+		})
+		r, _ := mkRunner(ms.sock, "g-hb", "b", func(c *Config) { c.Repo, c.ArtifactDir, c.LeaseTTLMs = repo, t.TempDir(), 120 })
+		var re *RecoveryError
+		if err := r.Run(context.Background()); !errors.As(err, &re) || re.FailureClass != "lease_lost" {
+			t.Fatalf("expected RecoveryError(lease_lost), got %v", err)
+		}
+		t.Cleanup(func() { cleanupRetainedWT(repo, re.WorktreePath) })
+		if _, err := os.Stat(re.WorktreePath); err != nil {
+			t.Fatalf("worktree not retained: %v", err)
+		}
+	})
+
+	t.Run("P1-02B attached branch never advances; symbolic recovery ref rejected", func(t *testing.T) {
+		repo, baseSHA := initTestGitRepo(t)
+		ms, cap := startSingleTaskMock(t, "g-br", mkTask("t-br", "g-br", "git checkout -b hijacked >/dev/null 2>&1 && echo isolated > iso.txt"), nil)
+		r, _ := mkRunner(ms.sock, "g-br", "b", func(c *Config) { c.Repo, c.ArtifactDir = repo, t.TempDir() })
+		if err := r.Run(context.Background()); err != nil || cap.complete == nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if got := runGitOut(t, repo, "rev-parse", "refs/heads/hijacked"); got != baseSHA {
+			t.Fatalf("attached branch moved %s -> %s", baseSHA, got)
+		}
+		symKey := ComputeRunKey("t-sym", "turn-sym")
+		runGitOut(t, repo, "symbolic-ref", RecoveryRefName(symKey), "HEAD")
+		if _, err := createPrivateRecoveryRef(context.Background(), nil, repo, symKey, baseSHA); err == nil {
+			t.Fatalf("symbolic recovery ref accepted")
+		}
+	})
+
+	t.Run("P1-06A UNKNOWN on claim forbids release; UNKNOWN on admit settle stops before task.fail", func(t *testing.T) {
+		ms1, _ := startSingleTaskMock(t, "g-u1", mkTask("t-u1", "g-u1", "echo 1"), func(m string, p M) (any, *RPCError, bool) {
+			if m == "task.claim" {
+				return nil, &RPCError{Code: "UNAVAILABLE", Message: "busy"}, true
+			}
+			return nil, nil, false
+		})
+		r1, _ := mkRunner(ms1.sock, "g-u1", "w", nil)
+		if err := r1.Run(context.Background()); !isRecoveryError(err) {
+			t.Fatalf("expected RecoveryError on claim UNKNOWN, got %v", err)
+		}
+		for _, c := range ms1.Calls() {
+			if c.Method == "lease.release" {
+				t.Fatalf("lease.release called after claim UNKNOWN")
+			}
+		}
+		ms2, cap2 := startSingleTaskMock(t, "g-u2", mkTask("t-u2", "g-u2", "echo 1"), func(m string, p M) (any, *RPCError, bool) {
+			if m == "budget.admit" {
+				return M{"admitted": false}, nil, true
+			}
+			if m == "turn.settle" {
+				return nil, &RPCError{Code: "UNAVAILABLE", Message: "lost"}, true
+			}
+			return nil, nil, false
+		})
+		r2, _ := mkRunner(ms2.sock, "g-u2", "w", func(c *Config) { c.ReserveUnits = 5 })
+		if err := r2.Run(context.Background()); !isRecoveryError(err) || cap2.fail != nil {
+			t.Fatalf("expected RecoveryError without task.fail: err=%v fail=%#v", err, cap2.fail)
+		}
+	})
+
+	t.Run("P1-06B runner client rejects unterminated EOF, empty ID, mismatch without mutating out", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			resp func(string) string
+		}{
+			{"eof", func(id string) string { return fmt.Sprintf(`{"id":%q,"ok":true,"result":{"timed_out":true}}`, id) }},
+			{"empty", func(string) string { return `{"id":"","ok":true,"result":{"timed_out":true}}` + "\n" }},
+			{"wrong", func(string) string { return `{"id":"other","ok":true,"result":{"timed_out":true}}` + "\n" }},
+		} {
+			sock := startRawUDS(t, func(conn net.Conn, req rawReqFrame) { _, _ = conn.Write([]byte(tc.resp(req.ID))) })
+			var out rpcResp
+			if err := (&Client{Socket: sock}).Call(context.Background(), time.Second, "turn.watch", M{}, &out); err == nil || out.TimedOut {
+				t.Fatalf("%s: err=%v timed_out=%t", tc.name, err, out.TimedOut)
+			}
+		}
+	})
+
+	t.Run("P1-03A/03B/04A/04B/05/07/P2 strict review, FD security, whitespace, git env, $WORKTREE", func(t *testing.T) {
+		repo, baseSHA := initTestGitRepo(t)
+		artDir := t.TempDir()
+		digest, bdir, _, err := publishArtifactBundle(context.Background(), repo, repo, artDir, baseSHA, baseSHA, "local", "v1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		uri := "artifact://sha256/" + digest
+		tkFG := M{"id": "t-rev", "goal_id": "g-fg", "title": "Rev", "depends_on": []string{"t-missing"}, "status": "pending",
+			"payload": M{"gate_id": "g1", "subject_sha": baseSHA, "artifact_refs": []string{uri}, "cmd": `printf '{"passed":true}'`}}
+		msFG, capFG := startSingleTaskMock(t, "g-fg", tkFG, func(m string, p M) (any, *RPCError, bool) {
+			if m == "task.get" {
+				return nil, &RPCError{Code: "NOT_FOUND", Message: "missing"}, true
+			}
+			return nil, nil, false
+		})
+		rFG, _ := mkRunner(msFG.sock, "g-fg", "r", func(c *Config) { c.Mode, c.Repo, c.ArtifactDir = "reviewer", repo, artDir })
+		if err := rFG.Run(context.Background()); err == nil || capFG.fail["failure_class"] != "subject_unresolved" {
+			t.Fatalf("target lookup fail must be subject_unresolved: %#v", capFG.fail)
+		}
+		target := &Task{ID: "t-b", Status: "completed", Result: M{"subject_sha": baseSHA, "artifact_refs": []string{uri}}}
+		if _, fc, _, err := extractReviewContext(Task{ID: "t-r", Payload: M{"gate_id": "g1", "subject_sha": strings.Repeat("a", 40)}}, "", target, false); err == nil || fc != "subject_mismatch" {
+			t.Fatalf("stale payload subject_sha must fail subject_mismatch: %q %v", fc, err)
+		}
+		if _, fc, _, err := extractReviewContext(Task{ID: "t-r", Payload: M{"subject_sha": baseSHA, "artifact_refs": []string{uri}}}, "", nil, false); err == nil || fc != "verification_rejected" {
+			t.Fatalf("missing gate_id must fail verification_rejected: %q %v", fc, err)
+		}
+		tkDR := M{"id": "t-dr", "goal_id": "g-dr", "title": "DR", "status": "pending",
+			"payload": M{"gate_id": "g1", "subject_sha": baseSHA, "artifact_refs": []string{uri}, "cmd": `echo oops > oops.txt && printf '{"passed":true}'`}}
+		msDR, capDR := startSingleTaskMock(t, "g-dr", tkDR, nil)
+		rDR, _ := mkRunner(msDR.sock, "g-dr", "r", func(c *Config) { c.Mode, c.Repo, c.ArtifactDir = "reviewer", repo, artDir })
+		if err := rDR.Run(context.Background()); !isRecoveryError(err) || capDR.complete != nil || capDR.verify != nil {
+			t.Fatalf("dirty reviewer must retain worktree: err=%v complete=%#v verify=%#v", err, capDR.complete, capDR.verify)
+		}
+		if wt, _ := capDR.settle["worktree_path"].(string); wt == "" {
+			t.Fatalf("dirty reviewer missing worktree_path")
+		} else {
+			t.Cleanup(func() { cleanupRetainedWT(repo, wt) })
+			if _, err := os.Stat(filepath.Join(wt, "oops.txt")); err != nil {
+				t.Fatalf("dirty reviewer oops.txt lost: %v", err)
+			}
+		}
+		canCtx, canRev := context.WithCancel(context.Background())
+		tkCR := M{"id": "t-cr", "goal_id": "g-cr", "title": "CR", "status": "pending",
+			"payload": M{"gate_id": "g1", "subject_sha": baseSHA, "artifact_refs": []string{uri}, "cmd": `printf 'not-json'`}}
+		msCR, capCR := startSingleTaskMock(t, "g-cr", tkCR, func(m string, p M) (any, *RPCError, bool) {
+			if m == "board.read" {
+				canRev()
+			}
+			return nil, nil, false
+		})
+		rCR, _ := mkRunner(msCR.sock, "g-cr", "r", func(c *Config) { c.Mode, c.Repo, c.ArtifactDir, c.Board = "reviewer", repo, artDir, true })
+		_ = rCR.Run(canCtx)
+		canRev()
+		if capCR.complete != nil || capCR.verify != nil {
+			t.Fatalf("canceled/invalid review must never complete or verify")
+		}
+		badCfgRepo, _ := initTestGitRepo(t)
+		_ = os.WriteFile(filepath.Join(badCfgRepo, ".git", "config"), []byte("[broken\n"), 0o644)
+		if _, err := gitConfigGet(context.Background(), badCfgRepo, "user.name"); err == nil {
+			t.Fatalf("corrupt git config must error")
+		}
+		for _, badArts := range []any{[]string{uri, uri}, []any{uri, 123}, []any{uri, ""}, uri} {
+			if _, err := extractStrictArtifactRefs(badArts); err == nil {
+				t.Fatalf("accepted bad artifact_refs %#v", badArts)
+			}
+		}
+		intM, _ := SerializeCanonicalManifest(EvidenceManifest{
+			BaseSHA: baseSHA, CandidateSHA: baseSHA, DiffBytes: 0, DiffSHA256: sha256HexBytes(nil),
+			Format: 1, IntegrationOf: []IntegrationInput{{TaskID: "t1", CandidateSHA: baseSHA}}, RepoID: "local", VerifierVersion: "v1",
+		})
+		if _, err := parseStrictManifestBytes(intM, false); err == nil {
+			t.Fatalf("integration_of accepted on leaf manifest")
+		}
+		if _, err := parseStrictManifestBytes(intM, true); err != nil {
+			t.Fatalf("integration_of rejected on integrated manifest: %v", err)
+		}
+		_ = os.WriteFile(filepath.Join(bdir, "other.patch"), nil, 0o644)
+		_ = os.Remove(filepath.Join(bdir, "diff.patch"))
+		_ = os.Symlink("other.patch", filepath.Join(bdir, "diff.patch"))
+		if _, err := VerifyReviewBundle(context.Background(), repo, artDir, baseSHA, uri, nil, "local", baseSHA, "v1"); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("in-root symlink not rejected: %v", err)
+		}
+		_ = os.Remove(filepath.Join(bdir, "diff.patch"))
+		if err := syscall.Mkfifo(filepath.Join(bdir, "diff.patch"), 0o644); err == nil {
+			if _, err := VerifyReviewBundle(context.Background(), repo, artDir, baseSHA, uri, nil, "local", baseSHA, "v1"); err == nil || !strings.Contains(err.Error(), "not a regular file") {
+				t.Fatalf("FIFO not rejected: %v", err)
+			}
+		}
+		for _, badWS := range []string{"\u00a0{\"passed\":true}", "\u2028{\"passed\":true}", "\ufeff{\"passed\":true}", "{\"passed\":true}\u00a0"} {
+			if v := ParseReviewVerdict(Outcome{Status: "completed", ExitCode: 0, Output: badWS}); v.Valid {
+				t.Fatalf("accepted non-JSON whitespace %q", badWS)
+			}
+		}
+		t.Setenv("LOOPD_AUTH_TOKEN", "secret-auth-tok")
+		t.Setenv("LOOPD_ADMIN_TOKEN", "secret-admin-tok")
+		if outEnv, _, err := gitRunStdout(context.Background(), repo, "-c", `alias.envchk=!sh -c 'printf "%s|%s" "$LOOPD_AUTH_TOKEN" "$LOOPD_ADMIN_TOKEN"'`, "envchk"); err != nil || outEnv != "|" {
+			t.Fatalf("git subprocess saw credential env: %q err=%v", outEnv, err)
+		}
+		gotNorm := normalizeProbeArgv([]string{"/tmp/wt", "/tmp/wt/a.go", "--dir=/tmp/wt/b", "/tmp/wt2/a.go", "/tmp/wt-other"}, "/tmp/wt")
+		if strings.Join(gotNorm, "|") != "$WORKTREE|$WORKTREE/a.go|--dir=$WORKTREE/b|/tmp/wt2/a.go|/tmp/wt-other" {
+			t.Fatalf("P2 $WORKTREE mismatch: %v", gotNorm)
 		}
 	})
 }

@@ -187,4 +187,37 @@ func TestV05PostDialContextCancelTrailingArgsAndAuthDelivery(t *testing.T) {
 			t.Fatalf("unexpected turn.settle params: %#v", req.Params)
 		}
 	})
+
+	t.Run("P1-06B rejects unterminated NDJSON EOF and empty response ID", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			resp func(id string) []byte
+		}{
+			{"unterminated_eof", func(id string) []byte { return okFrame(id, map[string]any{"ok": true}) }},
+			{"empty_id", func(string) []byte { return append(okFrame("", map[string]any{"ok": true}), '\n') }},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sock := tempSocketPath(t, tc.name+".sock")
+				ln, err := net.Listen("unix", sock)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = ln.Close() })
+				go func() {
+					c, err := ln.Accept()
+					if err != nil {
+						return
+					}
+					defer c.Close()
+					line, _ := bufio.NewReader(c).ReadBytes('\n')
+					var req struct{ ID string }
+					_ = json.Unmarshal(line, &req)
+					_, _ = c.Write(tc.resp(req.ID))
+				}()
+				if _, err := NewClient(sock, time.Second).Call(context.Background(), "system.health", nil); err == nil {
+					t.Fatalf("%s: expected error, got nil", tc.name)
+				}
+			})
+		}
+	})
 }

@@ -104,22 +104,7 @@ func TestMultiWorkerPoolConcurrencyAndGracefulCancel(t *testing.T) {
 		})
 
 		start := time.Now()
-		r := &Runner{
-			Cfg: Config{
-				Socket:               ms.sock,
-				GoalID:               "g-pool",
-				Owner:                "pool",
-				Adapter:              "cmd",
-				Repo:                 repo,
-				PreserveBranchPrefix: "loopd-work/",
-				ArtifactDir:          artDir,
-				LeaseTTLMs:           60000,
-				WatchTimeoutMs:       5000,
-				Workers:              3,
-				MaxTasks:             3,
-			},
-			Client: &Client{Socket: ms.sock},
-		}
+		r := &Runner{Cfg: Config{Socket: ms.sock, GoalID: "g-pool", Owner: "pool", Adapter: "cmd", Repo: repo, PreserveBranchPrefix: "loopd-work/", ArtifactDir: artDir, LeaseTTLMs: 60000, WatchTimeoutMs: 5000, Workers: 3, MaxTasks: 3}, Client: &Client{Socket: ms.sock}}
 		if err := r.Run(context.Background()); err != nil {
 			t.Fatalf("Run failed: %v", err)
 		}
@@ -205,19 +190,7 @@ func TestMultiWorkerPoolConcurrencyAndGracefulCancel(t *testing.T) {
 
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
-		r := &Runner{
-			Cfg: Config{
-				Socket:             ms.sock,
-				GoalID:             "g-can",
-				Owner:              "sig",
-				Adapter:            "cmd",
-				LeaseTTLMs:         60000,
-				Workers:            3,
-				AllowSharedWorkdir: true,
-				KillGrace:          100 * time.Millisecond,
-			},
-			Client: &Client{Socket: ms.sock},
-		}
+		r := &Runner{Cfg: Config{Socket: ms.sock, GoalID: "g-can", Owner: "sig", Adapter: "cmd", LeaseTTLMs: 60000, Workers: 3, AllowSharedWorkdir: true, KillGrace: 100 * time.Millisecond}, Client: &Client{Socket: ms.sock}}
 		go func() { done <- r.Run(ctx) }()
 
 		for dl := time.Now().Add(3 * time.Second); time.Now().Before(dl); time.Sleep(15 * time.Millisecond) {
@@ -294,19 +267,7 @@ func TestRoleAndTagCapabilityRouting(t *testing.T) {
 		}
 	})
 
-	r := &Runner{
-		Cfg: Config{
-			Socket:     ms.sock,
-			GoalID:     "g-route",
-			Owner:      "builder-1",
-			Adapter:    "cmd",
-			RoleFilter: "builder",
-			TagFilter:  "go",
-			LeaseTTLMs: 60000,
-			Once:       true,
-		},
-		Client: &Client{Socket: ms.sock},
-	}
+	r := &Runner{Cfg: Config{Socket: ms.sock, GoalID: "g-route", Owner: "builder-1", Adapter: "cmd", RoleFilter: "builder", TagFilter: "go", LeaseTTLMs: 60000, Once: true}, Client: &Client{Socket: ms.sock}}
 	if err := r.Run(context.Background()); err != nil {
 		t.Fatalf("Run failed: %v", err)
 	}
@@ -365,22 +326,7 @@ func TestWorktreePreservationAndArtifactBundles(t *testing.T) {
 			}
 		})
 
-		r := &Runner{
-			Cfg: Config{
-				Socket:               ms.sock,
-				GoalID:               "g-ev",
-				Owner:                "builder-ev",
-				Adapter:              "cmd",
-				Repo:                 repo,
-				PreserveBranchPrefix: "loopd-work/",
-				ArtifactDir:          artDir,
-				LeaseTTLMs:           60000,
-				Once:                 true,
-				Board:                true,
-				NotifyOnDone:         "reviewer",
-			},
-			Client: &Client{Socket: ms.sock},
-		}
+		r := &Runner{Cfg: Config{Socket: ms.sock, GoalID: "g-ev", Owner: "builder-ev", Adapter: "cmd", Repo: repo, PreserveBranchPrefix: "loopd-work/", ArtifactDir: artDir, LeaseTTLMs: 60000, Once: true, Board: true, NotifyOnDone: "reviewer"}, Client: &Client{Socket: ms.sock}}
 		if err := r.Run(context.Background()); err != nil {
 			t.Fatalf("Run failed: %v", err)
 		}
@@ -437,7 +383,7 @@ func TestWorktreePreservationAndArtifactBundles(t *testing.T) {
 		if gotHex := sha256HexBytes(manifestRaw); gotHex != digest {
 			t.Fatalf("manifest.json digest mismatch: got %s want %s", gotHex, digest)
 		}
-		manifest, err := parseStrictManifestBytes(manifestRaw)
+		manifest, err := parseStrictManifestBytes(manifestRaw, false)
 		if err != nil {
 			t.Fatalf("parseStrictManifestBytes failed: %v", err)
 		}
@@ -473,41 +419,12 @@ func TestWorktreePreservationAndArtifactBundles(t *testing.T) {
 
 	t.Run("already committed changes point recovery ref at HEAD without extra commit", func(t *testing.T) {
 		repo, baseSHA := initTestGitRepo(t)
-		artDir := t.TempDir()
-		var settleRes M
-		ms := startMockUDS(t, func(method string, params map[string]any) (any, *RPCError) {
-			switch method {
-			case "goal.get":
-				return M{"goal": M{"id": "g-c", "status": "active"}}, nil
-			case "task.list":
-				return M{"tasks": []M{{"id": "t-committed", "goal_id": "g-c", "title": "Commit directly", "payload": M{"cmd": "echo committed > c.txt && git add c.txt && git commit -m 'agent commit' && git rev-parse HEAD"}, "status": "pending"}}}, nil
-			case "lease.acquire":
-				return M{"lease": M{"fencing_token": 1}}, nil
-			case "turn.begin":
-				return M{"turn": M{"id": params["id"]}}, nil
-			case "turn.settle":
-				settleRes = params["result"].(map[string]any)
-				return M{"ok": true}, nil
-			default:
-				return M{"ok": true}, nil
-			}
-		})
-		r := &Runner{
-			Cfg: Config{
-				Socket:      ms.sock,
-				GoalID:      "g-c",
-				Owner:       "b1",
-				Adapter:     "cmd",
-				Repo:        repo,
-				ArtifactDir: artDir,
-				LeaseTTLMs:  60000,
-				Once:        true,
-			},
-			Client: &Client{Socket: ms.sock},
-		}
+		ms, cap := startSingleTaskMock(t, "g-c", M{"id": "t-committed", "goal_id": "g-c", "title": "Commit directly", "payload": M{"cmd": "echo committed > c.txt && git add c.txt && git commit -m 'agent commit' && git rev-parse HEAD"}, "status": "pending"}, nil)
+		r := &Runner{Cfg: Config{Socket: ms.sock, GoalID: "g-c", Owner: "b1", Adapter: "cmd", Repo: repo, ArtifactDir: t.TempDir(), LeaseTTLMs: 60000, Once: true}, Client: &Client{Socket: ms.sock}}
 		if err := r.Run(context.Background()); err != nil {
 			t.Fatalf("Run failed: %v", err)
 		}
+		settleRes := cap.settle["result"].(map[string]any)
 		lines := splitNonEmptyLines(settleRes["stdout"].(string))
 		agentSHA := lines[len(lines)-1]
 		recRef, _ := settleRes["recovery_ref"].(string)
@@ -521,99 +438,35 @@ func TestWorktreePreservationAndArtifactBundles(t *testing.T) {
 
 	t.Run("no-change task reports state_changed=false and uses existing commit", func(t *testing.T) {
 		repo, baseSHA := initTestGitRepo(t)
-		artDir := t.TempDir()
 		var probe M
-		var settleRes M
-		ms := startMockUDS(t, func(method string, params map[string]any) (any, *RPCError) {
-			switch method {
-			case "goal.get":
-				return M{"goal": M{"id": "g-nc", "status": "active"}}, nil
-			case "task.list":
-				return M{"tasks": []M{{"id": "t-noop", "goal_id": "g-nc", "title": "No-op", "payload": M{"cmd": "echo nothing"}, "status": "pending"}}}, nil
-			case "lease.acquire":
-				return M{"lease": M{"fencing_token": 1}}, nil
-			case "turn.begin":
-				return M{"turn": M{"id": params["id"]}}, nil
-			case "turn.record_event":
+		ms, cap := startSingleTaskMock(t, "g-nc", M{"id": "t-noop", "goal_id": "g-nc", "title": "No-op", "payload": M{"cmd": "echo nothing"}, "status": "pending"}, func(method string, params M) (any, *RPCError, bool) {
+			if method == "turn.record_event" {
 				probe = params["progress_probe"].(map[string]any)
-				return M{"ok": true}, nil
-			case "turn.settle":
-				settleRes = params["result"].(map[string]any)
-				return M{"ok": true}, nil
-			default:
-				return M{"ok": true}, nil
 			}
+			return nil, nil, false
 		})
-		r := &Runner{
-			Cfg: Config{
-				Socket:      ms.sock,
-				GoalID:      "g-nc",
-				Owner:       "b1",
-				Adapter:     "cmd",
-				Repo:        repo,
-				ArtifactDir: artDir,
-				LeaseTTLMs:  60000,
-				Once:        true,
-			},
-			Client: &Client{Socket: ms.sock},
-		}
+		r := &Runner{Cfg: Config{Socket: ms.sock, GoalID: "g-nc", Owner: "b1", Adapter: "cmd", Repo: repo, ArtifactDir: t.TempDir(), LeaseTTLMs: 60000, Once: true}, Client: &Client{Socket: ms.sock}}
 		if err := r.Run(context.Background()); err != nil {
 			t.Fatalf("Run failed: %v", err)
 		}
-		if branches := runGitOut(t, repo, "branch", "--list", "loopd-work/*"); branches != "" {
-			t.Fatalf("unexpected loopd-work branch: %q", branches)
-		}
-		if settleRes["subject_sha"] != baseSHA {
-			t.Fatalf("subject_sha = %v, want baseSHA %s", settleRes["subject_sha"], baseSHA)
-		}
-		if probe["state_changed"] != false || probe["artifact_changed"] != false {
-			t.Fatalf("expected state_changed=false artifact_changed=false, got %#v", probe)
+		settleRes := cap.settle["result"].(map[string]any)
+		if branches := runGitOut(t, repo, "branch", "--list", "loopd-work/*"); branches != "" || settleRes["subject_sha"] != baseSHA || probe["state_changed"] != false || probe["artifact_changed"] != false {
+			t.Fatalf("unexpected no-change result: branches=%q settle=%#v probe=%#v", branches, settleRes, probe)
 		}
 	})
 
 	t.Run("preserve never writes refs/heads/loopd-work/* while publishing canonical diff bundle", func(t *testing.T) {
 		repo, _ := initTestGitRepo(t)
-		artDir := t.TempDir()
-		var settleRes M
-		ms := startMockUDS(t, func(method string, params map[string]any) (any, *RPCError) {
-			switch method {
-			case "goal.get":
-				return M{"goal": M{"id": "g-nb", "status": "active"}}, nil
-			case "task.list":
-				return M{"tasks": []M{{"id": "t-nobranch", "goal_id": "g-nb", "title": "Edit no branch", "payload": M{"cmd": "echo hi > nb.txt"}, "status": "pending"}}}, nil
-			case "lease.acquire":
-				return M{"lease": M{"fencing_token": 1}}, nil
-			case "turn.begin":
-				return M{"turn": M{"id": params["id"]}}, nil
-			case "turn.settle":
-				settleRes = params["result"].(map[string]any)
-				return M{"ok": true}, nil
-			default:
-				return M{"ok": true}, nil
-			}
-		})
-		r := &Runner{
-			Cfg: Config{
-				Socket:      ms.sock,
-				GoalID:      "g-nb",
-				Owner:       "b1",
-				Adapter:     "cmd",
-				Repo:        repo,
-				ArtifactDir: artDir,
-				LeaseTTLMs:  60000,
-				Once:        true,
-			},
-			Client: &Client{Socket: ms.sock},
-		}
+		ms, cap := startSingleTaskMock(t, "g-nb", M{"id": "t-nobranch", "goal_id": "g-nb", "title": "Edit no branch", "payload": M{"cmd": "echo hi > nb.txt"}, "status": "pending"}, nil)
+		r := &Runner{Cfg: Config{Socket: ms.sock, GoalID: "g-nb", Owner: "b1", Adapter: "cmd", Repo: repo, ArtifactDir: t.TempDir(), LeaseTTLMs: 60000, Once: true}, Client: &Client{Socket: ms.sock}}
 		if err := r.Run(context.Background()); err != nil {
 			t.Fatalf("Run failed: %v", err)
 		}
-		branches := runGitOut(t, repo, "branch", "--list", "loopd-work/*")
-		if branches != "" {
+		settleRes := cap.settle["result"].(map[string]any)
+		if branches := runGitOut(t, repo, "branch", "--list", "loopd-work/*"); branches != "" {
 			t.Fatalf("unexpected loopd-work branch created: %q", branches)
 		}
-		diffData, err := os.ReadFile(filepath.Join(settleRes["bundle_dir"].(string), "diff.patch"))
-		if err != nil || !strings.Contains(string(diffData), "+hi") {
+		if diffData, err := os.ReadFile(filepath.Join(settleRes["bundle_dir"].(string), "diff.patch")); err != nil || !strings.Contains(string(diffData), "+hi") {
 			t.Fatalf("expected diff.patch with +hi, got %q err=%v", string(diffData), err)
 		}
 	})
@@ -755,7 +608,7 @@ func TestReviewerModeVerdictParsingAndVerifyRecord(t *testing.T) {
 		}
 	})
 
-	t.Run("reviewer mode falls back to board context and --gate-id flag and fails closed on SELF_REVIEW_FORBIDDEN", func(t *testing.T) {
+	t.Run("reviewer mode binds authoritative target task + --gate-id flag and fails closed on SELF_REVIEW_FORBIDDEN", func(t *testing.T) {
 		repo, sha := initTestGitRepo(t)
 		artDir := t.TempDir()
 		digest, _, _, err := publishArtifactBundle(context.Background(), repo, repo, artDir, sha, sha, "local", "v1")
@@ -770,19 +623,15 @@ func TestReviewerModeVerdictParsingAndVerifyRecord(t *testing.T) {
 			case "goal.get":
 				return M{"goal": M{"id": "g-sr", "status": "active"}}, nil
 			case "task.list":
-				return M{"tasks": []M{{"id": "t-sr", "goal_id": "g-sr", "title": "Self review check", "payload": M{"cmd": `printf '{"passed":true,"summary":"looks ok","issues":[]}'`}, "status": "pending"}}}, nil
+				return M{"tasks": []M{{"id": "t-sr", "goal_id": "g-sr", "title": "Self review check", "depends_on": []string{"t-build"}, "payload": M{"cmd": `printf '{"passed":true,"summary":"looks ok","issues":[]}'`}, "status": "pending"}}}, nil
+			case "task.get":
+				return M{"task": M{"id": "t-build", "status": "completed", "result": M{"subject_sha": sha, "artifact_refs": []string{art}}}}, nil
 			case "lease.acquire":
 				return M{"lease": M{"fencing_token": 1}}, nil
 			case "turn.begin":
 				return M{"turn": M{"id": params["id"]}}, nil
 			case "board.snapshot":
-				return M{
-					"goal":           M{"id": "g-sr", "status": "active"},
-					"board_head_seq": 3,
-					"unread_messages": []M{
-						{"seq": 3, "channel": "main", "sender": "builder-1", "kind": "done", "body": "done subject_sha=" + sha, "artifacts": []string{art}},
-					},
-				}, nil
+				return M{"goal": M{"id": "g-sr", "status": "active"}, "board_head_seq": 3}, nil
 			case "verify.record_result":
 				verifyCall = params
 				return nil, &RPCError{Code: "GATE_FAILED", Message: "SELF_REVIEW_FORBIDDEN"}
@@ -796,17 +645,9 @@ func TestReviewerModeVerdictParsingAndVerifyRecord(t *testing.T) {
 
 		r := &Runner{
 			Cfg: Config{
-				Socket:      ms.sock,
-				GoalID:      "g-sr",
-				Owner:       "builder-1",
-				Adapter:     "cmd",
-				Mode:        "reviewer",
-				GateID:      "gate-flag-1",
-				Repo:        repo,
-				ArtifactDir: artDir,
-				LeaseTTLMs:  60000,
-				Once:        true,
-				Board:       true,
+				Socket: ms.sock, GoalID: "g-sr", Owner: "builder-1", Adapter: "cmd",
+				Mode: "reviewer", GateID: "gate-flag-1", Repo: repo, ArtifactDir: artDir,
+				LeaseTTLMs: 60000, Once: true, Board: true,
 			},
 			Client: &Client{Socket: ms.sock},
 		}
@@ -814,7 +655,7 @@ func TestReviewerModeVerdictParsingAndVerifyRecord(t *testing.T) {
 			t.Fatalf("expected non-nil error (exit 1) on SELF_REVIEW_FORBIDDEN in --once mode")
 		}
 		if verifyCall == nil || verifyCall["gate_id"] != "gate-flag-1" || verifyCall["subject_sha"] != sha {
-			t.Fatalf("expected board+flag fallback on verify.record_result, got %#v", verifyCall)
+			t.Fatalf("expected target task + --gate-id on verify.record_result, got %#v", verifyCall)
 		}
 		if failCall == nil || failCall["failure_class"] != "verification_rejected" || !strings.Contains(fmt.Sprint(failCall["error"]), "SELF_REVIEW_FORBIDDEN") {
 			t.Fatalf("expected fail-closed task.fail(verification_rejected) on SELF_REVIEW_FORBIDDEN, got %#v", failCall)

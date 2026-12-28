@@ -44,9 +44,8 @@ var (
 	}
 )
 
-// sanitizedSubprocessEnv copies os.Environ() while stripping daemon/client credential variables.
-func sanitizedSubprocessEnv(extra ...string) []string {
-	base := os.Environ()
+// filterCredentialEnv strips daemon/client credential variables from any env slice.
+func filterCredentialEnv(base []string, extra ...string) []string {
 	env := make([]string, 0, len(base)+len(extra))
 	for _, kv := range base {
 		k, _, _ := strings.Cut(kv, "=")
@@ -56,6 +55,11 @@ func sanitizedSubprocessEnv(extra ...string) []string {
 		env = append(env, kv)
 	}
 	return append(env, extra...)
+}
+
+// sanitizedSubprocessEnv copies os.Environ() while stripping daemon/client credential variables.
+func sanitizedSubprocessEnv(extra ...string) []string {
+	return filterCredentialEnv(os.Environ(), extra...)
 }
 
 func BuildAdapterCmd(adapter, dir, cmdTpl string, task Task) ([]string, string, error) {

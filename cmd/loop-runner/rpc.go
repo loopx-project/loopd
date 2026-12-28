@@ -93,29 +93,40 @@ func (c *Client) Call(ctx context.Context, timeout time.Duration, method string,
 
 	limited := io.LimitReader(conn, maxResponseBytes+1)
 	line, err := bufio.NewReaderSize(limited, 4096).ReadBytes('\n')
+	if len(line) > maxResponseBytes {
+		return errors.New("response exceeds 8 MiB")
+	}
 	if err != nil {
 		if ctxErr := cmp.Or(ctx.Err(), cctx.Err()); ctxErr != nil {
 			return ctxErr
 		}
-		if !(errors.Is(err, io.EOF) && len(bytes.TrimSpace(line)) > 0) {
-			return err
+		if errors.Is(err, io.EOF) {
+			return io.ErrUnexpectedEOF
 		}
+		return err
 	}
-	if len(line) > maxResponseBytes {
-		return errors.New("response exceeds 8 MiB")
+	if len(line) == 0 || line[len(line)-1] != '\n' {
+		return io.ErrUnexpectedEOF
 	}
-	w := struct {
-		ID     string
-		OK     bool
-		Result any
-		Error  *RPCError
-	}{Result: out}
+	var w struct {
+		ID     string          `json:"id"`
+		OK     bool            `json:"ok"`
+		Result json.RawMessage `json:"result"`
+		Error  *RPCError       `json:"error"`
+	}
 	if err := json.Unmarshal(bytes.TrimSpace(line), &w); err != nil {
 		return cmp.Or(ctx.Err(), cctx.Err(), err)
-	} else if w.ID != "" && w.ID != id {
+	}
+	if w.ID != id {
 		return fmt.Errorf("response id mismatch: want %q got %q", id, w.ID)
-	} else if !w.OK {
+	}
+	if !w.OK {
 		return cmp.Or(w.Error, &RPCError{Code: "RPC_ERROR", Message: "request failed"})
+	}
+	if out != nil && len(bytes.TrimSpace(w.Result)) > 0 {
+		if err := json.Unmarshal(w.Result, out); err != nil {
+			return err
+		}
 	}
 	return nil
 }

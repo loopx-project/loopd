@@ -18,12 +18,11 @@ type cappedBuf struct {
 	truncated bool
 }
 type ProcOpts struct {
-	Dir, Stdin    string
-	Env           []string
-	OutputCap     int
-	KillGrace     time.Duration
-	WaitDelay     time.Duration
-	FastKillCheck func() bool
+	Dir, Stdin string
+	Env        []string
+	OutputCap  int
+	KillGrace  time.Duration
+	WaitDelay  time.Duration
 }
 type ProcResult struct {
 	ExitCode          int
@@ -51,7 +50,13 @@ func RunProcess(ctx context.Context, argv []string, opts ProcOpts) ProcResult {
 	waitDelay := cmp.Or(opts.WaitDelay, 100*time.Millisecond)
 	outBuf, errBuf := &cappedBuf{cap: capB}, &cappedBuf{cap: capB}
 	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr, cmd.WaitDelay = opts.Dir, opts.Env, outBuf, errBuf, waitDelay
+	env := opts.Env
+	if env == nil {
+		env = sanitizedSubprocessEnv()
+	} else {
+		env = filterCredentialEnv(env)
+	}
+	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr, cmd.WaitDelay = opts.Dir, env, outBuf, errBuf, waitDelay
 	applySysProcAttr(cmd)
 	if opts.Stdin != "" {
 		cmd.Stdin = strings.NewReader(opts.Stdin)
@@ -87,11 +92,7 @@ func RunProcess(ctx context.Context, argv []string, opts ProcOpts) ProcResult {
 		}
 	case <-ctx.Done():
 		killed, err = true, ctx.Err()
-		killGrace := grace
-		if opts.FastKillCheck != nil && opts.FastKillCheck() {
-			killGrace = min(grace, 500*time.Millisecond)
-		}
-		killGroup(pgid, killGrace, &reaped)
+		killGroup(pgid, grace, &reaped)
 		<-waitCh
 	}
 

@@ -37,7 +37,23 @@ type Config struct {
 	NoWorktree, Once, DryRun, Board, AllowSharedWorkdir                   bool
 	LeaseTTLMs, WatchTimeoutMs                                            int64
 	ReserveUnits, MaxTasks, MaxHops, Workers                              int
-	KillGrace, TaskTimeout                                                time.Duration
+	KillGrace, TaskTimeout, PreserveTimeout                               time.Duration
+}
+
+type RecoveryError struct {
+	FailureClass, Stage, TaskID, TurnID, WorktreePath string
+	Err                                               error
+}
+
+func (e *RecoveryError) Error() string {
+	return fmt.Sprintf("%s: %s: %v", e.FailureClass, e.Stage, e.Err)
+}
+
+func (e *RecoveryError) Unwrap() error { return e.Err }
+
+func isRecoveryError(err error) bool {
+	var re *RecoveryError
+	return errors.As(err, &re)
 }
 
 type Runner struct {
@@ -175,7 +191,7 @@ func main() {
 		Log:    log.New(os.Stderr, "[loop-runner] ", log.LstdFlags),
 		Stderr: os.Stderr,
 	}
-	if err := r.Run(ctx); err != nil && ctx.Err() == nil {
+	if err := r.Run(ctx); err != nil && (ctx.Err() == nil || isRecoveryError(err)) {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
@@ -249,7 +265,9 @@ func (r *Runner) emitRecoveryRequired(taskID, turnID, failureClass, worktreePath
 		WorktreePath: worktreePath,
 	}
 	if b, err := json.Marshal(rec); err == nil {
-		_, _ = r.stderrWriter().Write(append(b, '\n'))
+		if _, wErr := r.stderrWriter().Write(append(b, '\n')); wErr != nil && r.Log != nil {
+			r.Log.Printf("recovery_required write error: %v (%s)", wErr, string(b))
+		}
 	}
 }
 
@@ -276,8 +294,12 @@ func isUnknownRPCError(err error) bool {
 	return code == "UNAVAILABLE" || code == "INTERNAL_ERROR"
 }
 
-func isLeaseLossCode(code string) bool {
+func isRenewLeaseLossCode(code string) bool {
 	return code == "LEASE_EXPIRED" || code == "CONFLICT" || code == "NOT_FOUND" || code == "UNAUTHENTICATED" || code == "PERMISSION_DENIED"
+}
+
+func isMutationLeaseLossCode(code string) bool {
+	return code == "LEASE_EXPIRED" || code == "UNAUTHENTICATED" || code == "PERMISSION_DENIED"
 }
 
 func skipCode(err error, codes string) error {
@@ -297,24 +319,23 @@ func (r *Runner) addActorField(p M, key string) {
 	}
 }
 
-// callReconciled sends an effect-bearing RPC and on UNKNOWN outcome replays the exact same
-// method and params (including effect_id) up to 2 additional attempts within a 5-second
-// monotonic window while lease ownership remains confirmed.
+// callReconciled gates every initial mutation AND retry on confirmed lease ownership.
+// On UNKNOWN outcome it replays the exact same method/params (including effect_id) up to
+// 2 additional attempts within a 5-second monotonic window started after the initial attempt fails.
 func (r *Runner) callReconciled(ctx context.Context, isLeaseValid func() bool, method string, params M, out any) (error, bool) {
-	deadline := time.Now().Add(reconcileMaxWindow)
 	backoffs := []time.Duration{0, 150 * time.Millisecond, 350 * time.Millisecond}
+	var deadline time.Time
 	var lastErr error
 	for attempt := 0; attempt <= reconcileMaxRetries; attempt++ {
+		if !isLeaseValid() {
+			return cmp.Or(lastErr, ErrLeaseLostDuringPreserve), true
+		}
 		if attempt > 0 {
-			if !isLeaseValid() {
-				return lastErr, true
-			}
 			rem := time.Until(deadline)
 			if rem <= 0 {
 				return lastErr, true
 			}
-			wait := min(backoffs[attempt], rem)
-			timer := time.NewTimer(wait)
+			timer := time.NewTimer(min(backoffs[attempt], rem))
 			select {
 			case <-ctx.Done():
 				timer.Stop()
@@ -340,6 +361,9 @@ func (r *Runner) callReconciled(ctx context.Context, isLeaseValid func() bool, m
 		lastErr = err
 		if !isUnknownRPCError(err) {
 			return err, false
+		}
+		if attempt == 0 {
+			deadline = time.Now().Add(reconcileMaxWindow)
 		}
 	}
 	return lastErr, true
@@ -374,9 +398,21 @@ func (r *Runner) Run(ctx context.Context) error {
 	ps := &poolState{limit: limit, cancel: cancelPool}
 
 	var errMu sync.Mutex
-	var firstErr error
+	var firstErr, recoveryErr error
 	recordErr := func(err error) {
-		if err == nil || errors.Is(err, context.Canceled) || ctx.Err() != nil {
+		if err == nil {
+			return
+		}
+		if isRecoveryError(err) {
+			errMu.Lock()
+			if recoveryErr == nil {
+				recoveryErr = err
+				cancelPool()
+			}
+			errMu.Unlock()
+			return
+		}
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 			return
 		}
 		errMu.Lock()
@@ -414,6 +450,9 @@ func (r *Runner) Run(ctx context.Context) error {
 		}(i, wr)
 	}
 	wg.Wait()
+	if recoveryErr != nil {
+		return recoveryErr
+	}
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -529,14 +568,13 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 	// at absolute monotonic lastRenew + TTL/2 (send time), continuing through terminal ack.
 	leaseCtx, cancelLease := context.WithCancel(context.Background())
 	hbCtx, stopHB := context.WithCancel(context.Background())
-	var leaseLost atomic.Bool
-	var terminalInFlight atomic.Bool
+	var leaseLost, terminalInFlight, terminalConfirmed, hbSawRelease atomic.Bool
 	var lastRenewNs atomic.Int64 // monotonic ns since leaseStart
 	lastRenewElapsed := func() time.Duration {
 		return time.Since(leaseStart) - time.Duration(lastRenewNs.Load())
 	}
 	isLeaseValid := func() bool {
-		return !leaseLost.Load() && leaseCtx.Err() == nil && lastRenewElapsed() < ttl
+		return !leaseLost.Load() && !hbSawRelease.Load() && leaseCtx.Err() == nil && lastRenewElapsed() < ttl
 	}
 
 	hbDone := make(chan struct{})
@@ -576,21 +614,30 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 					lastRenewNs.Store(int64(attemptAt))
 					nextTarget = attemptAt + interval
 					continue
-				} else if hbCtx.Err() != nil {
+				} else if hbCtx.Err() != nil || terminalConfirmed.Load() {
 					return
-				} else if !isLeaseLossCode(rpcCode(err)) {
-					remNow := ttl - lastRenewElapsed()
-					if remNow > 0 {
+				} else if !isRenewLeaseLossCode(rpcCode(err)) {
+					if remNow := ttl - lastRenewElapsed(); remNow > 0 {
 						retryWait := min(max(ttl/4, 10*time.Millisecond), max(remNow/2, time.Millisecond))
 						nextTarget = time.Since(leaseStart) + retryWait
 						continue
 					}
 				} else if terminalInFlight.Load() && (rpcCode(err) == "LEASE_EXPIRED" || rpcCode(err) == "NOT_FOUND") {
-					// Fenced terminal task RPC atomically releases the lease on success; let its reply decide.
-					return
+					// Terminal RPC may have atomically released the lease; block new mutations/retries
+					// and wait for terminal ack or remaining lease deadline before canceling leaseCtx.
+					hbSawRelease.Store(true)
+					if remNow := ttl - lastRenewElapsed(); remNow > 0 {
+						timer := time.NewTimer(remNow)
+						select {
+						case <-hbCtx.Done():
+							timer.Stop()
+							return
+						case <-timer.C:
+						}
+					}
 				}
 			}
-			if terminalInFlight.Load() {
+			if terminalConfirmed.Load() || hbCtx.Err() != nil {
 				return
 			}
 			leaseLost.Store(true)
@@ -598,6 +645,32 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 			return
 		}
 	}()
+
+	var ws *workSession
+	abortRecovery := func(fc, stage string, err error) (bool, error) {
+		wtPath := ""
+		if ws != nil && ws.Isolated {
+			if fErr := ws.ForbidCleanup(); fErr != nil && r.Log != nil {
+				r.Log.Printf("forbid cleanup warning (%s): %v", ws.Dir, fErr)
+			}
+			wtPath = ws.Dir
+		}
+		r.emitRecoveryRequired(task.ID, turnID, fc, wtPath)
+		haltHeartbeat()
+		return true, &RecoveryError{FailureClass: fc, Stage: stage, TaskID: task.ID, TurnID: turnID, WorktreePath: wtPath, Err: err}
+	}
+	resolveUnknownClass := func(preserveFailed, leaseErr bool) string {
+		if !isLeaseValid() || leaseLost.Load() || hbSawRelease.Load() || leaseErr {
+			return "lease_lost"
+		}
+		if preserveFailed {
+			return "preserve_failed"
+		}
+		return "rpc_outcome_unknown"
+	}
+	needsRecovery := func(err error, unknown, checkRelease bool) bool {
+		return unknown || !isLeaseValid() || (checkRelease && hbSawRelease.Load()) || isMutationLeaseLossCode(rpcCode(err))
+	}
 
 	releaseUnclaimedLease := func() {
 		if isLeaseValid() {
@@ -614,6 +687,9 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 	}()
 
 	// 1. task.claim
+	if !isLeaseValid() {
+		return false, nil
+	}
 	claimParams := M{"id": task.ID, "fencing_token": tok}
 	r.addActorField(claimParams, "owner")
 	if role := strings.TrimSpace(r.Cfg.RoleFilter); role != "" {
@@ -621,9 +697,14 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 	}
 	cr, err := r.rpc(opCtx, 0, "task.claim", claimParams)
 	if err != nil {
-		if isRPCError(err) && !isLeaseLossCode(rpcCode(err)) {
-			releaseUnclaimedLease()
-		} else if rpcCode(err) == "CONFLICT" && isLeaseValid() {
+		if isUnknownRPCError(err) {
+			if ctx.Err() != nil && errors.Is(err, context.Canceled) {
+				haltHeartbeat()
+				return false, nil
+			}
+			return abortRecovery(resolveUnknownClass(false, false), "task.claim", err)
+		}
+		if isLeaseValid() && rpcCode(err) != "LEASE_EXPIRED" && rpcCode(err) != "UNAUTHENTICATED" && rpcCode(err) != "PERMISSION_DENIED" {
 			releaseUnclaimedLease()
 		}
 		return false, skipCode(err, "|CONFLICT|LEASE_EXPIRED|")
@@ -636,38 +717,35 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 		attempt = 1
 	}
 
-	failTaskOnly := func(fc, reason string, autoRequeue bool) error {
+	failTaskOnly := func(fc, reason string, autoRequeue bool) (error, bool) {
 		if !isLeaseValid() {
-			return fmt.Errorf("lease lost before task.fail (%s)", fc)
+			return fmt.Errorf("lease lost before task.fail (%s)", fc), true
 		}
 		fp := M{
-			"id":            task.ID,
-			"effect_id":     effectID(turnID, "task.fail"),
-			"fencing_token": tok,
-			"failure_class": fc,
-			"auto_requeue":  autoRequeue,
-			"error":         reason,
-			"reason":        fc,
+			"id": task.ID, "effect_id": effectID(turnID, "task.fail"), "fencing_token": tok,
+			"failure_class": fc, "auto_requeue": autoRequeue, "error": reason, "reason": fc,
 		}
 		r.addActorField(fp, "owner")
 		cctx, ccancel := context.WithTimeout(leaseCtx, cleanupGraceTimeout)
 		defer ccancel()
-		err, _ := r.callReconciled(cctx, isLeaseValid, "task.fail", fp, nil)
-		return err
+		terminalInFlight.Store(true)
+		fErr, fUnknown := r.callReconciled(cctx, isLeaseValid, "task.fail", fp, nil)
+		if fErr == nil {
+			terminalConfirmed.Store(true)
+		} else {
+			terminalInFlight.Store(false)
+		}
+		return fErr, fUnknown
 	}
 
 	// 2. turn.begin (BEFORE budget.admit per Sec 4.2 & Sec 5.6!)
 	beginParams := M{
-		"id":        turnID,
-		"goal_id":   r.Cfg.GoalID,
-		"task_id":   task.ID,
-		"effect_id": effectID(turnID, "turn.begin"),
+		"id": turnID, "goal_id": r.Cfg.GoalID, "task_id": task.ID, "effect_id": effectID(turnID, "turn.begin"),
 	}
 	r.addActorField(beginParams, "agent_id")
 	var br rpcResp
 	beginErr, beginUnknown := r.callReconciled(opCtx, isLeaseValid, "turn.begin", beginParams, &br)
 	if beginErr != nil && rpcCode(beginErr) == "CONFLICT" && isLeaseValid() {
-		// Legacy daemon without effect_id receipt on turn.begin: check ledger if turn.began already committed.
 		if lr2, lErr := r.rpc(leaseCtx, 5*time.Second, "turn.ledger", M{"goal_id": r.Cfg.GoalID, "turn_id": turnID, "limit": 10}); lErr == nil {
 			hasBegan, hasSettled := false, false
 			for _, evRow := range lr2.Events {
@@ -684,17 +762,16 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 		}
 	}
 	if beginErr != nil {
-		if beginUnknown || !isLeaseValid() {
-			fc := "rpc_outcome_unknown"
-			if !isLeaseValid() {
-				fc = "lease_lost"
-			}
-			r.emitRecoveryRequired(task.ID, turnID, fc, "")
-			haltHeartbeat()
-			return true, fmt.Errorf("%s: turn.begin: %w", fc, beginErr)
+		if needsRecovery(beginErr, beginUnknown, false) {
+			return abortRecovery(resolveUnknownClass(false, isMutationLeaseLossCode(rpcCode(beginErr))), "turn.begin", beginErr)
 		}
-		// Definitively rejected turn.begin (Sec 4.7): no child launch; task.fail(false) with begin_rejected.
-		_ = failTaskOnly("begin_rejected", "begin_rejected: "+beginErr.Error(), false)
+		if fErr, fUnknown := failTaskOnly("begin_rejected", "begin_rejected: "+beginErr.Error(), false); fErr != nil {
+			if needsRecovery(fErr, fUnknown, true) {
+				return abortRecovery(resolveUnknownClass(false, isMutationLeaseLossCode(rpcCode(fErr))), "task.fail", fErr)
+			}
+			haltHeartbeat()
+			return true, fmt.Errorf("begin_rejected: %w (task.fail: %v)", beginErr, fErr)
+		}
 		haltHeartbeat()
 		return true, fmt.Errorf("begin_rejected: %w", beginErr)
 	}
@@ -704,44 +781,32 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 	resEff := effectID(turnID, "budget.admit")
 	budgetReserved := false
 	if r.Cfg.ReserveUnits > 0 {
-		admitParams := M{
-			"goal_id":   r.Cfg.GoalID,
-			"units":     r.Cfg.ReserveUnits,
-			"reserve":   true,
-			"effect_id": resEff,
-			"turn_id":   turnID,
-		}
+		admitParams := M{"goal_id": r.Cfg.GoalID, "units": r.Cfg.ReserveUnits, "reserve": true, "effect_id": resEff, "turn_id": turnID}
 		var ar rpcResp
 		admitErr, admitUnknown := r.callReconciled(opCtx, isLeaseValid, "budget.admit", admitParams, &ar)
 		if admitErr != nil || (ar.Admitted != nil && !*ar.Admitted) {
-			if admitUnknown || !isLeaseValid() {
-				fc := "rpc_outcome_unknown"
-				if !isLeaseValid() {
-					fc = "lease_lost"
-				}
-				r.emitRecoveryRequired(task.ID, turnID, fc, "")
-				haltHeartbeat()
-				return true, fmt.Errorf("%s: budget.admit: %w", fc, admitErr)
+			if needsRecovery(admitErr, admitUnknown, false) {
+				return abortRecovery(resolveUnknownClass(false, isMutationLeaseLossCode(rpcCode(admitErr))), "budget.admit", cmp.Or(admitErr, errors.New("ownership lost")))
 			}
-			// Definitively rejected budget.admit (Sec 4.7): settle failed/admit_rejected, task.fail(false).
 			reason := "admit_rejected"
 			if admitErr != nil {
 				reason = "admit_rejected: " + admitErr.Error()
 			}
 			cctx, ccancel := context.WithTimeout(leaseCtx, cleanupGraceTimeout)
-			_, _ = r.callReconciled(cctx, isLeaseValid, "turn.settle", M{
-				"turn_id":       turnID,
-				"effect_id":     effectID(turnID, "turn.settle"),
-				"status":        "failed",
-				"failure_class": "admit_rejected",
-				"progress":      false,
-				"fencing_token": tok,
-				"result":        M{"reason": reason},
+			sErr, sUnknown := r.callReconciled(cctx, isLeaseValid, "turn.settle", M{
+				"turn_id": turnID, "effect_id": effectID(turnID, "turn.settle"), "status": "failed",
+				"failure_class": "admit_rejected", "progress": false, "fencing_token": tok, "result": M{"reason": reason},
 			}, nil)
 			ccancel()
-			_ = failTaskOnly("admit_rejected", reason, false)
+			if sErr != nil && needsRecovery(sErr, sUnknown, false) {
+				return abortRecovery(resolveUnknownClass(false, isMutationLeaseLossCode(rpcCode(sErr))), "turn.settle", sErr)
+			}
+			fErr, fUnknown := failTaskOnly("admit_rejected", reason, false)
+			if fErr != nil && needsRecovery(fErr, fUnknown, true) {
+				return abortRecovery(resolveUnknownClass(false, isMutationLeaseLossCode(rpcCode(fErr))), "task.fail", fErr)
+			}
 			haltHeartbeat()
-			return true, fmt.Errorf("%s", reason)
+			return true, fmt.Errorf("%s (settle=%v fail=%v)", reason, sErr, fErr)
 		}
 		budgetReserved = true
 	}
@@ -756,118 +821,98 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 		}
 	}
 
-	// Reviewer target resolution (Sec 4.5): target is the completed task selected by review assignment, never self.
-	var reviewCtx ReviewContext
-	var targetTask *Task
-	if r.isReviewer() {
-		targetID := ""
-		hasExplicitSubject := false
-		if task.Payload != nil {
-			if s, ok := task.Payload["subject_sha"].(string); ok && strings.TrimSpace(s) != "" {
-				hasExplicitSubject = true
-			}
-			for _, k := range []string{"target_task_id", "subject_task_id", "review_task_id", "task_id"} {
-				if s, ok := task.Payload[k].(string); ok && strings.TrimSpace(s) != "" && strings.TrimSpace(s) != task.ID {
-					targetID = strings.TrimSpace(s)
-					break
-				}
-			}
-		}
-		if targetID == "" && !hasExplicitSubject && len(task.DependsOn) == 1 && task.DependsOn[0] != task.ID {
-			targetID = task.DependsOn[0]
-		}
-		if targetID != "" {
-			if tg, gErr := r.rpc(opCtx, 5*time.Second, "task.get", M{"id": targetID}); gErr == nil && tg.Task != nil {
-				targetTask = tg.Task
-			}
-		}
-		reviewCtx = extractReviewContext(task, r.Cfg.GateID, targetTask, snap)
-	}
-
-	// 4. Prepare isolated worktree (and for formal reviewer: validate SubjectSHA + artifact bundle + pre-run HEAD!)
+	// 4. Prepare isolated worktree (and for formal reviewer: authoritative target + SubjectSHA + artifact bundle + pre-run HEAD!)
 	out := Outcome{Status: "failed", FailureClass: "fatal", ExitCode: -1}
 	var execArgv []string
 	var execPrompt string
-	var verifiedManifest *EvidenceManifest
+	var reviewCtx ReviewContext
 	var reviewArtRoot string
-	var ws *workSession
 	var wsErr error
 
 	adapterRan := false
 	preCheckFailed := false
 	autoRequeueOverride := false
 	hasAutoRequeueOverride := false
+	failPreCheck := func(fc, reason string, autoReq bool) {
+		preCheckFailed = true
+		out.Status, out.FailureClass, out.Reason = "failed", fc, fc+": "+reason
+		autoRequeueOverride, hasAutoRequeueOverride = autoReq, true
+	}
 
 	if r.isReviewer() {
-		// Step 1: Require full valid SubjectSHA & resolve exact commit in repo; Step 2: detached worktree at SubjectSHA.
-		ws, wsErr = prepareWorkSession(opCtx, repoMu, WorkSessionOpts{
-			Repo:            r.Cfg.Repo,
-			Workdir:         r.Cfg.Workdir,
-			NoWorktree:      r.Cfg.NoWorktree,
-			StartRef:        reviewCtx.SubjectSHA,
-			RequireExactSHA: true,
-			TaskID:          task.ID,
-			TurnID:          turnID,
-		})
-		if ws != nil {
-			defer func() {
-				if cErr := ws.Cleanup(); cErr != nil && r.Log != nil {
-					r.Log.Printf("worktree cleanup warning (%s): %v", ws.Dir, cErr)
-				}
-			}()
-		}
-		if wsErr != nil {
-			preCheckFailed = true
-			if isTargetRefError(wsErr) {
-				out.Status, out.FailureClass, out.Reason = "failed", "subject_unresolved", "subject_unresolved: "+wsErr.Error()
-				autoRequeueOverride, hasAutoRequeueOverride = true, true
-			} else if strings.Contains(wsErr.Error(), "HEAD mismatch") {
-				out.Status, out.FailureClass, out.Reason = "failed", "subject_mismatch", "subject_mismatch: "+wsErr.Error()
-				autoRequeueOverride, hasAutoRequeueOverride = false, true
+		var targetTask *Task
+		var subjectSHA string
+		targetID, tFC, tAuto, tErr := resolveReviewTargetID(task)
+		if tErr != nil {
+			failPreCheck(tFC, tErr.Error(), tAuto)
+		} else if targetID != "" {
+			tg, gErr := r.rpc(opCtx, 5*time.Second, "task.get", M{"id": targetID})
+			if gErr != nil || tg.Task == nil || tg.Task.ID != targetID || tg.Task.ID == task.ID {
+				failPreCheck("subject_unresolved", fmt.Sprintf("target task %q lookup failed: %v", targetID, gErr), true)
+			} else if tg.Task.Status != "" && tg.Task.Status != "completed" {
+				failPreCheck("subject_unresolved", fmt.Sprintf("target task %q is %q (not completed)", targetID, tg.Task.Status), true)
 			} else {
-				out.Status, out.FailureClass, out.Reason = "failed", "subject_unresolved", "subject_unresolved: "+wsErr.Error()
-				autoRequeueOverride, hasAutoRequeueOverride = true, true
+				targetTask = tg.Task
 			}
-		} else {
-			// Steps 3–7: Strict single artifact URI + bundle verification (symlink, SHA-256, canonical manifest, diff.patch, git diff).
-			artRoot, artRootErr := ResolveArtifactDir(opCtx, r.Cfg.Repo, r.Cfg.ArtifactDir)
-			reviewArtRoot = artRoot
-			if artRootErr != nil {
-				preCheckFailed = true
-				out.Status, out.FailureClass, out.Reason = "failed", "artifact_invalid", "artifact_invalid: "+artRootErr.Error()
-				autoRequeueOverride, hasAutoRequeueOverride = false, true
-			} else if len(reviewCtx.ArtifactRefs) != 1 {
-				preCheckFailed = true
-				out.Status, out.FailureClass, out.Reason = "failed", "artifact_invalid", fmt.Sprintf("artifact_invalid: expected exactly 1 artifact URI, got %d", len(reviewCtx.ArtifactRefs))
-				autoRequeueOverride, hasAutoRequeueOverride = false, true
+		}
+		// Step 1a: Validate SubjectSHA against authoritative target before checkout.
+		if !preCheckFailed {
+			s, sFC, sAuto, sErr := extractReviewSubject(task, targetTask)
+			if sErr != nil {
+				failPreCheck(sFC, sErr.Error(), sAuto)
 			} else {
-				m, vErr := VerifyReviewBundle(
+				subjectSHA = s
+			}
+		}
+		// Steps 1b–2: Resolve exact commit in local Git and create detached worktree at SubjectSHA.
+		if !preCheckFailed {
+			ws, wsErr = prepareWorkSession(opCtx, repoMu, WorkSessionOpts{
+				Repo: r.Cfg.Repo, Workdir: r.Cfg.Workdir, NoWorktree: r.Cfg.NoWorktree,
+				StartRef: subjectSHA, RequireExactSHA: true, TaskID: task.ID, TurnID: turnID,
+			})
+			if ws != nil {
+				defer func() {
+					if cErr := ws.Cleanup(); cErr != nil && r.Log != nil {
+						r.Log.Printf("worktree cleanup warning (%s): %v", ws.Dir, cErr)
+					}
+				}()
+			}
+			if wsErr != nil {
+				if isTargetRefError(wsErr) {
+					failPreCheck("subject_unresolved", wsErr.Error(), true)
+				} else if strings.Contains(wsErr.Error(), "HEAD mismatch") {
+					failPreCheck("subject_mismatch", wsErr.Error(), false)
+				} else {
+					failPreCheck("subject_unresolved", wsErr.Error(), true)
+				}
+			}
+		}
+		// Steps 3–8: Strict raw artifact_refs/candidate/gate binding, bundle verification, pre-run HEAD.
+		if !preCheckFailed {
+			rc, rcFC, rcAuto, rcErr := extractReviewContext(task, r.Cfg.GateID, targetTask, strings.TrimSpace(r.Cfg.RepoID) != "")
+			if rcErr != nil {
+				failPreCheck(rcFC, rcErr.Error(), rcAuto)
+			} else {
+				reviewCtx = rc
+				artRoot, artRootErr := ResolveArtifactDir(opCtx, r.Cfg.Repo, r.Cfg.ArtifactDir)
+				reviewArtRoot = artRoot
+				if artRootErr != nil {
+					failPreCheck("artifact_invalid", artRootErr.Error(), false)
+				} else if len(reviewCtx.ArtifactRefs) != 1 {
+					failPreCheck("artifact_invalid", fmt.Sprintf("expected exactly 1 artifact URI, got %d", len(reviewCtx.ArtifactRefs)), false)
+				} else if _, vErr := VerifyReviewBundle(
 					opCtx, r.Cfg.Repo, reviewArtRoot, reviewCtx.SubjectSHA, reviewCtx.ArtifactRefs[0],
 					reviewCtx.Candidate, r.Cfg.RepoID, reviewCtx.BaseSHA, r.Cfg.VerifierVersion,
-				)
-				if vErr != nil {
-					preCheckFailed = true
-					out.Status, out.FailureClass, out.Reason = "failed", "artifact_invalid", "artifact_invalid: "+vErr.Error()
-					autoRequeueOverride, hasAutoRequeueOverride = false, true
-				} else {
-					verifiedManifest = m
-					// Step 8: Immediately before invoking reviewer, assert HEAD === SubjectSHA.
-					actualHEAD, headStderr, headErr := gitRunStdout(opCtx, ws.Dir, "rev-parse", "HEAD")
-					if headErr != nil || actualHEAD != reviewCtx.SubjectSHA {
-						preCheckFailed = true
-						out.Status, out.FailureClass, out.Reason = "failed", "subject_mismatch", fmt.Sprintf("subject_mismatch: pre-run HEAD=%q want=%s (%v %s)", actualHEAD, reviewCtx.SubjectSHA, headErr, headStderr)
-						autoRequeueOverride, hasAutoRequeueOverride = false, true
-					}
+				); vErr != nil {
+					failPreCheck("artifact_invalid", vErr.Error(), false)
+				} else if actualHEAD, headStderr, headErr := gitRunStdout(opCtx, ws.Dir, "rev-parse", "HEAD"); headErr != nil || actualHEAD != reviewCtx.SubjectSHA {
+					failPreCheck("subject_mismatch", fmt.Sprintf("pre-run HEAD=%q want=%s (%v %s)", actualHEAD, reviewCtx.SubjectSHA, headErr, headStderr), false)
 				}
 			}
 		}
 	} else {
 		ws, wsErr = prepareWorkSession(opCtx, repoMu, WorkSessionOpts{
-			Repo:       r.Cfg.Repo,
-			Workdir:    r.Cfg.Workdir,
-			NoWorktree: r.Cfg.NoWorktree,
-			TaskID:     task.ID,
-			TurnID:     turnID,
+			Repo: r.Cfg.Repo, Workdir: r.Cfg.Workdir, NoWorktree: r.Cfg.NoWorktree, TaskID: task.ID, TurnID: turnID,
 		})
 		if ws != nil {
 			defer func() {
@@ -888,19 +933,13 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 			out.Status, out.FailureClass, out.Reason = "failed", "fatal", err.Error()
 		} else {
 			extraEnv := []string{
-				"LOOP_GOAL_ID=" + r.Cfg.GoalID,
-				"LOOP_TASK_ID=" + task.ID,
-				"LOOP_TURN_ID=" + turnID,
-				"LOOP_TASK_TITLE=" + task.Title,
-				"LOOP_MODE=" + cmp.Or(r.Cfg.Mode, "builder"),
-				"LOOP_WORKTREE_PATH=" + ws.Dir,
+				"LOOP_GOAL_ID=" + r.Cfg.GoalID, "LOOP_TASK_ID=" + task.ID, "LOOP_TURN_ID=" + turnID,
+				"LOOP_TASK_TITLE=" + task.Title, "LOOP_MODE=" + cmp.Or(r.Cfg.Mode, "builder"), "LOOP_WORKTREE_PATH=" + ws.Dir,
 			}
 			if r.isReviewer() {
 				extraEnv = append(extraEnv,
-					"LOOP_REVIEW_GATE_ID="+reviewCtx.GateID,
-					"LOOP_REVIEW_SUBJECT_SHA="+reviewCtx.SubjectSHA,
-					"LOOP_REVIEW_BRANCH="+reviewCtx.Branch,
-					"LOOP_REVIEW_ARTIFACTS="+strings.Join(reviewCtx.ArtifactRefs, ","),
+					"LOOP_REVIEW_GATE_ID="+reviewCtx.GateID, "LOOP_REVIEW_SUBJECT_SHA="+reviewCtx.SubjectSHA,
+					"LOOP_REVIEW_BRANCH="+reviewCtx.Branch, "LOOP_REVIEW_ARTIFACTS="+strings.Join(reviewCtx.ArtifactRefs, ","),
 				)
 				prompt = FormatReviewFrame(reviewCtx) + "\n" + prompt
 			}
@@ -914,7 +953,6 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 					r.boardAdvance(opCtx, snap.UnreadMessages, bs)
 				}
 			}
-			// Sec 2.1: Never forward LOOPD_AUTH_TOKEN or LOOPD_ADMIN_TOKEN to task subprocesses!
 			env := sanitizedSubprocessEnv(extraEnv...)
 			execArgv, execPrompt = argv, prompt
 
@@ -922,11 +960,7 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 			runCtx, cancelTaskTimeout := context.WithTimeout(opCtx, taskTimeout)
 			adapterRan = true
 			procRes = RunProcess(runCtx, argv, ProcOpts{
-				Dir:           ws.Dir,
-				Stdin:         prompt,
-				Env:           env,
-				KillGrace:     r.Cfg.KillGrace,
-				FastKillCheck: func() bool { return leaseLost.Load() },
+				Dir: ws.Dir, Stdin: prompt, Env: env, KillGrace: r.Cfg.KillGrace,
 			})
 			taskTimedOut := runCtx.Err() == context.DeadlineExceeded && opCtx.Err() == nil
 			cancelTaskTimeout()
@@ -941,26 +975,6 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 		}
 	}
 
-	abortRecovery := func(fc, stage string, err error) (bool, error) {
-		wtPath := ""
-		if ws != nil && ws.Isolated {
-			ws.ForbidCleanup()
-			wtPath = ws.Dir
-		}
-		r.emitRecoveryRequired(task.ID, turnID, fc, wtPath)
-		haltHeartbeat()
-		return true, fmt.Errorf("%s: %s: %w", fc, stage, err)
-	}
-	resolveUnknownClass := func(preserveFailed, leaseErr bool) string {
-		if !isLeaseValid() || leaseErr {
-			return "lease_lost"
-		}
-		if preserveFailed {
-			return "preserve_failed"
-		}
-		return "rpc_outcome_unknown"
-	}
-
 	// If lease was lost during execution, stop immediately: NO terminal mutations under lost fence, retain worktree!
 	if !isLeaseValid() {
 		return abortRecovery("lease_lost", "exec", errors.New("ownership lost"))
@@ -969,6 +983,13 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 	// 5. Preserve (builder) / Post-exec Step 9 verification (reviewer) while heartbeat is STILL running.
 	var ev EvidenceResult
 	var preserveErr error
+	setupRetained := wsErr != nil && ws != nil && ws.Isolated
+	if setupRetained {
+		if fErr := ws.ForbidCleanup(); fErr != nil && r.Log != nil {
+			r.Log.Printf("forbid cleanup warning (%s): %v", ws.Dir, fErr)
+		}
+		ev.WorktreeDir, ev.RecoverablePath = ws.Dir, ws.Dir
+	}
 	if !r.isReviewer() {
 		preserveWS := ws
 		if !adapterRan {
@@ -977,9 +998,14 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 		ev, preserveErr = preserveWorktreeAndBundle(leaseCtx, preserveWS, repoMu, PreserveOpts{
 			ArtifactDir: r.Cfg.ArtifactDir, RepoID: r.Cfg.RepoID, VerifierVersion: r.Cfg.VerifierVersion,
 			TaskID: task.ID, TurnID: turnID, Attempt: attempt, IsBuilder: true, IsLeaseValid: isLeaseValid,
+			PreserveTimeout: r.Cfg.PreserveTimeout,
 		}, out)
+		if setupRetained {
+			ev.PreserveConfirmed = false
+			ev.WorktreeDir, ev.RecoverablePath = ws.Dir, ws.Dir
+		}
 	} else if ws != nil && ws.Isolated {
-		ev.WorktreeDir, ev.BaseSHA, ev.SubjectSHA, ev.PreserveConfirmed = ws.Dir, ws.BaseSHA, reviewCtx.SubjectSHA, true
+		ev.WorktreeDir, ev.BaseSHA, ev.SubjectSHA = ws.Dir, ws.BaseSHA, reviewCtx.SubjectSHA
 	}
 
 	if !isLeaseValid() || errors.Is(preserveErr, ErrLeaseLostDuringPreserve) {
@@ -989,7 +1015,9 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 	preserveFailed := !r.isReviewer() && (preserveErr != nil || (adapterRan && ws != nil && ws.Isolated && !ev.PreserveConfirmed))
 	if preserveFailed {
 		if ws != nil && ws.Isolated {
-			ws.ForbidCleanup()
+			if fErr := ws.ForbidCleanup(); fErr != nil && r.Log != nil {
+				r.Log.Printf("forbid cleanup warning (%s): %v", ws.Dir, fErr)
+			}
 			ev.RecoverablePath = cmp.Or(ev.RecoverablePath, ws.Dir)
 		}
 		pMsg := "preserve_failed"
@@ -1001,15 +1029,38 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 	}
 
 	// Reviewer Step 9 + Formal Verdict Parsing (Sec 4.5, 4.6)
+	// Always verify post-exec HEAD and cleanliness whenever adapter ran (even on cancel or nonzero exit)
+	// so reviewer-created commits or dirty files are NEVER deleted!
 	var reviewVerdict *ReviewVerdict
-	if r.isReviewer() && !preCheckFailed && ctx.Err() == nil && out.FailureClass != "task_timeout" {
-		if procRes.ExitCode != 0 || procRes.Err != nil || procRes.Killed || errors.Is(procRes.Err, exec.ErrWaitDelay) {
+	reviewPostChecked := false
+	if r.isReviewer() && adapterRan && ws != nil && ws.Isolated {
+		postCtx, cancelPost := context.WithTimeout(leaseCtx, cleanupGraceTimeout)
+		postHEAD, postStderr, postErr := gitRunStdout(postCtx, ws.Dir, "rev-parse", "HEAD")
+		postSt, postStStderr, postStErr := gitRunStdout(postCtx, ws.Dir, "status", "--porcelain", "--untracked-files=all")
+		headOK := postErr == nil && postHEAD == reviewCtx.SubjectSHA
+		cleanOK := postStErr == nil && postSt == ""
+		ev.PreserveConfirmed = headOK && cleanOK
+		if !ev.PreserveConfirmed {
+			if fErr := ws.ForbidCleanup(); fErr != nil && r.Log != nil {
+				r.Log.Printf("forbid cleanup warning (%s): %v", ws.Dir, fErr)
+			}
+			ev.RecoverablePath = ws.Dir
+		}
+		if out.FailureClass == "task_timeout" {
+			// Preserve task_timeout classification while retaining dirty/mutated worktree if !ev.PreserveConfirmed.
+		} else if ctx.Err() != nil {
+			out.Status, out.FailureClass, out.Reason = "outcome_unknown", "outcome_unknown", "runner_interrupted"
+		} else if procRes.ExitCode != 0 || procRes.Err != nil || procRes.Killed || errors.Is(procRes.Err, exec.ErrWaitDelay) {
 			out.Status, out.FailureClass, out.Reason = "failed", "review_exec_failed", fmt.Sprintf("review_exec_failed: exit=%d err=%v", procRes.ExitCode, procRes.Err)
 			autoRequeueOverride, hasAutoRequeueOverride = false, true
-		} else if postHEAD, postStderr, postErr := gitRunStdout(leaseCtx, ws.Dir, "rev-parse", "HEAD"); postErr != nil || postHEAD != reviewCtx.SubjectSHA {
+		} else if !headOK {
 			out.Status, out.FailureClass, out.Reason = "failed", "subject_mismatch", fmt.Sprintf("subject_mismatch: post-run HEAD=%q want=%s (%v %s)", postHEAD, reviewCtx.SubjectSHA, postErr, postStderr)
 			autoRequeueOverride, hasAutoRequeueOverride = false, true
-		} else if _, reVerErr := VerifyReviewBundle(leaseCtx, r.Cfg.Repo, reviewArtRoot, reviewCtx.SubjectSHA, reviewCtx.ArtifactRefs[0], reviewCtx.Candidate, r.Cfg.RepoID, reviewCtx.BaseSHA, r.Cfg.VerifierVersion); reVerErr != nil {
+		} else if !cleanOK {
+			preserveFailed = true
+			out.Status, out.FailureClass, out.Reason = "failed", "preserve_failed", fmt.Sprintf("preserve_failed: reviewer dirtied worktree (%v %s)", postStErr, postStStderr)
+			autoRequeueOverride, hasAutoRequeueOverride = false, true
+		} else if _, reVerErr := VerifyReviewBundle(postCtx, r.Cfg.Repo, reviewArtRoot, reviewCtx.SubjectSHA, reviewCtx.ArtifactRefs[0], reviewCtx.Candidate, r.Cfg.RepoID, reviewCtx.BaseSHA, r.Cfg.VerifierVersion); reVerErr != nil {
 			out.Status, out.FailureClass, out.Reason = "failed", "artifact_invalid", "artifact_invalid: post-run recheck: "+reVerErr.Error()
 			autoRequeueOverride, hasAutoRequeueOverride = false, true
 		} else if v := ParseReviewVerdict(out); !v.Valid {
@@ -1017,10 +1068,12 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 			autoRequeueOverride, hasAutoRequeueOverride = false, true
 		} else {
 			reviewVerdict = &v
+			reviewPostChecked = true
 		}
+		cancelPost()
 	}
 
-	if ctx.Err() != nil && out.Status != "completed" && !preserveFailed {
+	if ctx.Err() != nil && !preserveFailed && (r.isReviewer() || out.Status != "completed") {
 		out.Status, out.FailureClass, out.Reason = "outcome_unknown", "outcome_unknown", "runner_interrupted"
 	}
 
@@ -1061,18 +1114,21 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 			"units": r.Cfg.ReserveUnits, "turn_id": turnID, "reservation_effect_id": resEff,
 		}
 		if spendErr, spendUnknown := r.callReconciled(rpcCtx, isLeaseValid, "budget.spend", spendParams, nil); spendErr != nil {
-			if spendUnknown || !isLeaseValid() {
-				return abortRecovery(resolveUnknownClass(preserveFailed, false), "budget.spend", spendErr)
+			if spendUnknown || !isLeaseValid() || isMutationLeaseLossCode(rpcCode(spendErr)) {
+				return abortRecovery(resolveUnknownClass(preserveFailed, isMutationLeaseLossCode(rpcCode(spendErr))), "budget.spend", spendErr)
 			}
 			resObj["budget_spend_error"] = spendErr.Error()
-			out.Status, out.FailureClass, out.Reason = "outcome_unknown", "spend_rejected", "spend_rejected: "+spendErr.Error()
-			resObj["reason"] = out.Reason
-			autoRequeueOverride, hasAutoRequeueOverride = false, true
+			if !preserveFailed {
+				out.Status, out.FailureClass, out.Reason = "outcome_unknown", "spend_rejected", "spend_rejected: "+spendErr.Error()
+				resObj["reason"] = out.Reason
+				autoRequeueOverride, hasAutoRequeueOverride = false, true
+			}
 		}
 	}
 
-	// 7. verify.record_result (when formal reviewer produced a valid boolean verdict)
-	if r.isReviewer() && reviewVerdict != nil && reviewCtx.GateID != "" && out.Status == "completed" {
+	// 7. verify.record_result (ONLY after explicit post-checks, valid verdict, and non-empty gate_id)
+	verifyRecorded := false
+	if r.isReviewer() && reviewPostChecked && reviewVerdict != nil && reviewCtx.GateID != "" && out.Status == "completed" {
 		if !isLeaseValid() {
 			return abortRecovery("lease_lost", "verify.record_result", errors.New("ownership lost"))
 		}
@@ -1085,22 +1141,17 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 		r.addActorField(vp, "actor")
 		if reviewCtx.Candidate != nil {
 			vp["candidate"] = reviewCtx.Candidate
-		} else if verifiedManifest != nil && strings.TrimSpace(r.Cfg.RepoID) != "" {
-			vp["candidate"] = &CandidateManifest{
-				ArtifactDigest: strings.TrimPrefix(reviewCtx.ArtifactRefs[0], "artifact://sha256/"),
-				BaseSHA: verifiedManifest.BaseSHA, CandidateSHA: verifiedManifest.CandidateSHA,
-				IntegrationOf: verifiedManifest.IntegrationOf, RepoID: verifiedManifest.RepoID, VerifierVersion: verifiedManifest.VerifierVersion,
-			}
 		}
 		if vErr, vUnknown := r.callReconciled(rpcCtx, isLeaseValid, "verify.record_result", vp, nil); vErr != nil {
-			if vUnknown || !isLeaseValid() {
-				return abortRecovery(resolveUnknownClass(false, false), "verify.record_result", vErr)
+			if vUnknown || !isLeaseValid() || isMutationLeaseLossCode(rpcCode(vErr)) {
+				return abortRecovery(resolveUnknownClass(false, isMutationLeaseLossCode(rpcCode(vErr))), "verify.record_result", vErr)
 			}
 			resObj["verify_error"] = vErr.Error()
 			out.Status, out.FailureClass, out.Reason = "failed", "verification_rejected", "verification_rejected: "+vErr.Error()
 			resObj["reason"] = out.Reason
 			autoRequeueOverride, hasAutoRequeueOverride = false, true
 		} else {
+			verifyRecorded = true
 			resObj["verify_recorded"] = true
 			if !reviewVerdict.Passed {
 				out.Status, out.FailureClass, out.Reason = "failed", "review_rejected", cmp.Or(reviewVerdict.Summary, "review_rejected")
@@ -1108,8 +1159,9 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 				autoRequeueOverride, hasAutoRequeueOverride = false, true
 			}
 		}
-	} else if r.isReviewer() && reviewVerdict != nil && !reviewVerdict.Passed && out.Status == "completed" {
-		out.Status, out.FailureClass, out.Reason = "failed", "review_rejected", cmp.Or(reviewVerdict.Summary, "review_rejected")
+	}
+	if r.isReviewer() && out.Status == "completed" && (!reviewPostChecked || reviewVerdict == nil || !reviewVerdict.Valid || !reviewVerdict.Passed || !verifyRecorded || reviewCtx.GateID == "") {
+		out.Status, out.FailureClass, out.Reason = "failed", "verification_rejected", "verification_rejected: incomplete formal review verification"
 		resObj["reason"] = out.Reason
 		autoRequeueOverride, hasAutoRequeueOverride = false, true
 	}
@@ -1135,22 +1187,25 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 	if out.FailureClass != "" {
 		sp["failure_class"] = out.FailureClass
 	}
-	if preserveFailed && ws != nil && ws.Dir != "" {
+	if ws != nil && ws.Dir != "" && (preserveFailed || setupRetained || (r.isReviewer() && adapterRan && !ev.PreserveConfirmed)) {
 		sp["worktree_path"] = ws.Dir
 	}
 	if settleErr, settleUnknown := r.callReconciled(rpcCtx, isLeaseValid, "turn.settle", sp, nil); settleErr != nil {
-		if settleUnknown || !isLeaseValid() || isLeaseLossCode(rpcCode(settleErr)) {
-			return abortRecovery(resolveUnknownClass(preserveFailed, isLeaseLossCode(rpcCode(settleErr))), "turn.settle", settleErr)
+		if needsRecovery(settleErr, settleUnknown, false) {
+			return abortRecovery(resolveUnknownClass(preserveFailed, isMutationLeaseLossCode(rpcCode(settleErr))), "turn.settle", settleErr)
 		}
 		if ws != nil && ws.Isolated {
-			ws.ForbidCleanup()
+			_ = ws.ForbidCleanup()
 		}
-		_ = failTaskOnly("settle_rejected", "settle_rejected: "+settleErr.Error(), false)
+		fErr, fUnknown := failTaskOnly("settle_rejected", "settle_rejected: "+settleErr.Error(), false)
+		if fErr != nil && needsRecovery(fErr, fUnknown, true) {
+			return abortRecovery(resolveUnknownClass(preserveFailed, isMutationLeaseLossCode(rpcCode(fErr))), "task.fail", fErr)
+		}
 		if preserveFailed {
 			return abortRecovery("preserve_failed", "turn.settle", settleErr)
 		}
 		haltHeartbeat()
-		return true, fmt.Errorf("settle_rejected: %w", settleErr)
+		return true, fmt.Errorf("settle_rejected: %w (task.fail=%v)", settleErr, fErr)
 	}
 
 	// 9. task.complete / task.requeue / task.fail (atomically releases matching lease in kernel)
@@ -1177,32 +1232,47 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 
 	terminalInFlight.Store(true)
 	if termErr, termUnknown := r.callReconciled(rpcCtx, isLeaseValid, method, tp, nil); termErr != nil {
-		if termUnknown || !isLeaseValid() || isLeaseLossCode(rpcCode(termErr)) {
-			return abortRecovery(resolveUnknownClass(preserveFailed, isLeaseLossCode(rpcCode(termErr))), method, termErr)
+		terminalInFlight.Store(false)
+		if needsRecovery(termErr, termUnknown, true) {
+			if hbSawRelease.Load() || isMutationLeaseLossCode(rpcCode(termErr)) {
+				leaseLost.Store(true)
+			}
+			return abortRecovery(resolveUnknownClass(preserveFailed, leaseLost.Load() || isMutationLeaseLossCode(rpcCode(termErr))), method, termErr)
 		}
 		if ws != nil && ws.Isolated {
-			ws.ForbidCleanup()
+			_ = ws.ForbidCleanup()
 		}
+		var fErr error
 		if method == "task.complete" {
-			_ = failTaskOnly("fatal", "task_complete_rejected: "+termErr.Error(), false)
+			var fUnknown bool
+			if fErr, fUnknown = failTaskOnly("fatal", "task_complete_rejected: "+termErr.Error(), false); fErr != nil && needsRecovery(fErr, fUnknown, true) {
+				return abortRecovery(resolveUnknownClass(preserveFailed, isMutationLeaseLossCode(rpcCode(fErr))), "task.fail", fErr)
+			}
 		}
 		if preserveFailed {
 			return abortRecovery("preserve_failed", method, termErr)
 		}
 		haltHeartbeat()
-		return true, fmt.Errorf("%s rejected: %w", method, termErr)
+		return true, fmt.Errorf("%s rejected: %w (task.fail=%v)", method, termErr, fErr)
 	}
+	terminalConfirmed.Store(true)
 
 	// 10. Stop and join heartbeat AFTER terminal ack (Sec 4.2: atomic lease release is normal completion).
 	haltHeartbeat()
 
-	// 11. Emit recovery diagnostic on preserve failure; otherwise perform eligible cleanup!
+	// 11. Emit recovery diagnostic on preserve/setup retention; otherwise perform eligible cleanup!
 	if preserveFailed {
 		return abortRecovery("preserve_failed", "preserve", errors.New(out.Reason))
 	}
-	if ws != nil && ws.Isolated && !leaseLost.Load() && (!adapterRan || ev.PreserveConfirmed) {
-		ws.AllowCleanup()
-		if cErr := ws.Cleanup(); cErr != nil && r.Log != nil {
+	if setupRetained {
+		return abortRecovery(cmp.Or(out.FailureClass, "preserve_failed"), "worktree_setup", wsErr)
+	}
+	if ws != nil && ws.Isolated && wsErr == nil && !leaseLost.Load() && (!adapterRan || ev.PreserveConfirmed) {
+		if aErr := ws.AllowCleanup(); aErr != nil {
+			if r.Log != nil {
+				r.Log.Printf("allow cleanup marker failed (retaining %s): %v", ws.Dir, aErr)
+			}
+		} else if cErr := ws.Cleanup(); cErr != nil && r.Log != nil {
 			r.Log.Printf("worktree cleanup warning (%s): %v", ws.Dir, cErr)
 		}
 	}
