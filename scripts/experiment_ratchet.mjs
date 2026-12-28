@@ -399,48 +399,28 @@ export async function runSelfTest() {
 
 function parseCliArgs(argv) {
   const opts = { socket: "", goal: "", repo: process.cwd(), baselineRef: "HEAD", verifyCmd: "", benchCmd: "", candidateCmd: "", rounds: DEFAULT_ROUNDS, samples: DEFAULT_SAMPLES, minDelta: 0, abba: true, abbaBlocks: DEFAULT_ABBA_BLOCKS, channel: DEFAULT_CHANNEL, sender: DEFAULT_SENDER, promoteBranch: DEFAULT_PROMOTE_BRANCH, gateId: "", topK: DEFAULT_TOP_K, json: false, selfTest: false, help: false };
-  const take = (flag, idx) => { const eq = flag.indexOf("="); if (eq !== -1) return [flag.slice(eq + 1), idx]; const next = argv[idx + 1]; if (next === undefined) throw new Error(`${flag} requires a value`); return [next, idx + 1]; };
+  const flags = { "-h": ["help", true], "--help": ["help", true], "--self-test": ["selfTest", true], "--abba": ["abba", true], "--screen-only": ["abba", false], "--json": ["json", true] };
+  const valMap = { "--socket": "socket", "--goal": "goal", "--repo": "repo", "--baseline-ref": "baselineRef", "--verify-cmd": "verifyCmd", "--bench-cmd": "benchCmd", "--candidate-cmd": "candidateCmd", "--arm-script": "candidateCmd", "--channel": "channel", "--sender": "sender", "--promote-branch": "promoteBranch", "--gate-id": "gateId" };
+  const intMap = { "--abba-blocks": "abbaBlocks", "--rounds": "rounds", "--samples": "samples", "--top-k": "topK" };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
-    if (a === "-h" || a === "--help") opts.help = true;
-    else if (a === "--self-test") opts.selfTest = true;
-    else if (a === "--abba") opts.abba = true;
-    else if (a === "--screen-only") opts.abba = false;
-    else if (a === "--json") opts.json = true;
-    else if (a === "--abba-blocks" || a.startsWith("--abba-blocks=")) { const [v, ni] = take(a, i); opts.abbaBlocks = Number.parseInt(v, 10); i = ni; }
-    else if (a === "--socket" || a.startsWith("--socket=")) [opts.socket, i] = take(a, i);
-    else if (a === "--goal" || a.startsWith("--goal=")) [opts.goal, i] = take(a, i);
-    else if (a === "--repo" || a.startsWith("--repo=")) [opts.repo, i] = take(a, i);
-    else if (a === "--baseline-ref" || a.startsWith("--baseline-ref=")) [opts.baselineRef, i] = take(a, i);
-    else if (a === "--verify-cmd" || a.startsWith("--verify-cmd=")) [opts.verifyCmd, i] = take(a, i);
-    else if (a === "--bench-cmd" || a.startsWith("--bench-cmd=")) [opts.benchCmd, i] = take(a, i);
-    else if (a === "--candidate-cmd" || a.startsWith("--candidate-cmd=") || a === "--arm-script" || a.startsWith("--arm-script=")) [opts.candidateCmd, i] = take(a, i);
-    else if (a === "--rounds" || a.startsWith("--rounds=")) { const [v, ni] = take(a, i); opts.rounds = Number.parseInt(v, 10); i = ni; }
-    else if (a === "--samples" || a.startsWith("--samples=")) { const [v, ni] = take(a, i); opts.samples = Number.parseInt(v, 10); i = ni; }
-    else if (a === "--min-delta" || a.startsWith("--min-delta=")) { const [v, ni] = take(a, i); opts.minDelta = Number(v); i = ni; }
-    else if (a === "--channel" || a.startsWith("--channel=")) [opts.channel, i] = take(a, i);
-    else if (a === "--sender" || a.startsWith("--sender=")) [opts.sender, i] = take(a, i);
-    else if (a === "--promote-branch" || a.startsWith("--promote-branch=")) [opts.promoteBranch, i] = take(a, i);
-    else if (a === "--gate-id" || a.startsWith("--gate-id=")) [opts.gateId, i] = take(a, i);
-    else if (a === "--top-k" || a.startsWith("--top-k=")) { const [v, ni] = take(a, i); opts.topK = Number.parseInt(v, 10); i = ni; }
+    if (flags[a]) { opts[flags[a][0]] = flags[a][1]; continue; }
+    const eq = a.indexOf("="), k = eq === -1 ? a : a.slice(0, eq);
+    const val = eq === -1 ? argv[++i] : a.slice(eq + 1);
+    if (val === undefined) throw new Error(`${k} requires a value`);
+    if (valMap[k]) opts[valMap[k]] = val;
+    else if (intMap[k]) opts[intMap[k]] = Number.parseInt(val, 10);
+    else if (k === "--min-delta") opts.minDelta = Number(val);
     else throw new Error(`Unknown argument: ${a}`);
   }
   return opts;
 }
 
 const usage = () => [
-  "Usage: node scripts/experiment_ratchet.mjs [options]", "", "Options:",
-  "  --socket <path>           loopd UDS socket path (optional)",
-  "  --goal <goal_id>          loopd goal ID for board.post and verify.record_result",
-  "  --repo <path>             Target git repository (default: cwd)",
-  "  --baseline-ref <ref>      Frozen baseline git ref/SHA (default: HEAD)",
-  "  --verify-cmd/--bench-cmd/--candidate-cmd <cmd>",
-  "  --rounds <n> / --samples <n> / --min-delta <num>",
-  "  --abba                    Require >=3-block interleaved ABBA before KEEP (default: on)",
-  "  --abba-blocks <n>         Number of matched A,B,B,A blocks (default: 3, min: 3)",
-  "  --screen-only             Run screening only without ABBA (never promotes KEEP)",
-  "  --channel/--sender/--promote-branch/--gate-id/--top-k",
-  "  --json / --self-test / -h, --help",
+  "Usage: node scripts/experiment_ratchet.mjs [options]",
+  "  --socket/--goal/--repo/--baseline-ref/--verify-cmd/--bench-cmd/--candidate-cmd <v>",
+  "  --rounds/--samples/--min-delta/--abba-blocks <n> | --abba | --screen-only",
+  "  --channel/--sender/--promote-branch/--gate-id/--top-k <v> | --json | --self-test | -h",
 ].join("\n");
 
 async function main() {

@@ -77,28 +77,20 @@ const parsePositiveFloat = (raw, flag) => {
 export function parseArgs(argv) {
   const cfg = { ...DEFAULT_CONFIG, agents: [...DEFAULT_CONFIG.agents] };
   let explicitFormat = null;
+  const intFlags = { "--runs": "runs", "--warm-ops": "warmOps", "--ops-per-agent": "opsPerAgent", "--baseline-cap-ms": "baselineCapMs", "--flush-ms": "flushMs", "--max-batch": "maxBatch" };
+  const pathFlags = { "--legacy-repo": "legacyRepo", "--daemon": "daemonPath", "--loopctl": "loopctlPath", "--cli-fallback": "cliFallbackPath" };
   for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i];
-    const next = () => { if (i + 1 >= argv.length) throw new Error(`Missing value for ${arg}`); return argv[++i]; };
-    if (arg === "--json") explicitFormat = "json";
-    else if (arg === "--markdown") explicitFormat = "markdown";
+    const arg = argv[i], next = () => { if (i + 1 >= argv.length) throw new Error(`Missing value for ${arg}`); return argv[++i]; };
+    if (arg === "--json" || arg === "--markdown") explicitFormat = arg.slice(2);
     else if (arg === "--ci-gate") cfg.ciGate = true;
     else if (arg === "--self-test") cfg.selfTest = true;
-    else if (arg === "--legacy-repo") cfg.legacyRepo = path.resolve(next());
     else if (arg === "--skip-legacy") cfg.legacyRepo = null;
-    else if (arg === "--runs") cfg.runs = parsePositiveInt(next(), arg);
-    else if (arg === "--warm-ops") cfg.warmOps = parsePositiveInt(next(), arg);
-    else if (arg === "--agents") { cfg.agents = next().split(",").map((p) => parsePositiveInt(p.trim(), arg)); if (!cfg.agents.length) throw new Error("--agents requires >= 1 tier"); }
-    else if (arg === "--ops-per-agent") cfg.opsPerAgent = parsePositiveInt(next(), arg);
-    else if (arg === "--baseline-cap-ms") cfg.baselineCapMs = parsePositiveInt(next(), arg);
-    else if (arg === "--p95-limit-ms") cfg.p95LimitMs = parsePositiveFloat(next(), arg);
-    else if (arg === "--flush-ms") cfg.flushMs = parsePositiveInt(next(), arg);
-    else if (arg === "--max-batch") cfg.maxBatch = parsePositiveInt(next(), arg);
-    else if (arg === "--daemon") cfg.daemonPath = path.resolve(next());
-    else if (arg === "--loopctl") cfg.loopctlPath = path.resolve(next());
-    else if (arg === "--cli-fallback") cfg.cliFallbackPath = path.resolve(next());
-    else if (arg === "--python") cfg.pythonBin = next();
     else if (arg === "-h" || arg === "--help") cfg.help = true;
+    else if (intFlags[arg]) cfg[intFlags[arg]] = parsePositiveInt(next(), arg);
+    else if (pathFlags[arg]) cfg[pathFlags[arg]] = path.resolve(next());
+    else if (arg === "--agents") { cfg.agents = next().split(",").map((p) => parsePositiveInt(p.trim(), arg)); if (!cfg.agents.length) throw new Error("--agents requires >= 1 tier"); }
+    else if (arg === "--p95-limit-ms") cfg.p95LimitMs = parsePositiveFloat(next(), arg);
+    else if (arg === "--python") cfg.pythonBin = next();
     else throw new Error(`Unknown option: ${arg}`);
   }
   if (explicitFormat) cfg.format = explicitFormat;
@@ -510,7 +502,7 @@ const REQUIRED_WARM_METHODS = Object.freeze(["goal.get", "task.add", "lease.acqu
 const CI_REQUIRED_CONCURRENCY_TIERS = Object.freeze([16, 32, 64]);
 const CI_MAX_P95_MS = 15.0;
 const CI_MIN_WARM_OPS = REQUIRED_WARM_METHODS.length;
-const isFiniteMetric = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
+const isPosMetric = (v) => typeof v === "number" && Number.isFinite(v) && v > 0;
 const isPosInt = (v) => typeof v === "number" && Number.isInteger(v) && v > 0;
 const isNonNegInt = (v) => typeof v === "number" && Number.isInteger(v) && v >= 0;
 
@@ -522,12 +514,12 @@ export function evaluateCiGate(report, p95LimitMs = CI_MAX_P95_MS) {
   else lim = p95LimitMs;
 
   const chkStats = (label, st, statusOk = true, statusVal = "ok") => {
-    const cnt = st?.count, errs = st?.errors ?? 0, p95 = st?.p95_ms;
-    if (!statusOk || !isNonNegInt(errs) || errs > 0) failures.push(`${label} had ${String(errs)} error(s) (status=${statusVal})`);
+    const cnt = st?.count, errs = st?.errors, p95 = st?.p95_ms;
+    if (!statusOk || errs !== 0) failures.push(`${label} had ${String(errs)} error(s) (status=${statusVal})`);
     if (!isPosInt(cnt)) failures.push(`${label} invalid sample count (${String(cnt)})`);
-    if (!isFiniteMetric(p95)) failures.push(`${label} P95 missing or non-finite (${String(p95)})`);
+    if (!isPosMetric(p95)) failures.push(`${label} P95 missing or non-positive (${String(p95)})`);
     else if (p95 >= lim) failures.push(`${label} UDS P95 ${p95} ms >= ${lim} ms gate`);
-    return isFiniteMetric(p95) ? p95 : null;
+    return isPosMetric(p95) ? p95 : null;
   };
 
   const b1 = report.benchmark_1_cold_start, b2 = report.benchmark_2_contention, loopctl = b1?.loopctl_go, commandP95 = {};
@@ -575,9 +567,9 @@ export function evaluateCiGate(report, p95LimitMs = CI_MAX_P95_MS) {
     if (ld.status !== "ok") failures.push(`loopd ${t.agents}-agent tier status=${ld.status}`);
     if (!isPosInt(ld.planned_ops) || !isPosInt(ld.completed_ops) || !isNonNegInt(ld.failed_ops)) failures.push(`loopd ${t.agents}-agent tier invalid op counts`);
     else if (ld.failed_ops > 0 || ld.completed_ops !== ld.planned_ops) failures.push(`loopd ${t.agents}-agent tier completed ${ld.completed_ops}/${ld.planned_ops} (${ld.failed_ops} failed)`);
-    if (!isFiniteMetric(ld.ops_per_sec) || ld.ops_per_sec <= 0 || !isFiniteMetric(ld.wall_ms) || ld.wall_ms <= 0) failures.push(`loopd ${t.agents}-agent tier invalid throughput/wall_ms`);
+    if (!isPosMetric(ld.ops_per_sec) || !isPosMetric(ld.wall_ms)) failures.push(`loopd ${t.agents}-agent tier invalid throughput/wall_ms`);
     const lat = ld.latency;
-    if (!lat || !isPosInt(lat.count) || lat.count !== ld.completed_ops || !isNonNegInt(lat.errors ?? 0) || (lat.errors ?? 0) > 0 || !isFiniteMetric(lat.p50_ms) || !isFiniteMetric(lat.p95_ms)) {
+    if (!lat || !isPosInt(lat.count) || lat.count !== ld.completed_ops || lat.errors !== 0 || !isPosMetric(lat.p50_ms) || !isPosMetric(lat.p95_ms)) {
       failures.push(`loopd ${t.agents}-agent tier invalid contention latency metrics`);
     }
   }
@@ -695,14 +687,19 @@ async function runSelfTest(tracker) {
     if (!red.failures.some((f) => f.includes("64 agents"))) throw new Error("Expected 64 agents missing");
     mustFail("relaxed_limit", rep, 25.0, "exceeds frozen CI ceiling");
     mustFail("short_warm", { ...rep, benchmark_1_cold_start: { ...rep.benchmark_1_cold_start, warm_uds: { ...warm, ops: 2, combined: { count: 2, errors: 0, p95_ms: 1 }, by_method: { "goal.get": { count: 1, errors: 0, p95_ms: 1 }, "task.add": { count: 1, errors: 0, p95_ms: 1 } } } } }, CI_MAX_P95_MS, "lease.acquire");
-    mustFail("malformed_count", { ...rep, benchmark_2_contention: { ...rep.benchmark_2_contention, tiers: rep.benchmark_2_contention.tiers.map((t, i) => (i === 0 ? { ...t, loopd_wal_group_commit: { ...t.loopd_wal_group_commit, completed_ops: 320.5 } } : t)) } }, CI_MAX_P95_MS, "invalid op counts");
+    const patchTier0 = (patch) => ({ ...rep, benchmark_2_contention: { ...rep.benchmark_2_contention, tiers: rep.benchmark_2_contention.tiers.map((t, i) => (i === 0 ? { ...t, loopd_wal_group_commit: { ...t.loopd_wal_group_commit, ...patch } } : t)) } });
+    mustFail("malformed_count", patchTier0({ completed_ops: 320.5 }), CI_MAX_P95_MS, "invalid op counts");
     mustFail("swapped_tier", { ...rep, benchmark_2_contention: { ...rep.benchmark_2_contention, tiers: rep.benchmark_2_contention.tiers.map((t, i) => (i === 2 ? { ...t, loopd_wal_group_commit: rep.benchmark_2_contention.tiers[0].loopd_wal_group_commit } : t)) } }, CI_MAX_P95_MS, "tier mismatch");
-    mustFail("bad_contention_metric", { ...rep, benchmark_2_contention: { ...rep.benchmark_2_contention, tiers: rep.benchmark_2_contention.tiers.map((t, i) => (i === 0 ? { ...t, loopd_wal_group_commit: { ...t.loopd_wal_group_commit, ops_per_sec: Number.NaN, latency: { ...t.loopd_wal_group_commit.latency, p95_ms: null } } } : t)) } }, CI_MAX_P95_MS, "invalid throughput");
-    mustFail("non_finite", { ...rep, benchmark_1_cold_start: { ...rep.benchmark_1_cold_start, loopctl_go: { ...rep.benchmark_1_cold_start.loopctl_go, commands: { ...rep.benchmark_1_cold_start.loopctl_go.commands, goal_create: { status: "ok", stats: { count: 3, errors: 0, p95_ms: Number.NaN } } } } } }, CI_MAX_P95_MS, "non-finite");
+    mustFail("bad_throughput_only", patchTier0({ ops_per_sec: Number.NaN }), CI_MAX_P95_MS, "invalid throughput");
+    const baseLat = rep.benchmark_2_contention.tiers[0].loopd_wal_group_commit.latency;
+    mustFail("zero_contention_p95", patchTier0({ latency: { ...baseLat, p95_ms: 0 } }), CI_MAX_P95_MS, "invalid contention latency");
+    mustFail("null_contention_p50", patchTier0({ latency: { ...baseLat, p50_ms: null } }), CI_MAX_P95_MS, "invalid contention latency");
+    mustFail("missing_latency_errors", patchTier0({ latency: { count: baseLat.count, p50_ms: 4.8, p95_ms: 5.9 } }), CI_MAX_P95_MS, "invalid contention latency");
+    mustFail("non_finite", { ...rep, benchmark_1_cold_start: { ...rep.benchmark_1_cold_start, loopctl_go: { ...rep.benchmark_1_cold_start.loopctl_go, commands: { ...rep.benchmark_1_cold_start.loopctl_go.commands, goal_create: { status: "ok", stats: { count: 3, errors: 0, p95_ms: Number.NaN } } } } } }, CI_MAX_P95_MS, "non-positive");
 
     const md = formatMarkdown(rep);
     if (!md.includes("Benchmark 1") || !md.includes("Benchmark 2") || !md.includes("loopx@09706894") || !md.includes("PASS")) throw new Error("Markdown missing sections");
-    return { self_test: "PASS", frozen_baseline_ref: FROZEN_LEGACY_BASELINE.ref, mock_uds_warm_60_ops: warm.combined, ci_gate_pass_check: rep.ci_gate.passed, ci_gate_fail_catch_count: badGate.failures.length, negative_controls_passed: 11, markdown_bytes: Buffer.byteLength(md, "utf8") };
+    return { self_test: "PASS", frozen_baseline_ref: FROZEN_LEGACY_BASELINE.ref, mock_uds_warm_60_ops: warm.combined, ci_gate_pass_check: rep.ci_gate.passed, ci_gate_fail_catch_count: badGate.failures.length, negative_controls_passed: 14, markdown_bytes: Buffer.byteLength(md, "utf8") };
   } finally { await new Promise((r) => server.close(r)); }
 }
 

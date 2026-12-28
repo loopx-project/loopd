@@ -15,6 +15,8 @@ import { VirtualClock } from "./virtual_clock.ts";
 const DAEMON_ENTRY = fileURLToPath(new URL("../../loopd/dist/server/daemon.js", import.meta.url));
 const ADMIN_TOKEN = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
 const mkDig = (l: string): string => sha256Hex(`canonical-manifest:${l}\n`);
+const SNAP_TABLES = ["goals", "tasks", "task_deps", "leases", "turns", "budgets", "budget_entries", "budget_reservations", "verifier_gates", "verifier_results", "ledger_events", "idempotency_receipts", "auth_leases"] as const;
+const snapAllTables = (dbPath: string) => withRoDb(dbPath, (db) => Object.fromEntries(SNAP_TABLES.map((t) => [t, (db.prepare(`SELECT * FROM ${t} ORDER BY rowid`).all() as Array<Record<string, unknown>>).map((r) => ({ ...r }))])));
 
 interface ProofObs {
   branchAResult: { scope: string; candidate_sha: string; passed: boolean };
@@ -177,17 +179,9 @@ test("DST v0.5 contract #1: ABA fencing, P1-01 2x2 matrix, P1-02..05, P2-01..04,
         await c.callOk("task.add", { id: "t-exh", goal_id: "g-misc", title: "Exh", max_attempts: 1 });
         const tokExh = Number(unwrapObj(await c.callOk("lease.acquire", { resource_key: "task:t-exh", owner: "w1", ttl_ms: 5000 }), "lease").fencing_token);
         await c.callOk("task.claim", { id: "t-exh", owner: "w1", fencing_token: tokExh });
-        const snapGoalDb = () => withRoDb(dbPath, (db) => ({
-          tasks: (db.prepare("SELECT id, status, owner, last_owner, lease_fencing_token, attempt_count, version FROM tasks WHERE goal_id = ? ORDER BY id").all("g-misc") as Array<Record<string, unknown>>).map((r) => ({ ...r })),
-          leases: (db.prepare("SELECT resource_key, owner, fencing_token, expires_at_ms > 0 AS live FROM leases WHERE resource_key LIKE 'task:t-%' ORDER BY resource_key").all() as Array<Record<string, unknown>>).map((r) => ({ ...r })),
-          turns: (db.prepare("SELECT id, status, failure_class FROM turns WHERE goal_id = ? ORDER BY id").all("g-misc") as Array<Record<string, unknown>>).map((r) => ({ ...r })),
-          res: (db.prepare("SELECT effect_id, status FROM budget_reservations WHERE goal_id = ? ORDER BY effect_id").all("g-misc") as Array<Record<string, unknown>>).map((r) => ({ ...r })),
-          deps: (db.prepare("SELECT d.task_id, d.depends_on_id FROM task_deps d JOIN tasks t ON t.id = d.task_id WHERE t.goal_id = ? ORDER BY d.task_id, d.depends_on_id").all("g-misc") as Array<Record<string, unknown>>).map((r) => ({ ...r })),
-          maxSeq: Number((db.prepare("SELECT COALESCE(MAX(seq), 0) AS m FROM ledger_events WHERE goal_id = ?").get("g-misc") as { m: number }).m),
-        }));
-        const beforeExh = snapGoalDb();
+        const beforeExh = snapAllTables(dbPath);
         await errReason("task.requeue", { id: "t-exh", owner: "w1", fencing_token: tokExh }, "CONFLICT", "ATTEMPTS_EXHAUSTED");
-        assert.deepEqual(snapGoalDb(), beforeExh);
+        assert.deepEqual(snapAllTables(dbPath), beforeExh);
         const resetT = unwrapObj(await c.callOk("task.requeue", { id: "t-exh", owner: "w1", fencing_token: tokExh, reset_attempts: true }), "task");
         assert.equal(resetT.status, "pending"); assert.equal(Number(resetT.attempt_count), 0);
         const tokReset = Number(unwrapObj(await c.callOk("lease.acquire", { resource_key: "task:t-exh", owner: "w-reset", ttl_ms: 5000 }), "lease").fencing_token);
@@ -208,10 +202,10 @@ test("DST v0.5 contract #1: ABA fencing, P1-01 2x2 matrix, P1-02..05, P2-01..04,
         await errReason("verify.record_result", { gate_id: "g-indep-fail", passed: true, actor: "author-1" }, "GATE_FAILED", "SELF_REVIEW_FORBIDDEN");
 
         for (const [tid, st] of [["t-clm", "claimed"], ["t-exh", "completed"], ["t-fail-sup", "failed"]] as const) {
-          const badId = `t-badblk-${st}`, beforeBlk = snapGoalDb();
+          const badId = `t-badblk-${st}`, beforeBlk = snapAllTables(dbPath);
           const e = await c.callErr("task.add", { id: badId, goal_id: "g-misc", title: badId, blocks: [tid] }, "CONFLICT");
           assert.equal(e.details?.reason, "BLOCK_TARGET_NOT_PENDING"); assert.equal(e.details?.status, st);
-          assert.deepEqual(snapGoalDb(), beforeBlk, `rejected blocks ${st} mutated DB`);
+          assert.deepEqual(snapAllTables(dbPath), beforeBlk, `rejected blocks ${st} mutated DB`);
         }
 
         await c.callOk("task.add", { id: "t-pnd", goal_id: "g-misc", title: "Pending" });
@@ -248,14 +242,9 @@ test("DST v0.5 contract #1: ABA fencing, P1-01 2x2 matrix, P1-02..05, P2-01..04,
         await c.callOk("goal.transition", { id: "g-misc", to_status: "active" });
         await c.callOk("goal.transition", { id: "g-misc", to_status: "paused" });
         await c.callOk("verify.register_gate", { id: "hg-paused", goal_id: "g-misc", name: "hg", kind: "human" });
-        const snapDec = () => withRoDb(dbPath, (db) => ({
-          goal: { ...(db.prepare("SELECT status, version FROM goals WHERE id = ?").get("g-misc") as Record<string, unknown>) },
-          vres: Number((db.prepare("SELECT COUNT(*) AS n FROM verifier_results WHERE goal_id = ?").get("g-misc") as { n: number }).n),
-          seq: Number((db.prepare("SELECT COALESCE(MAX(seq), 0) AS m FROM ledger_events WHERE goal_id = ?").get("g-misc") as { m: number }).m),
-        }));
-        const beforeDec = snapDec();
+        const beforeDec = snapAllTables(dbPath);
         await errReason("verify.decide_human", { gate_id: "hg-paused", decision: "reject", actor: "lead", effect_id: "eff-h-illegal" }, "CONFLICT", "ILLEGAL_GOAL_TRANSITION");
-        assert.deepEqual(snapDec(), beforeDec);
+        assert.deepEqual(snapAllTables(dbPath), beforeDec);
 
         await c.callOk("turn.settle", { turn_id: "turn-inflight", effect_id: "eff-inflight-done", status: "completed" });
         await c.callOk("task.complete", { id: "t-clm", owner: "w1" });
@@ -325,12 +314,7 @@ test("DST v0.5 contract #2: --auth-mode enforce startup guard, protected reads, 
         await wRevC.callOk("task.claim", { id: "t-enf-rev", fencing_token: tokR });
         await wRevC.callOk("task.complete", { id: "t-enf-rev", fencing_token: tokR });
 
-        const snapAuth = () => withRoDb(dbPath, (db) => ({
-          seq: Number((db.prepare("SELECT COALESCE(MAX(seq), 0) AS m FROM ledger_events").get() as { m: number }).m),
-          vres: Number((db.prepare("SELECT COUNT(*) AS n FROM verifier_results").get() as { n: number }).n),
-          gates: Number((db.prepare("SELECT COUNT(*) AS n FROM verifier_gates").get() as { n: number }).n),
-        }));
-        const beforeRej = snapAuth();
+        const beforeRej = snapAllTables(dbPath);
         for (const [m, p] of [
           ["auth.lease", { principal: "x", scopes: ["worker"] }], ["auth.revoke", { principal: "worker-rev" }],
           ["system.shutdown", {}], ["verify.register_gate", { id: "g-bad", goal_id: "g-enf", name: "x" }],
@@ -339,7 +323,7 @@ test("DST v0.5 contract #2: --auth-mode enforce startup guard, protected reads, 
         assert.equal((await wAC.callErr("lease.acquire", { resource_key: "task:t-enf-a", owner: "spoofed", ttl_ms: 5000 }, "PERMISSION_DENIED")).details?.reason, "PRINCIPAL_MISMATCH");
         assert.equal((await revBC.callErr("verify.record_result", { gate_id: "gate-enf", passed: true, actor: "forged-rev" }, "PERMISSION_DENIED")).details?.reason, "PRINCIPAL_MISMATCH");
         assert.equal((await wRevC.callErr("verify.record_result", { gate_id: "gate-enf", passed: true, allow_self_review: true }, "GATE_FAILED")).details?.reason, "SELF_REVIEW_FORBIDDEN");
-        assert.deepEqual(snapAuth(), beforeRej);
+        assert.deepEqual(snapAllTables(dbPath), beforeRej);
         await wRevC.callOk("task.list", { goal_id: "g-enf" });
 
         const lA = unwrapObj(await wAC.callOk("lease.acquire", { resource_key: "task:t-enf-a", ttl_ms: 5000 }), "lease");

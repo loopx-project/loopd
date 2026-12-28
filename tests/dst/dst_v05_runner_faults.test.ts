@@ -222,7 +222,7 @@ test("DST v0.5 runner_faults #1: shared-workdir refusal + unified preserve-failu
           assertAppExit(run1, 1, `preserve ${cfg.id}`);
           if (cfg.artFile) {
             assert.equal(readFileSync(art, "utf8"), "blocking-regular-file\n");
-            assert.match(run1.stderr, /not a directory|ENOTDIR|preserve_failed/i, `${cfg.id}: missing artifact write-failure diagnostic`);
+            assert.ok(run1.stderr.includes(art) && /not a directory|ENOTDIR/i.test(run1.stderr), `${cfg.id}: missing artifact-path ENOTDIR diagnostic`);
           } else assert.ok(existsSync(wit));
           const rec = parseRecoveryRequiredEvent(run1.stderr);
           assert.ok(rec && rec.failure_class === "preserve_failed");
@@ -373,11 +373,18 @@ test("DST v0.5 runner_faults #2: P1-02 slow-preserve renewals, lease-loss + real
           assertAppExit(run, 1, "unrecoverable ACK loss");
           const spendReqs = proxy.requests.filter((r) => r.method === "budget.spend");
           assert.ok(spendReqs.length >= 2 && spendReqs.length <= 3, `expected bounded <=2 retries (2..3 attempts), got ${spendReqs.length}`);
+          assert.equal(proxy.droppedAcks, spendReqs.length, "every attempted budget.spend must commit and have its ACK dropped");
           assert.ok(spendReqs[spendReqs.length - 1]!.tsMs - spendReqs[0]!.tsMs <= 5000);
           assert.ok(spendReqs.every((r) => r.paramsJson === spendReqs[0]!.paramsJson));
           const reqCountAtExit = proxy.requests.length;
           await sleep(300);
           assert.equal(proxy.requests.length, reqCountAtExit, "mutations/heartbeats must cease after unresolved uncertainty");
+          withRoDb(dbPath, (db) => {
+            const rows = db.prepare("SELECT effect_id, units FROM budget_entries WHERE goal_id = 'g-unrec' AND voided = 0 ORDER BY rowid").all() as Array<{ effect_id: string; units: number }>;
+            assert.deepEqual(rows.map((r) => [r.effect_id, Number(r.units)]), [[spendReqs[0]!.effectId, 10]]);
+            const b = db.prepare("SELECT spent_units, reserved_units FROM budgets WHERE goal_id = 'g-unrec'").get() as { spent_units: number; reserved_units: number };
+            assert.equal(Number(b.spent_units), 10); assert.equal(Number(b.reserved_units), 0);
+          });
           const rec = parseRecoveryRequiredEvent(run.stderr);
           assert.ok(rec && rec.failure_class === "rpc_outcome_unknown" && readFileSync(path.join(String(rec.worktree_path), "unrec.txt"), "utf8") === "unrec-work\n");
           for (const m of ["task.complete", "task.fail", "task.requeue", "budget.release", "budget.void", "turn.settle", "verify.record_result"]) {
@@ -467,30 +474,24 @@ test("DST v0.5 runner_faults #3: P1-03..05 complete review fault matrix with exa
 
       await t.test("P1-04: all 5 artifact-integrity faults fail with persisted artifact_invalid", async () => {
         const origM = readFileSync(path.join(artDir, "sha256", validDigest, "manifest.json")), origD = readFileSync(path.join(artDir, "sha256", validDigest, "diff.patch"));
+        const mkBadArt = (name: string, mBuf: Buffer, dBuf?: Buffer, symTarget?: string) => {
+          const dir = path.join(tmpDir, name), b = path.join(dir, "sha256", validDigest);
+          mkdirSync(b, { recursive: true }); writeFileSync(path.join(b, "manifest.json"), mBuf);
+          if (symTarget) symlinkSync(symTarget, path.join(b, "diff.patch")); else writeFileSync(path.join(b, "diff.patch"), dBuf!);
+          return dir;
+        };
+        const assertArtFail = async (o: Awaited<ReturnType<typeof runRev>>) => { assertAppExit(o.run, 1); assert.equal(o.turnRow?.failure_class, "artifact_invalid"); assert.equal(o.results.length, 0); };
+
         const altDir = path.join(tmpDir, "art-alt"); writeValidBundle(altDir, repoDir, baseSha, altSha);
         const sAlt = path.join(tmpDir, "l-alt.flag");
-        const oMiss = await runRev({ sfx: "artmiss", sha: validSha, uri: validArtUri, art: altDir, cmd: `touch ${JSON.stringify(sAlt)} && printf '{"passed":true}'` });
-        assertAppExit(oMiss.run, 1); assert.equal(existsSync(sAlt), false); assert.equal(oMiss.turnRow?.failure_class, "artifact_invalid"); assert.equal(oMiss.results.length, 0);
-
-        const tampDir = path.join(tmpDir, "art-tamp"), tB = path.join(tampDir, "sha256", validDigest);
-        mkdirSync(tB, { recursive: true }); writeFileSync(path.join(tB, "manifest.json"), origM); writeFileSync(path.join(tB, "diff.patch"), Buffer.concat([origD, Buffer.from("\n+tamper\n")]));
-        const oTamp = await runRev({ sfx: "arttamp", sha: validSha, uri: validArtUri, art: tampDir, cmd: `printf '{"passed":true}'` });
-        assertAppExit(oTamp.run, 1); assert.equal(oTamp.turnRow?.failure_class, "artifact_invalid"); assert.equal(oTamp.results.length, 0);
-
-        const corrDir = path.join(tmpDir, "art-corr"), cB = path.join(corrDir, "sha256", validDigest);
-        mkdirSync(cB, { recursive: true }); writeFileSync(path.join(cB, "manifest.json"), Buffer.from(origM.toString("utf8").replace('"format":1', '"format":2'))); writeFileSync(path.join(cB, "diff.patch"), origD);
-        const oCorr = await runRev({ sfx: "artcorr", sha: validSha, uri: validArtUri, art: corrDir, cmd: `printf '{"passed":true}'` });
-        assertAppExit(oCorr.run, 1); assert.equal(oCorr.turnRow?.failure_class, "artifact_invalid"); assert.equal(oCorr.results.length, 0);
-
+        await assertArtFail(await runRev({ sfx: "artmiss", sha: validSha, uri: validArtUri, art: altDir, cmd: `touch ${JSON.stringify(sAlt)} && printf '{"passed":true}'` }));
+        assert.equal(existsSync(sAlt), false);
+        await assertArtFail(await runRev({ sfx: "arttamp", sha: validSha, uri: validArtUri, art: mkBadArt("art-tamp", origM, Buffer.concat([origD, Buffer.from("\n+tamper\n")])), cmd: `printf '{"passed":true}'` }));
+        await assertArtFail(await runRev({ sfx: "artcorr", sha: validSha, uri: validArtUri, art: mkBadArt("art-corr", Buffer.from(origM.toString("utf8").replace('"format":1', '"format":2')), origD), cmd: `printf '{"passed":true}'` }));
         const wcDir = path.join(tmpDir, "art-wc"), wcB = writeValidBundle(wcDir, repoDir, baseSha, altSha);
         await seedTarget("t-wc", { subject_sha: validSha, artifact_refs: [wcB.uri] });
-        const oWc = await runRev({ sfx: "artwc", target: "t-wc", sha: validSha, uri: wcB.uri, art: wcDir, cmd: `printf '{"passed":true}'` });
-        assertAppExit(oWc.run, 1); assert.equal(oWc.turnRow?.failure_class, "artifact_invalid"); assert.equal(oWc.results.length, 0);
-
-        const symDir = path.join(tmpDir, "art-sym"), sB = path.join(symDir, "sha256", validDigest);
-        mkdirSync(sB, { recursive: true }); writeFileSync(path.join(sB, "manifest.json"), origM); symlinkSync(path.join(artDir, "sha256", validDigest, "diff.patch"), path.join(sB, "diff.patch"));
-        const oSym = await runRev({ sfx: "artsym", sha: validSha, uri: validArtUri, art: symDir, cmd: `printf '{"passed":true}'` });
-        assertAppExit(oSym.run, 1); assert.equal(oSym.turnRow?.failure_class, "artifact_invalid"); assert.equal(oSym.results.length, 0);
+        await assertArtFail(await runRev({ sfx: "artwc", target: "t-wc", sha: validSha, uri: wcB.uri, art: wcDir, cmd: `printf '{"passed":true}'` }));
+        await assertArtFail(await runRev({ sfx: "artsym", sha: validSha, uri: validArtUri, art: mkBadArt("art-sym", origM, undefined, path.join(artDir, "sha256", validDigest, "diff.patch")), cmd: `printf '{"passed":true}'` }));
       });
 
       await t.test("P1-05: exact failure_class for invalid/nonzero/negative verdicts + positive evidence binding", async () => {

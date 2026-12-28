@@ -193,8 +193,9 @@ test("DST v0.5 budget_shadow #1: exact concurrent 7+2+2 reserve race, terminal-r
     await assert.rejects(() => call("budget.void", { effect_id: "sp0" }), (e: unknown) => errorCode(e) === "CONFLICT");
     oracle.assertMatchesObservation(await observeBudget(call, engine, goalId), "after_double_void");
 
-    // Liveness: full capacity (10) can now be admitted again!
+    // Liveness: full capacity (10) can now be admitted again (observe unchanged state after advisory admit)!
     assert.equal((await call("budget.admit", { goal_id: goalId, units: 10 })).admitted, true);
+    oracle.assertMatchesObservation(await observeBudget(call, engine, goalId), "after_advisory_admit");
     const fullCap = await call("budget.admit", { goal_id: goalId, units: 10, reserve: true, effect_id: "r-full" });
     assert.equal(fullCap.reserved, true);
     oracle.recordReserve("r-full", null, 10, "10", fullCap);

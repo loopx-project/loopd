@@ -14,7 +14,7 @@ import {
 type FaultRule = "drop_after_commit" | "drop_before_forward";
 interface ProxyStats { commitThenAckLost: number; droppedBeforeDaemon: number; forwardedResponses: number; observedCommitted: Map<string, { method: string; response: RpcResponse }>; }
 interface FaultProxy { socketPath: string; stats: ProxyStats; setRule(effectId: string, rule: FaultRule): void; close(): Promise<void>; }
-interface DurableSnapshot { spent: number; entries: Array<{ effect_id: string; units: number }>; receiptRows: Array<{ effect_id: string; request_digest: string }>; reservationCount: number; maxSeq: number; }
+interface DurableSnapshot { spent: number; entries: Array<{ effect_id: string; units: number }>; receiptRows: Array<{ effect_id: string; request_digest: string; response_json: string }>; reservationCount: number; maxSeq: number; }
 interface LedgerClosureObservation {
   openingSpent: number; ackedEffects: Map<string, number>; lostCommittedEffects: Map<string, number>;
   beforeReplaySpent: number; afterReplaySpent: number;
@@ -57,8 +57,8 @@ function readDurableSnapshot(dbPath: string, goalId: string): DurableSnapshot {
     const spent = (db.prepare("SELECT spent_units FROM budgets WHERE goal_id = ?").get(goalId) as { spent_units: number }).spent_units;
     const entries = (db.prepare("SELECT effect_id, units FROM budget_entries WHERE goal_id = ? AND voided = 0 ORDER BY rowid").all(goalId) as Array<{ effect_id: string; units: number }>)
       .map((r) => ({ effect_id: r.effect_id, units: Number(r.units) }));
-    const receiptRows = (db.prepare("SELECT effect_id, request_digest FROM idempotency_receipts ORDER BY rowid").all() as Array<{ effect_id: string; request_digest: string }>)
-      .map((r) => ({ effect_id: r.effect_id, request_digest: r.request_digest }));
+    const receiptRows = (db.prepare("SELECT effect_id, request_digest, response_json FROM idempotency_receipts ORDER BY rowid").all() as Array<{ effect_id: string; request_digest: string; response_json: string }>)
+      .map((r) => ({ effect_id: r.effect_id, request_digest: r.request_digest, response_json: r.response_json }));
     const reservationCount = Number((db.prepare("SELECT COUNT(*) AS n FROM budget_reservations WHERE goal_id = ?").get(goalId) as { n: number }).n);
     const maxSeq = Number((db.prepare("SELECT COALESCE(MAX(seq), 0) AS m FROM ledger_events WHERE goal_id = ?").get(goalId) as { m: number }).m);
     return { spent, entries, receiptRows, reservationCount, maxSeq };
@@ -367,50 +367,44 @@ test("DST v0.5 ack_loss #2: multi-cycle concurrent burst SIGKILL + verified WAL 
         preEntryMap.set(e.effect_id, e.units);
       }
       assert.equal(preSnap.spent, preSnap.entries.reduce((a, b) => a + b.units, 0), `cycle=${cycle}: torn spent vs entries`);
-      const preReceiptSet = new Set(preSnap.receiptRows.map((r) => r.effect_id));
-      assert.equal(preReceiptSet.size, preSnap.receiptRows.length, `cycle=${cycle}: duplicate pre-retry receipt`);
+      const preReceiptResp = new Map<string, Record<string, unknown>>();
+      for (const r of preSnap.receiptRows) {
+        assert.equal(preReceiptResp.has(r.effect_id), false, `cycle=${cycle}: duplicate pre-retry receipt`);
+        preReceiptResp.set(r.effect_id, JSON.parse(r.response_json) as Record<string, unknown>);
+      }
       for (const [eid, rec] of committedSpends) {
         assert.equal(preEntryMap.get(eid), rec.units, `cycle=${cycle}: cumulative committed spend ${eid} vanished!`);
-        assert.equal(preReceiptSet.has(eid), true, `cycle=${cycle}: cumulative spend receipt ${eid} vanished!`);
+        assert.equal(preReceiptResp.has(eid), true, `cycle=${cycle}: cumulative spend receipt ${eid} vanished!`);
       }
       withRoDb(dbPath, (db) => {
         for (const [eid, rec] of committedSettles) {
-          assert.equal(preReceiptSet.has(eid), true, `cycle=${cycle}: cumulative settle receipt ${eid} vanished!`);
+          assert.equal(preReceiptResp.has(eid), true, `cycle=${cycle}: cumulative settle receipt ${eid} vanished!`);
           assert.equal((db.prepare("SELECT status FROM turns WHERE id = ?").get(rec.turnId) as { status: string }).status, "completed", `cycle=${cycle}: settled turn ${rec.turnId} regressed!`);
         }
       });
 
-      // Restart and replay: already-committed effects MUST return replayed=true + original semantic result on FIRST retry!
       daemon = await spawnDaemon(daemonSock, dbPath, ["--sweep-interval-ms", "0"]);
       const vc = await UdsRpcClient.connect(daemonSock);
       clients.push(vc);
-      for (const [eid, sp] of allSpends) {
-        const known = committedSpends.get(eid);
-        const r1 = await vc.callOk("budget.spend", sp.params);
-        if (known) {
-          assert.equal(r1.replayed, true, `cycle=${cycle}: previously committed spend ${eid} was not replayed on first retry`);
-          assert.deepEqual(stripReplayed(r1), stripReplayed(known.origResult), `cycle=${cycle}: spend ${eid} replay mismatch`);
+      const replayAndVerify = async <T extends { origResult: Record<string, unknown> }>(
+        method: string, eid: string, params: Record<string, unknown>, map: Map<string, T>, mkRec: (origResult: Record<string, unknown>) => T, extra?: (r: Record<string, unknown>) => void,
+      ) => {
+        const persisted = preReceiptResp.get(eid), known = map.get(eid), r1 = await vc.callOk(method, params);
+        if (persisted || known) {
+          assert.equal(r1.replayed, true, `cycle=${cycle}: committed ${method} ${eid} not replayed`);
+          if (persisted) assert.deepEqual(stripReplayed(r1), stripReplayed(persisted), `cycle=${cycle}: ${eid} != response_json`);
+          if (known) assert.deepEqual(stripReplayed(r1), stripReplayed(known.origResult), `cycle=${cycle}: ${eid} != acked`);
+          if (!known) map.set(eid, mkRec(persisted!));
         } else {
-          committedSpends.set(eid, { units: sp.units, origResult: r1 });
+          assert.equal(r1.replayed, false, `cycle=${cycle}: uncommitted ${method} ${eid} replayed`);
+          map.set(eid, mkRec(r1));
         }
-        const r2 = await vc.callOk("budget.spend", sp.params);
-        assert.equal(r2.replayed, true);
-        assert.deepEqual(stripReplayed(r2), stripReplayed(committedSpends.get(eid)!.origResult));
-      }
-      for (const [eid, st] of allSettles) {
-        const known = committedSettles.get(eid);
-        const r1 = await vc.callOk("turn.settle", st.params);
-        if (known) {
-          assert.equal(r1.replayed, true, `cycle=${cycle}: previously committed settle ${eid} was not replayed on first retry`);
-          assert.deepEqual(stripReplayed(r1), stripReplayed(known.origResult), `cycle=${cycle}: settle ${eid} replay mismatch`);
-        } else {
-          committedSettles.set(eid, { turnId: st.turnId, origResult: r1 });
-        }
-        const r2 = await vc.callOk("turn.settle", st.params);
-        assert.equal(r2.replayed, true);
-        assert.equal(unwrapObj(r2, "turn").status, "completed");
-        assert.deepEqual(stripReplayed(r2), stripReplayed(committedSettles.get(eid)!.origResult));
-      }
+        const r2 = await vc.callOk(method, params);
+        assert.equal(r2.replayed, true); extra?.(r2);
+        assert.deepEqual(stripReplayed(r2), stripReplayed(map.get(eid)!.origResult));
+      };
+      for (const [eid, sp] of allSpends) await replayAndVerify("budget.spend", eid, sp.params, committedSpends, (origResult) => ({ units: sp.units, origResult }));
+      for (const [eid, st] of allSettles) await replayAndVerify("turn.settle", eid, st.params, committedSettles, (origResult) => ({ turnId: st.turnId, origResult }), (r) => assert.equal(unwrapObj(r, "turn").status, "completed"));
 
       const postSnap = readDurableSnapshot(dbPath, goalId);
       const expectedTotal = [...allSpends.values()].reduce((acc, s) => acc + s.units, 0);

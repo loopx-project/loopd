@@ -37,20 +37,13 @@ jobs:
           python3 -O scripts/ratchet_check.py --self-test
           ZERO_SHA="0000000000000000000000000000000000000000"
           case "${EVENT_NAME}" in
-            pull_request)
-              BASE_SHA="${PR_BASE_SHA}"
-              ;;
-            merge_group)
-              BASE_SHA="${MG_BASE_SHA}"
-              ;;
-            push)
-              BASE_SHA="${PUSH_BEFORE_SHA}"
-              if [[ ! "${BASE_SHA}" =~ ^[0-9a-f]{40}$ ]] || [[ "${BASE_SHA}" == "${ZERO_SHA}" ]]; then
-                BASE_SHA=$(git rev-parse --verify -q HEAD~1 || git rev-parse --verify HEAD)
-              fi
-              ;;
+            pull_request) BASE_SHA="${PR_BASE_SHA}" ;;
+            merge_group) BASE_SHA="${MG_BASE_SHA}" ;;
+            push) BASE_SHA="${PUSH_BEFORE_SHA}" ;;
+            workflow_dispatch) BASE_SHA=$(git rev-parse --verify -q HEAD~1 || git rev-parse --verify HEAD) ;;
             *)
-              BASE_SHA=$(git rev-parse --verify -q HEAD~1 || git rev-parse --verify HEAD)
+              echo "::error::Unsupported event for ratchet base resolution: '${EVENT_NAME}'" >&2
+              exit 1
               ;;
           esac
           if [[ ! "${BASE_SHA}" =~ ^[0-9a-f]{40}$ ]] || [[ "${BASE_SHA}" == "${ZERO_SHA}" ]]; then
