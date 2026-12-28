@@ -120,12 +120,10 @@ function verifyLeasedMutation(
     if (fencingToken === undefined || fencingToken !== task.lease_fencing_token) {
       leaseNotCurrent({ task_id: task.id, fencing_token: fencingToken ?? null, expected_fencing_token: task.lease_fencing_token });
     }
-    if (lease) {
-      if (lease.owner === null || lease.expires_at_ms <= now || lease.fencing_token !== fencingToken) {
-        leaseNotCurrent({ task_id: task.id, resource_key: resourceKey, current_fencing_token: lease.fencing_token });
-      }
-      assertLeaseOwnerMatch(ctx, task.id, resourceKey, lease.owner, owner);
+    if (!lease || lease.owner === null || lease.expires_at_ms <= now || lease.fencing_token !== fencingToken) {
+      leaseNotCurrent({ task_id: task.id, resource_key: resourceKey, current_fencing_token: lease?.fencing_token ?? null });
     }
+    assertLeaseOwnerMatch(ctx, task.id, resourceKey, lease.owner, owner);
     return;
   }
   if (lease && lease.owner !== null && lease.expires_at_ms > now) {
@@ -133,8 +131,8 @@ function verifyLeasedMutation(
       leaseNotCurrent({ task_id: task.id, resource_key: resourceKey, fencing_token: fencingToken, current_fencing_token: lease.fencing_token });
     }
     assertLeaseOwnerMatch(ctx, task.id, resourceKey, lease.owner, owner);
-  } else if (fencingToken !== undefined && lease) {
-    leaseNotCurrent({ task_id: task.id, resource_key: resourceKey });
+  } else if (fencingToken !== undefined) {
+    leaseNotCurrent({ task_id: task.id, resource_key: resourceKey, fencing_token: fencingToken });
   }
 }
 
@@ -291,9 +289,7 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
           effectiveToken = lease.fencing_token;
           hasActiveTakeoverLease = row.lease_fencing_token !== null && effectiveToken > row.lease_fencing_token;
         } else if (fencingToken !== undefined) {
-          if (lease) leaseNotCurrent({ id, resource_key: resourceKey });
-          if (row.lease_fencing_token !== null && fencingToken <= row.lease_fencing_token) leaseNotCurrent({ id, fencing_token: fencingToken });
-          effectiveToken = fencingToken;
+          leaseNotCurrent({ id, resource_key: resourceKey, fencing_token: fencingToken });
         }
 
         if (row.status !== "pending" && !(row.status === "claimed" && hasActiveTakeoverLease)) {

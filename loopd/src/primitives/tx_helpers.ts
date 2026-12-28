@@ -65,18 +65,17 @@ export function assertTaskLeaseCurrentInTx(
         fencing_token: suppliedFencingToken, expected_fencing_token: taskRow.lease_fencing_token, ...(extra ?? {}),
       });
     }
-    if (leaseRow) {
-      if (
-        leaseRow.owner === null ||
-        leaseRow.expires_at_ms <= now ||
-        leaseRow.fencing_token !== taskRow.lease_fencing_token ||
-        (taskRow.owner !== null && leaseRow.owner !== taskRow.owner)
-      ) {
-        throw new LoopdError("LEASE_EXPIRED", "LEASE_NOT_CURRENT", {
-          reason: "LEASE_NOT_CURRENT", task_id: taskId, resource_key: resourceKey,
-          expected_fencing_token: taskRow.lease_fencing_token, current_fencing_token: leaseRow.fencing_token, ...(extra ?? {}),
-        });
-      }
+    if (
+      !leaseRow ||
+      leaseRow.owner === null ||
+      leaseRow.expires_at_ms <= now ||
+      leaseRow.fencing_token !== taskRow.lease_fencing_token ||
+      (taskRow.owner !== null && leaseRow.owner !== taskRow.owner)
+    ) {
+      throw new LoopdError("LEASE_EXPIRED", "LEASE_NOT_CURRENT", {
+        reason: "LEASE_NOT_CURRENT", task_id: taskId, resource_key: resourceKey,
+        expected_fencing_token: taskRow.lease_fencing_token, current_fencing_token: leaseRow?.fencing_token ?? null, ...(extra ?? {}),
+      });
     }
     return;
   }

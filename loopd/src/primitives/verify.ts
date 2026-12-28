@@ -523,7 +523,7 @@ export function createVerifyHandlers(storage: StorageBackend, clock: Clock) {
       const gate = await storage.enqueueWrite((db) => {
         ctx.verifyInTx?.(db);
         requireGoalExists(db, goalId);
-        assertNotCompletedDeliveryGoal(db, goalId, deliveryPolicy !== null);
+        assertNotCompletedDeliveryGoal(db, goalId, required && deliveryPolicy !== null);
         assertFreshLedger(db, goalId, ifLedgerSeq);
         if (taskId !== null) {
           const task = db.prepare("SELECT id, goal_id FROM tasks WHERE id = ?").get(taskId) as { id: string; goal_id: string } | undefined;

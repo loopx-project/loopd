@@ -186,7 +186,7 @@ export function assertSupportedSchemaVersion(db: DatabaseSync): number {
   if (!Number.isSafeInteger(current) || current < 0 || current > SCHEMA_VERSION) {
     throw new Error(`Unsupported database schema user_version ${current} (max supported: ${SCHEMA_VERSION})`);
   }
-  const objects = db.prepare("SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").all() as unknown as Array<{ type: string; name: string }>;
+  const objects = db.prepare("SELECT type, name FROM sqlite_master WHERE lower(substr(name, 1, 7)) <> 'sqlite_'").all() as unknown as Array<{ type: string; name: string }>;
   if (objects.length === 0) {
     if (current > 0) throw new Error(`Inconsistent database schema: user_version=${current} on empty database`);
     return 0;

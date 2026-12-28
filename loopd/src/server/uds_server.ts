@@ -238,6 +238,7 @@ export class UdsServer {
 
   private readonly histogram: LatencyHistogram;
   private readonly connections = new Set<net.Socket>();
+  private readonly connectionFlushes = new Map<net.Socket, () => Promise<void>>();
   private readonly drainWaiters = new Set<() => void>();
 
   private server: net.Server | null = null;
@@ -468,11 +469,30 @@ export class UdsServer {
     return this.flushPromise;
   }
 
+  private async awaitBounded(work: Promise<unknown>, timeoutMs: number): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      await Promise.race([
+        work,
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs);
+          timer.unref();
+        }),
+      ]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  }
+
   private ensureTeardown(serverClosed: Promise<void>): Promise<void> {
     if (this.teardownPromise) {
       return this.teardownPromise;
     }
     this.teardownPromise = (async () => {
+      if (this.connectionFlushes.size > 0) {
+        await this.awaitBounded(Promise.all([...this.connectionFlushes.values()].map((fn) => fn())), this.shutdownDrainTimeoutMs);
+      }
+
       for (const socket of this.connections) {
         try {
           socket.end();
@@ -566,7 +586,8 @@ export class UdsServer {
     let paused = false;
     let clientEnded = false;
     let waitingDrain = false;
-    const pendingWrites: string[] = [];
+    const pendingWrites: Array<{ frame: string; done?: () => void }> = [];
+    const flushWaiters = new Set<() => void>();
 
     const resumeThreshold = Math.max(1, Math.floor(this.maxInFlightPerConnection / 2));
 
@@ -574,6 +595,13 @@ export class UdsServer {
       if (!paused && !socket.destroyed) {
         paused = true;
         socket.pause();
+      }
+    };
+
+    const notifyFlushed = (): void => {
+      if (!waitingDrain && pendingWrites.length === 0) {
+        for (const w of flushWaiters) w();
+        flushWaiters.clear();
       }
     };
 
@@ -590,36 +618,54 @@ export class UdsServer {
       }
     };
 
-    const writeTracked = (response: RpcResponse): void => {
-      if (socket.destroyed || !socket.writable || socket.writableEnded) return;
+    const writeTracked = (response: RpcResponse, onFlushed?: () => void): void => {
+      if (socket.destroyed || !socket.writable || socket.writableEnded) {
+        onFlushed?.();
+        return;
+      }
       const frame = encodeMessage(response);
       if (waitingDrain || pendingWrites.length > 0) {
-        pendingWrites.push(frame);
+        pendingWrites.push(onFlushed ? { frame, done: onFlushed } : { frame });
         pauseIntake();
         return;
       }
       try {
-        if (!socket.write(frame)) {
+        const ok = onFlushed ? socket.write(frame, () => onFlushed()) : socket.write(frame);
+        if (!ok) {
           waitingDrain = true;
           pauseIntake();
         }
-      } catch { /* ignore closing socket errors */ }
+      } catch {
+        onFlushed?.();
+      }
     };
+
+    const writeAndFlush = (response: RpcResponse): Promise<void> =>
+      new Promise<void>((resolve) => writeTracked(response, resolve));
+
+    this.connectionFlushes.set(socket, () =>
+      (!waitingDrain && pendingWrites.length === 0) || socket.destroyed || !socket.writable || socket.writableEnded
+        ? Promise.resolve()
+        : new Promise<void>((resolve) => { flushWaiters.add(resolve); }),
+    );
 
     socket.on("drain", () => {
       waitingDrain = false;
       while (pendingWrites.length > 0 && !socket.destroyed && socket.writable && !socket.writableEnded) {
         const next = pendingWrites.shift()!;
         try {
-          if (!socket.write(next)) {
+          const ok = next.done ? socket.write(next.frame, () => next.done!()) : socket.write(next.frame);
+          if (!ok) {
             waitingDrain = true;
             break;
           }
         } catch {
-          pendingWrites.length = 0;
+          next.done?.();
+          for (const rem of pendingWrites.splice(0)) rem.done?.();
           break;
         }
       }
+      notifyFlushed();
       maybeResumeIntake();
       maybeFinishHalfOpen();
     });
@@ -655,7 +701,7 @@ export class UdsServer {
         connInFlight += 1;
         if (connInFlight >= this.maxInFlightPerConnection) pauseIntake();
 
-        void this.executeRequest(socket, parsed.request, writeTracked).finally(onRequestDone);
+        void this.executeRequest(socket, parsed.request, writeTracked, writeAndFlush).finally(onRequestDone);
       }
     };
 
@@ -675,7 +721,10 @@ export class UdsServer {
     });
 
     socket.on("close", () => {
-      pendingWrites.length = 0;
+      for (const rem of pendingWrites.splice(0)) rem.done?.();
+      for (const w of flushWaiters) w();
+      flushWaiters.clear();
+      this.connectionFlushes.delete(socket);
       this.connections.delete(socket);
     });
   }
@@ -684,6 +733,7 @@ export class UdsServer {
     socket: net.Socket,
     req: RpcRequest,
     writeFn: (resp: RpcResponse) => void = (resp) => this.writeResponse(socket, resp),
+    writeFlushFn?: (resp: RpcResponse) => Promise<void>,
   ): Promise<void> {
     const startMs = performance.now();
     const isShutdown = req.method === "system.shutdown";
@@ -696,7 +746,7 @@ export class UdsServer {
     try {
       if (isShutdown) {
         this.authorizeSystemRpc?.("system.shutdown", req.auth_token);
-        await this.handleShutdownRpc(socket, req, startMs);
+        await this.handleShutdownRpc(socket, req, startMs, writeFlushFn);
         return;
       }
 
@@ -737,6 +787,7 @@ export class UdsServer {
     socket: net.Socket,
     req: RpcRequest,
     startMs: number,
+    writeFlushFn?: (resp: RpcResponse) => Promise<void>,
   ): Promise<void> {
     this.shuttingDown = true;
     this.notifyShuttingDown();
@@ -750,13 +801,9 @@ export class UdsServer {
 
       this.histogram.record(performance.now() - startMs);
 
-      await this.writeResponseAndFlush(
-        socket,
-        makeSuccessResponse(req.id, {
-          status: "shutting_down",
-          pid: process.pid,
-        }),
-      );
+      const resp = makeSuccessResponse(req.id, { status: "shutting_down", pid: process.pid });
+      if (writeFlushFn) await this.awaitBounded(writeFlushFn(resp), this.shutdownDrainTimeoutMs);
+      else this.writeResponse(socket, resp);
     } finally {
       this.pendingShutdownResponses = Math.max(0, this.pendingShutdownResponses - 1);
       if (this.pendingShutdownResponses === 0) {
@@ -777,19 +824,6 @@ export class UdsServer {
     } catch {
       // Ignore write errors on closing sockets.
     }
-  }
-
-  private writeResponseAndFlush(socket: net.Socket, response: RpcResponse): Promise<void> {
-    if (socket.destroyed || !socket.writable) {
-      return Promise.resolve();
-    }
-    return new Promise<void>((resolve) => {
-      try {
-        socket.write(encodeMessage(response), () => resolve());
-      } catch {
-        resolve();
-      }
-    });
   }
 
   private waitForRegularInFlightZero(timeoutMs: number): Promise<void> {

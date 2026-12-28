@@ -257,23 +257,7 @@ export function createTurnHandlers(storage: StorageBackend, clock: Clock, watchH
         assertFreshLedger(db, turn.goal_id, ifLedgerSeq);
 
         if (fencingToken !== undefined && turn.task_id !== null) {
-          const taskRow = db.prepare("SELECT lease_fencing_token FROM tasks WHERE id = ?").get(turn.task_id) as
-            | { lease_fencing_token: number | null } | undefined;
-          if (!taskRow || taskRow.lease_fencing_token !== fencingToken) {
-            throw new LoopdError("LEASE_EXPIRED", "LEASE_NOT_CURRENT", {
-              reason: "LEASE_NOT_CURRENT", turn_id: turnId, task_id: turn.task_id, fencing_token: fencingToken,
-              expected_fencing_token: taskRow?.lease_fencing_token ?? null,
-            });
-          }
-          const leaseRow = db
-            .prepare("SELECT owner, fencing_token, expires_at_ms FROM leases WHERE resource_key = ?")
-            .get(`task:${turn.task_id}`) as { owner: string | null; fencing_token: number; expires_at_ms: number } | undefined;
-          if (leaseRow && (leaseRow.owner === null || leaseRow.expires_at_ms <= now || leaseRow.fencing_token !== fencingToken)) {
-            throw new LoopdError("LEASE_EXPIRED", "LEASE_NOT_CURRENT", {
-              reason: "LEASE_NOT_CURRENT", turn_id: turnId, task_id: turn.task_id, fencing_token: fencingToken,
-              current_fencing_token: leaseRow.fencing_token,
-            });
-          }
+          assertTaskLeaseCurrentInTx(db, turn.task_id, now, fencingToken, { turn_id: turnId });
         }
 
         const runawayTriggered = isRunawayTriggered(turn.runaway_state_json);

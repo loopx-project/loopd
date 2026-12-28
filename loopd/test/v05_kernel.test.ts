@@ -505,25 +505,20 @@ test("v0.5 Storage, UDS & Watch hardening: allowHalfOpen, async write guard, out
   const dir = makeTempDir();
   try {
     // 1. S1-1: Authentic v4 DB (15 tables, user_version=0, missing v5 columns) rolls back atomically on late index failure;
-    //    view-only, colliding-table foreign DBs, and v4-shaped DB with user_version=5 are all refused!
+    //    view-only (sqliteReport), colliding foreign DBs, and v4-shaped DB with user_version=5 are all refused!
     const buildV4Db = (filePath: string): DatabaseSync => {
       const d = new DatabaseSync(filePath);
+      initSchema(d);
       d.exec(`
-        CREATE TABLE goals (id TEXT PRIMARY KEY, title TEXT NOT NULL, spec_json TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'draft', version INTEGER NOT NULL DEFAULT 1, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, wait_spec_json TEXT, max_no_progress_turns INTEGER NOT NULL DEFAULT 0, no_progress_streak INTEGER NOT NULL DEFAULT 0);
-        CREATE TABLE tasks (id TEXT PRIMARY KEY, goal_id TEXT NOT NULL, title TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'pending', owner TEXT, lease_fencing_token INTEGER, superseded_by TEXT, version INTEGER NOT NULL DEFAULT 1, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, wait_spec_json TEXT, attempt_count INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 3, not_before_ms INTEGER NOT NULL DEFAULT 0, last_failure_class TEXT, role TEXT NOT NULL DEFAULT '', tags_json TEXT NOT NULL DEFAULT '[]');
-        CREATE TABLE task_deps (task_id TEXT NOT NULL, depends_on_id TEXT NOT NULL, PRIMARY KEY (task_id, depends_on_id));
-        CREATE TABLE leases (resource_key TEXT PRIMARY KEY, owner TEXT, fencing_token INTEGER NOT NULL DEFAULT 0, expires_at_ms INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL);
-        CREATE TABLE turns (id TEXT PRIMARY KEY, goal_id TEXT NOT NULL, task_id TEXT, agent_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'running', effect_id TEXT UNIQUE, result_json TEXT, started_at_ms INTEGER NOT NULL, settled_at_ms INTEGER, failure_class TEXT, progress_made INTEGER NOT NULL DEFAULT 1, runaway_state_json TEXT);
-        CREATE TABLE ledger_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, goal_id TEXT NOT NULL, turn_id TEXT, kind TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}', digest TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
-        CREATE TABLE budgets (goal_id TEXT PRIMARY KEY, limit_units INTEGER NOT NULL, spent_units INTEGER NOT NULL DEFAULT 0, reserved_units INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL);
-        CREATE TABLE budget_entries (effect_id TEXT PRIMARY KEY, goal_id TEXT NOT NULL, turn_id TEXT, todo_id TEXT, replan_id TEXT, effect_ref TEXT, units INTEGER NOT NULL, kind TEXT NOT NULL, request_digest TEXT NOT NULL, voided INTEGER NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL);
-        CREATE TABLE budget_reservations (effect_id TEXT PRIMARY KEY, goal_id TEXT NOT NULL, turn_id TEXT, units INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'active', request_digest TEXT NOT NULL, created_at_ms INTEGER NOT NULL, resolved_at_ms INTEGER);
-        CREATE TABLE verifier_gates (id TEXT PRIMARY KEY, goal_id TEXT NOT NULL, name TEXT NOT NULL, required INTEGER NOT NULL DEFAULT 1, spec_json TEXT NOT NULL DEFAULT '{}', created_at_ms INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'automated', task_id TEXT, require_independent_reviewer INTEGER NOT NULL DEFAULT 0);
-        CREATE TABLE verifier_results (id TEXT PRIMARY KEY, gate_id TEXT NOT NULL, goal_id TEXT NOT NULL, turn_id TEXT, passed INTEGER NOT NULL, evidence_json TEXT NOT NULL DEFAULT '{}', created_at_ms INTEGER NOT NULL, decision TEXT, actor TEXT, note TEXT, effect_id TEXT, subject_sha TEXT, artifact_refs_json TEXT NOT NULL DEFAULT '[]');
-        CREATE TABLE idempotency_receipts (effect_id TEXT PRIMARY KEY, request_digest TEXT NOT NULL, response_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
-        CREATE TABLE board_members (goal_id TEXT NOT NULL, agent_id TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'worker', state TEXT NOT NULL DEFAULT 'working', channels_json TEXT NOT NULL DEFAULT '["main"]', parked_since_seq INTEGER, mentions_only INTEGER NOT NULL DEFAULT 1, last_read_seq INTEGER NOT NULL DEFAULT 0, last_post_seq INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL, PRIMARY KEY (goal_id, agent_id));
-        CREATE TABLE board_messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, goal_id TEXT NOT NULL, channel TEXT NOT NULL DEFAULT 'main', sender TEXT NOT NULL, mentions_json TEXT NOT NULL DEFAULT '[]', kind TEXT NOT NULL DEFAULT 'update', refs_json TEXT NOT NULL DEFAULT '[]', artifacts_json TEXT NOT NULL DEFAULT '[]', visibility TEXT NOT NULL DEFAULT 'public', body TEXT NOT NULL, effect_id TEXT, created_at_ms INTEGER NOT NULL);
-        CREATE TABLE auth_leases (principal TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'active', scopes_json TEXT NOT NULL DEFAULT '[]', lease_token_sha256 TEXT, expires_at_ms INTEGER, updated_at_ms INTEGER NOT NULL);
+        DROP INDEX idx_verifier_results_effect_id;
+        ALTER TABLE goals DROP COLUMN candidate_json;
+        ALTER TABLE tasks DROP COLUMN last_owner;
+        ALTER TABLE tasks DROP COLUMN last_owner_verified;
+        ALTER TABLE tasks DROP COLUMN candidate_json;
+        ALTER TABLE turns DROP COLUMN worktree_path;
+        ALTER TABLE auth_leases DROP COLUMN issued_enforced;
+        ALTER TABLE idempotency_receipts DROP COLUMN binding_json;
+        PRAGMA user_version = 0;
       `);
       return d;
     };
@@ -549,9 +544,9 @@ test("v0.5 Storage, UDS & Watch hardening: allowHalfOpen, async write guard, out
     assert.throws(() => initSchema(dbBadV5), /Inconsistent database schema.*missing column/i);
     dbBadV5.close();
 
-    // View-only DB & colliding-table foreign DB & empty DB with user_version>0 MUST be refused!
+    // View-only DB (incl. sqliteReport testing LIKE '_' bug) & colliding-table foreign DB & empty DB with user_version>0 MUST be refused!
     const dbView = new DatabaseSync(path.join(dir, "view_only.sqlite"));
-    dbView.exec("CREATE VIEW v_only AS SELECT 1 AS x;");
+    dbView.exec("CREATE VIEW sqliteReport AS SELECT 1 AS x;");
     assert.throws(() => initSchema(dbView), /unrecognized non-empty database/i);
     dbView.close();
     const dbCollide = new DatabaseSync(path.join(dir, "collide.sqlite"));
@@ -766,38 +761,63 @@ test("v0.5 Storage, UDS & Watch hardening: allowHalfOpen, async write guard, out
       });
       assert.equal(receivedIds.length, 40, `Expected all 40 backpressured frames, got ${receivedIds.length}`);
       assert.deepEqual(receivedIds.sort((a, b) => a - b), Array.from({ length: 40 }, (_, i) => i));
+
+      // S1-6 shutdown under backpressure: 40 big frames + system.shutdown on paused socket all drain cleanly in order before EOF!
+      const shutSeen = await new Promise<{ big: number; shut: boolean }>((resolve, reject) => {
+        const sock = net.createConnection({ path: halfSock });
+        const parser = new NdjsonLineParser();
+        let big = 0, shut = false;
+        sock.once("connect", () => {
+          sock.pause();
+          let payload = "";
+          for (let i = 0; i < 40; i++) payload += encodeMessage({ id: `sbp-${i}`, method: "echo.big", params: { idx: i } });
+          payload += encodeMessage({ id: "sbp-shut", method: "system.shutdown", params: {} });
+          sock.write(payload);
+          setTimeout(() => sock.resume(), 50);
+        });
+        sock.on("data", (chunk: Buffer) => {
+          for (const item of parser.push(chunk)) if (item.kind === "line") {
+            const r = parseRpcResponse(item.line);
+            assert.equal(r.ok, true);
+            if (r.ok && (r.result as Record<string, unknown>)["status"] === "shutting_down") shut = true;
+            else if (r.ok) big += 1;
+          }
+        });
+        sock.on("end", () => resolve({ big, shut }));
+        sock.once("error", reject);
+      });
+      assert.deepEqual(shutSeen, { big: 40, shut: true });
+      await server.waitUntilClosed();
     } finally {
       await server.close();
     }
 
-    // 6. Daemon stats expose sweep_errors (forced real failure + recovery advancing last_sweep_success_ms) & synchronous=FULL
+    // 6. Daemon stats expose sweep_errors (forced real failure + bounded recovery advancing last_sweep_success_ms) & synchronous=FULL
     const dSock = path.join(dir, "daemon.sock");
     const dDb = path.join(dir, "daemon.sqlite");
     const daemon = await startDaemon({
       socketPath: dSock, dbPath: dDb, flushDelayMs: 1, maxBatchSize: 32, readPoolSize: 2,
       sweepIntervalMs: 15, syncMode: "full", pidPath: `${dSock}.pid`, help: false,
     });
+    const pollStats = async (pred: (r: Record<string, unknown>) => boolean): Promise<Record<string, unknown>> => {
+      for (let i = 0; i < 40; i++) {
+        const st = await callUdsRpc({ socketPath: dSock, method: "system.stats" });
+        if (st.ok && pred(st.result as Record<string, unknown>)) return st.result as Record<string, unknown>;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      assert.fail("Timed out polling system.stats predicate");
+    };
     try {
+      const pre = await pollStats((r) => typeof r["last_sweep_success_ms"] === "number");
+      const beforeMs = Number(pre["last_sweep_success_ms"]);
       await daemon.wal.enqueueWrite((db) => { db.exec("ALTER TABLE leases RENAME TO leases_bak;"); });
-      await new Promise((r) => setTimeout(r, 50));
-      const errStats = await callUdsRpc({ socketPath: dSock, method: "system.stats" });
-      assert.equal(errStats.ok, true);
-      if (errStats.ok) {
-        const res = errStats.result as Record<string, unknown>;
-        assert.ok(Number(res["sweep_errors"]) >= 1, `Expected sweep_errors >= 1, got ${String(res["sweep_errors"])}`);
-        assert.equal(typeof res["last_sweep_error"], "string");
-      }
+      const errRes = await pollStats((r) => Number(r["sweep_errors"]) >= 1 && typeof r["last_sweep_error"] === "string");
+      assert.ok(Number(errRes["sweep_errors"]) >= 1);
       await daemon.wal.enqueueWrite((db) => { db.exec("ALTER TABLE leases_bak RENAME TO leases;"); });
-      await new Promise((r) => setTimeout(r, 50));
-      const okStats = await callUdsRpc({ socketPath: dSock, method: "system.stats" });
-      assert.equal(okStats.ok, true);
-      if (okStats.ok) {
-        const res = okStats.result as Record<string, unknown>;
-        assert.equal(res["synchronous"], "FULL");
-        assert.ok(Number(res["sweep_errors"]) >= 1);
-        assert.equal(typeof res["last_sweep_success_ms"], "number");
-        assert.equal(res["last_sweep_error"], null);
-      }
+      const post = await pollStats((r) => Number(r["last_sweep_success_ms"]) > beforeMs && r["last_sweep_error"] === null);
+      assert.equal(post["synchronous"], "FULL");
+      assert.ok(Number(post["sweep_errors"]) >= 1);
+      assert.ok(Number(post["last_sweep_success_ms"]) > beforeMs);
     } finally {
       await daemon.close();
     }
@@ -1268,6 +1288,8 @@ test("v0.5 Gate 1 S2-1..S2-7 regressions: retroactive delivery, pending exits, l
     await router.dispatch("goal.transition", { id: "g-leg", to_status: "verifying" });
     await router.dispatch("goal.transition", { id: "g-leg", to_status: "completed" });
     const leafCand: CandidateManifest = { repo_id: "local/demo", base_sha: SHA_B, candidate_sha: SHA_A, artifact_digest: DIG_A, verifier_version: "v1" };
+    // Optional (required:false) delivery gate retains v1 behavior on completed legacy goal; required:true gate activates & fails GOAL_TERMINAL
+    await router.dispatch("verify.register_gate", { id: "gt-opt", goal_id: "g-leg", name: "Opt", required: false, spec: { delivery: { scope: "integration", repo_id: "local/demo", expected_base_sha: SHA_B } } });
     assert.equal((await expectErr(router.dispatch("verify.register_gate", { id: "gt-late", goal_id: "g-leg", name: "Late", spec: { delivery: { scope: "integration", repo_id: "local/demo", expected_base_sha: SHA_B } } }), "CONFLICT")).details?.["reason"], "GOAL_TERMINAL");
     assert.equal((await expectErr(router.dispatch("task.complete", { id: "t-leg", owner: "w1", candidate: leafCand }), "CONFLICT")).details?.["reason"], "GOAL_TERMINAL");
     assert.equal((await expectErr(router.dispatch("verify.record_result", { gate_id: "gt-leg", passed: true, candidate: leafCand }), "CONFLICT")).details?.["reason"], "GOAL_TERMINAL");
@@ -1306,9 +1328,10 @@ test("v0.5 Gate 1 S2-1..S2-7 regressions: retroactive delivery, pending exits, l
       await expectErr(router.dispatch(m, p), "INVALID_ARGUMENT");
     }
 
-    // S2-4 & S2-5: Expired unswept task lease rejected on turn.begin & budget.admit (even without fencing_token);
+    // S2-4 & S2-5: Fenced claim without canonical lease row rejected; expired/missing lease rejected on turn.begin/budget.admit/task.complete;
     //              budget.admit rejects legacy 'active' turn status; digests include verify id & fencing_token!
     await router.dispatch("task.add", { id: "t-fence", goal_id: "g2", title: "Fenced", max_attempts: 1 });
+    assert.equal((await expectErr(router.dispatch("task.claim", { id: "t-fence", owner: "w1", fencing_token: 7 }), "LEASE_EXPIRED")).details?.["reason"], "LEASE_NOT_CURRENT");
     await router.dispatch("lease.acquire", { resource_key: "task:t-fence", owner: "w1", ttl_ms: 1_000 });
     await router.dispatch("task.claim", { id: "t-fence", owner: "w1", fencing_token: 1 });
     await router.dispatch("turn.begin", { id: "turn-f1", goal_id: "g2", task_id: "t-fence", agent_id: "w1", fencing_token: 1, effect_id: "eff-tb-f" });
@@ -1321,6 +1344,11 @@ test("v0.5 Gate 1 S2-1..S2-7 regressions: retroactive delivery, pending exits, l
     advanceClock(2_000); // Lease expired, NOT swept!
     assert.equal((await expectErr(router.dispatch("turn.begin", { id: "turn-f2", goal_id: "g2", task_id: "t-fence", agent_id: "w1" }), "LEASE_EXPIRED")).details?.["reason"], "LEASE_NOT_CURRENT");
     assert.equal((await expectErr(router.dispatch("budget.admit", { goal_id: "g2", turn_id: "turn-f1", units: 5, reserve: true, effect_id: "eff-ba-exp" }), "LEASE_EXPIRED")).details?.["reason"], "LEASE_NOT_CURRENT");
+    // Missing lease row for persisted task.lease_fencing_token also rejected on turn.begin, budget.admit, task.complete!
+    await wal.enqueueWrite((db) => { db.prepare("DELETE FROM leases WHERE resource_key = 'task:t-fence'").run(); });
+    assert.equal((await expectErr(router.dispatch("turn.begin", { id: "turn-f3", goal_id: "g2", task_id: "t-fence", agent_id: "w1" }), "LEASE_EXPIRED")).details?.["reason"], "LEASE_NOT_CURRENT");
+    assert.equal((await expectErr(router.dispatch("budget.admit", { goal_id: "g2", turn_id: "turn-f1", units: 5, reserve: true, effect_id: "eff-ba-miss" }), "LEASE_EXPIRED")).details?.["reason"], "LEASE_NOT_CURRENT");
+    assert.equal((await expectErr(router.dispatch("task.complete", { id: "t-fence", owner: "w1", fencing_token: 1 }), "LEASE_EXPIRED")).details?.["reason"], "LEASE_NOT_CURRENT");
 
     // Legacy 'active' turn status rejected by budget.admit
     await wal.enqueueWrite((db) => { db.prepare("INSERT INTO turns (id, goal_id, agent_id, status, started_at_ms) VALUES ('turn-act', 'g2', 'w1', 'active', 1)").run(); });
