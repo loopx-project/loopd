@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -33,58 +32,23 @@ type mockServer struct {
 
 func startMockUDS(t *testing.T, handler func(string, M) (any, *RPCError)) *mockServer {
 	t.Helper()
-	dir, err := os.MkdirTemp("", "lr-*")
-	if err != nil {
-		t.Fatal(err)
-	}
-	sock := filepath.Join(dir, "d.sock")
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		os.RemoveAll(dir)
-		t.Fatal(err)
-	}
-	ms := &mockServer{sock: sock, ln: ln, handler: handler}
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				line, err := bufio.NewReader(c).ReadBytes('\n')
-				if err != nil {
-					return
-				}
-				var req struct {
-					ID     string `json:"id"`
-					Method string `json:"method"`
-					Params M      `json:"params"`
-				}
-				if json.Unmarshal(line, &req) != nil {
-					return
-				}
-				ms.mu.Lock()
-				ms.calls = append(ms.calls, rpcRecord{Method: req.Method, Params: req.Params})
-				ms.mu.Unlock()
-				res, rpcErr := ms.handler(req.Method, req.Params)
-				resp := M{"id": req.ID, "ok": true, "result": res}
-				if rpcErr != nil {
-					resp = M{"id": req.ID, "ok": false, "error": M{"code": rpcErr.Code, "message": rpcErr.Message}}
-				}
-				b, _ := json.Marshal(resp)
-				_, _ = c.Write(append(b, '\n'))
-			}(conn)
+	ms := &mockServer{handler: handler}
+	ms.sock, ms.ln = startRawUDSLn(t, func(c net.Conn, req rawReqFrame) {
+		ms.mu.Lock()
+		ms.calls = append(ms.calls, rpcRecord{Method: req.Method, Params: req.Params})
+		ms.mu.Unlock()
+		res, rpcErr := ms.handler(req.Method, req.Params)
+		resp := M{"id": req.ID, "ok": true, "result": res}
+		if rpcErr != nil {
+			resp = M{"id": req.ID, "ok": false, "error": M{"code": rpcErr.Code, "message": rpcErr.Message}}
 		}
-	}()
-	t.Cleanup(func() { _ = ln.Close(); wg.Wait(); _ = os.RemoveAll(dir) })
+		b, _ := json.Marshal(resp)
+		_, _ = c.Write(append(b, '\n'))
+	})
 	return ms
 }
 
-func startEmptyGoalMock(t *testing.T, goalID string, override func(string, M) (any, *RPCError, bool)) *mockServer {
+func startEmptyGoalMock(t *testing.T, goalID string, override mockOv) *mockServer {
 	t.Helper()
 	return startMockUDS(t, func(m string, p M) (any, *RPCError) {
 		if override != nil {
@@ -98,7 +62,7 @@ func startEmptyGoalMock(t *testing.T, goalID string, override func(string, M) (a
 		if m == "task.list" {
 			return M{"tasks": []M{}}, nil
 		}
-		return M{"ok": true}, nil
+		return okM, nil
 	})
 }
 
@@ -133,7 +97,7 @@ func TestHappyPathLifecycle(t *testing.T) {
 		case "goal.get", "task.list", "turn.begin", "budget.spend", "turn.settle", "task.complete", "lease.release":
 			return nil, nil, false
 		default:
-			return nil, &RPCError{Code: "METHOD_NOT_FOUND", Message: m}, true
+			return nil, errM("METHOD_NOT_FOUND", m), true
 		}
 	})
 	r, _ := mkRunner(ms.sock, "g1", "runner-1", func(c *Config) { c.ReserveUnits, c.KillGrace = 5, 200*time.Millisecond })
@@ -242,7 +206,7 @@ func TestLeaseLossLateOutcomeNonClobbering(t *testing.T) {
 					if tc.hangRenew {
 						time.Sleep(3 * time.Second)
 					}
-					return nil, &RPCError{Code: "LEASE_EXPIRED", Message: "lease expired"}, true
+					return nil, errM("LEASE_EXPIRED", "lease expired"), true
 				}
 				return nil, nil, false
 			})
@@ -276,33 +240,33 @@ func TestHandoverPath(t *testing.T) {
 }
 
 func TestClassifyOutcomeAndRetryAfter(t *testing.T) {
+	pErr := func(s string) ProcResult { return ProcResult{ExitCode: 1, Stderr: s} }
+	pOut := func(s string) ProcResult { return ProcResult{ExitCode: 1, Stdout: s} }
 	for _, tc := range []struct {
-		name      string
-		res       ProcResult
-		wantSt    string
-		wantClass string
-		wantRetry int
+		name              string
+		res               ProcResult
+		wantSt, wantClass string
+		wantRetry         int
 	}{
 		{"exit_0", ProcResult{ExitCode: 0, Stdout: "ok"}, "completed", "", 0},
-		{"rate_limit_retry_after", ProcResult{ExitCode: 1, Stderr: "HTTP 429 rate_limit_exceeded\nRetry-After: 42"}, "failed", "retryable", 42},
-		{"rate_limit_resets_in", ProcResult{ExitCode: 1, Stderr: "Rate limit hit, resets in 1h2m3s"}, "failed", "retryable", 3723},
-		{"resets_in_min_sec", ProcResult{ExitCode: 1, Stdout: `{"error":"resets in 2m 15s"}`}, "failed", "retryable", 135},
-		{"503_overloaded", ProcResult{ExitCode: 1, Stderr: "HTTP 503 provider overloaded"}, "failed", "retryable", 0},
-		{"jsonrpc_32001", ProcResult{ExitCode: 1, Stdout: `{"code":-32001,"message":"at capacity"}`}, "failed", "retryable", 0},
-		{"stream_disconnected", ProcResult{ExitCode: 1, Stderr: "stream_disconnected while reading"}, "failed", "retryable", 0},
+		{"rate_limit_retry_after", pErr("HTTP 429 rate_limit_exceeded\nRetry-After: 42"), "failed", "retryable", 42},
+		{"rate_limit_resets_in", pErr("Rate limit hit, resets in 1h2m3s"), "failed", "retryable", 3723},
+		{"resets_in_min_sec", pOut(`{"error":"resets in 2m 15s"}`), "failed", "retryable", 135},
+		{"503_overloaded", pErr("HTTP 503 provider overloaded"), "failed", "retryable", 0},
+		{"jsonrpc_32001", pOut(`{"code":-32001,"message":"at capacity"}`), "failed", "retryable", 0},
+		{"stream_disconnected", pErr("stream_disconnected while reading"), "failed", "retryable", 0},
 		{"deadline_exceeded", ProcResult{ExitCode: -1, Killed: true, Err: context.DeadlineExceeded}, "failed", "retryable", 0},
-		{"handover_context_length", ProcResult{ExitCode: 1, Stderr: "maximum context length reached"}, "handover", "retryable", 0},
-		{"handover_max_tokens", ProcResult{ExitCode: 1, Stdout: `{"reason":"output_budget_exhausted"}`}, "handover", "retryable", 0},
-		{"fatal_401", ProcResult{ExitCode: 1, Stderr: "HTTP 401 invalid_api_key"}, "failed", "fatal", 0},
-		{"fatal_429_insufficient_quota", ProcResult{ExitCode: 1, Stderr: "429 insufficient_quota"}, "failed", "fatal", 0},
-		{"fatal_usage_limit", ProcResult{ExitCode: 1, Stderr: "usage_limit_exceeded resets in 1h"}, "failed", "fatal", 3600},
-		{"fatal_unsupported_model", ProcResult{ExitCode: 1, Stderr: "unsupported_model: foo"}, "failed", "fatal", 0},
+		{"handover_context_length", pErr("maximum context length reached"), "handover", "retryable", 0},
+		{"handover_max_tokens", pOut(`{"reason":"output_budget_exhausted"}`), "handover", "retryable", 0},
+		{"fatal_401", pErr("HTTP 401 invalid_api_key"), "failed", "fatal", 0},
+		{"fatal_429_insufficient_quota", pErr("429 insufficient_quota"), "failed", "fatal", 0},
+		{"fatal_usage_limit", pErr("usage_limit_exceeded resets in 1h"), "failed", "fatal", 3600},
+		{"fatal_unsupported_model", pErr("unsupported_model: foo"), "failed", "fatal", 0},
 		{"fail_closed_unknown", ProcResult{ExitCode: 137, Stderr: "mystery segfault 999"}, "outcome_unknown", "outcome_unknown", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := ClassifyOutcome(tc.res)
-			if got.Status != tc.wantSt || got.FailureClass != tc.wantClass || got.RetryAfterS != tc.wantRetry {
-				t.Fatalf("got (%q,%q,%d) want (%q,%q,%d)", got.Status, got.FailureClass, got.RetryAfterS, tc.wantSt, tc.wantClass, tc.wantRetry)
+			if got := ClassifyOutcome(tc.res); got.Status != tc.wantSt || got.FailureClass != tc.wantClass || got.RetryAfterS != tc.wantRetry {
+				t.Fatalf("got %+v want (%q,%q,%d)", got, tc.wantSt, tc.wantClass, tc.wantRetry)
 			}
 		})
 	}
@@ -382,12 +346,12 @@ func TestWatchConflictSkipAndTerminalGoalExit(t *testing.T) {
 			return M{"events": []M{}, "next_seq": 9, "timed_out": false}, nil, true
 		case "lease.acquire":
 			if p["resource_key"] == "task:t-busy" {
-				return nil, &RPCError{Code: "CONFLICT", Message: "held"}, true
+				return nil, errM("CONFLICT", "held"), true
 			}
 			return M{"lease": M{"fencing_token": 4}}, nil, true
 		case "task.complete":
 			phase = 2
-			return M{"ok": true}, nil, true
+			return okM, nil, true
 		default:
 			return M{"turn": M{"id": p["id"]}}, nil, true
 		}
@@ -451,9 +415,7 @@ func TestContextCancelUnblocksWatchAndKillsChild(t *testing.T) {
 			}
 		}
 		cancel()
-		if err := <-done; err != nil {
-			t.Fatal(err)
-		}
+		must(t, <-done)
 		assertPIDsDead(t, pidFile)
 		if joined := strings.Join(methodNames(ms.Calls()), ","); !strings.Contains(joined, "turn.settle") || !strings.Contains(joined, "task.fail") {
 			t.Fatalf("bad interrupt: %s", joined)
@@ -619,25 +581,32 @@ func TestBoardBodyCutFirstRowSkipsCursorAdvance(t *testing.T) {
 }
 
 func TestBoardWakeLoopGuardMaxHopsAntiPingPong(t *testing.T) {
+	var mu sync.Mutex
+	var posts []M
+	var regStates []string
+	var watchCalls int
+	bReg := func(p M) any {
+		regStates = append(regStates, fmt.Sprint(p["state"]))
+		return M{"member": M{"agent_id": p["agent_id"], "state": p["state"]}}
+	}
+	bPost := func(seq int, p M) any {
+		posts = append(posts, p)
+		return M{"message": M{"seq": seq}, "replayed": false}
+	}
 	t.Run("idle_hops", func(t *testing.T) {
-		var watchCalls int
-		var posts []M
-		var regStates []string
-		var mu sync.Mutex
+		watchCalls, posts, regStates = 0, nil, nil
 		ms := startEmptyGoalMock(t, "g-loop", func(m string, p M) (any, *RPCError, bool) {
 			mu.Lock()
 			defer mu.Unlock()
 			switch m {
 			case "board.register":
-				regStates = append(regStates, fmt.Sprint(p["state"]))
-				return M{"member": M{"agent_id": p["agent_id"], "state": p["state"]}}, nil, true
+				return bReg(p), nil, true
 			case "board.watch":
 				watchCalls++
 				seq := int64(10 + watchCalls)
 				return M{"messages": []M{{"seq": seq, "channel": "main", "sender": "peer-bot", "kind": "update", "body": "@w1 ping"}}, "head_seq": seq, "timed_out": false}, nil, true
 			case "board.post":
-				posts = append(posts, p)
-				return M{"message": M{"seq": 99}, "replayed": false}, nil, true
+				return bPost(99, p), nil, true
 			}
 			return nil, nil, false
 		})
@@ -650,8 +619,7 @@ func TestBoardWakeLoopGuardMaxHopsAntiPingPong(t *testing.T) {
 		}
 	})
 	t.Run("failed_hops", func(t *testing.T) {
-		var posts []M
-		var mu sync.Mutex
+		posts = nil
 		ms, _ := startSingleTaskMock(t, "g-fail", mkTask("t-fail", "g-fail", `echo "401 invalid_api_key" >&2; exit 1`), func(m string, p M) (any, *RPCError, bool) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -661,8 +629,7 @@ func TestBoardWakeLoopGuardMaxHopsAntiPingPong(t *testing.T) {
 			case "board.read":
 				return M{"messages": []M{}, "head_seq": 3, "cursor_seq": 3}, nil, true
 			case "board.post":
-				posts = append(posts, p)
-				return M{"message": M{"seq": 10}, "replayed": false}, nil, true
+				return bPost(10, p), nil, true
 			}
 			return nil, nil, false
 		})
@@ -673,33 +640,30 @@ func TestBoardWakeLoopGuardMaxHopsAntiPingPong(t *testing.T) {
 		}
 	})
 	t.Run("handover_post", func(t *testing.T) {
-		var post M
+		posts = nil
 		ms, _ := startSingleTaskMock(t, "g-ho", mkTask("t-ho", "g-ho", `echo "maximum context length" >&2; exit 1`), func(m string, p M) (any, *RPCError, bool) {
 			if m == "board.snapshot" {
 				return M{"goal": M{"id": "g-ho", "status": "active"}, "board_head_seq": 0}, nil, true
 			}
 			if m == "board.post" {
-				post = p
-				return M{"message": M{"seq": 1}, "replayed": false}, nil, true
+				return bPost(1, p), nil, true
 			}
 			return nil, nil, false
 		})
 		r, _ := mkRunner(ms.sock, "g-ho", "w-ho", func(c *Config) { c.Board, c.NotifyOnDone = true, "coordinator" })
-		if mustRun(t, r); post == nil || post["kind"] != "handoff" || post["sender"] != "w-ho" {
-			t.Fatalf("bad post: %#v", post)
+		if mustRun(t, r); len(posts) != 1 || posts[0]["kind"] != "handoff" || posts[0]["sender"] != "w-ho" {
+			t.Fatalf("bad post: %#v", posts)
 		}
 	})
 	t.Run("watch_cancel", func(t *testing.T) {
 		entered, release := make(chan struct{}, 1), make(chan struct{})
 		defer close(release)
-		var regStates []string
-		var mu sync.Mutex
+		regStates = nil
 		ms := startEmptyGoalMock(t, "g-cancel", func(m string, p M) (any, *RPCError, bool) {
 			if m == "board.register" {
 				mu.Lock()
-				regStates = append(regStates, fmt.Sprint(p["state"]))
-				mu.Unlock()
-				return M{"member": M{"state": p["state"]}}, nil, true
+				defer mu.Unlock()
+				return bReg(p), nil, true
 			}
 			if m == "board.watch" {
 				select {
@@ -754,7 +718,7 @@ func TestBoardAdversarialCursorAndBudgetRegression(t *testing.T) {
 					}, nil, true
 				case "board.read":
 					if failRead {
-						return nil, &RPCError{Code: "INTERNAL", Message: "err"}, true
+						return nil, errM("INTERNAL", "err"), true
 					}
 					return M{"messages": []M{}, "head_seq": 2, "cursor_seq": 0}, nil, true
 				case "board.watch":

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -72,36 +73,86 @@ func killGroup(pgid int, grace time.Duration, reaped *atomic.Bool) {
 	}
 }
 
-func openRegularNoFollow(path string) (*os.File, os.FileInfo, error) {
-	lst, err := os.Lstat(path)
+type usageFH struct {
+	origFile      *os.File
+	origInfo      os.FileInfo
+	dirPath, path string
+}
+
+func createUsageFile(wsDir string) (*usageFH, error) {
+	uDir, err := mkUsageDir(wsDir)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	if lst.Mode()&os.ModeSymlink != 0 || !lst.Mode().IsRegular() {
-		return nil, nil, fmt.Errorf("not a regular non-symlink file: %s", path)
-	}
-	f, err := os.Open(path)
+	uf := filepath.Join(uDir, "usage.json")
+	f, err := os.OpenFile(uf, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o600)
 	if err != nil {
-		return nil, nil, err
+		_ = os.Remove(uDir)
+		return nil, err
 	}
 	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || !os.SameFile(lst, info) {
+	if err != nil || !info.Mode().IsRegular() {
 		_ = f.Close()
-		return nil, nil, errors.New("file changed or non-regular on open")
+		_ = os.Remove(uf)
+		_ = os.Remove(uDir)
+		return nil, errors.New("usage file invalid")
 	}
-	return f, info, nil
+	return &usageFH{origFile: f, origInfo: info, dirPath: uDir, path: uf}, nil
+}
+
+func (h *usageFH) Path() string {
+	if h == nil {
+		return ""
+	}
+	return h.path
+}
+
+func (h *usageFH) Read(maxBytes int64) ([]byte, string) {
+	if h == nil || h.origFile == nil {
+		return nil, "usage_file_unconfigured"
+	}
+	lst, err := os.Lstat(h.path)
+	if err != nil || lst.Mode()&os.ModeSymlink != 0 || !lst.Mode().IsRegular() {
+		return nil, fmt.Sprintf("usage_file_open: %v", err)
+	}
+	f, err := os.Open(h.path)
+	if err != nil {
+		return nil, "usage_file_open: " + err.Error()
+	}
+	defer f.Close()
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() || !os.SameFile(h.origInfo, info) {
+		return nil, "usage_file_replaced"
+	} else if info.Mode().Perm() != 0o600 {
+		return nil, "usage_file_bad_mode"
+	}
+	return readBoundedUsage(f, maxBytes)
+}
+
+func (h *usageFH) Close() {
+	if h == nil {
+		return
+	}
+	if h.origFile != nil {
+		_ = h.origFile.Close()
+		h.origFile = nil
+	}
+	if h.path != "" {
+		_ = os.Remove(h.path)
+		h.path = ""
+	}
+	if h.dirPath != "" {
+		_ = os.Remove(h.dirPath)
+		h.dirPath = ""
+	}
 }
 
 type bundleHandle struct{}
 
-// openBundleHandle fails closed on platforms lacking stdlib atomic descriptor-relative
-// O_NOFOLLOW opens so intermediate directory symlink swaps cannot bypass §4.5.
-func openBundleHandle(artRoot, digest string) (*bundleHandle, error) {
-	return nil, errors.New("atomic descriptor-relative no-follow bundle verification requires Linux")
+// openBundleHandle fails closed on non-Linux platforms lacking atomic O_NOFOLLOW openat.
+func openBundleHandle(string, string) (*bundleHandle, error) {
+	return nil, errors.New("atomic no-follow bundle verification requires Linux")
 }
-
-func (b *bundleHandle) Close() error { return nil }
-
-func (b *bundleHandle) OpenRegularFile(name string) (*os.File, os.FileInfo, error) {
-	return nil, nil, errors.New("atomic descriptor-relative no-follow bundle verification requires Linux")
+func (*bundleHandle) Close() error { return nil }
+func (*bundleHandle) OpenRegularFile(string) (*os.File, os.FileInfo, error) {
+	return nil, nil, errors.New("atomic no-follow bundle verification requires Linux")
 }

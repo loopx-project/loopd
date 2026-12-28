@@ -5,8 +5,38 @@ import (
 	"context"
 	"errors"
 	"io"
+	"os"
 	"time"
 )
+
+func readBoundedUsage(r io.Reader, maxBytes int64) ([]byte, string) {
+	raw, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
+	if err != nil {
+		return nil, "usage_file_read: " + err.Error()
+	}
+	if len(raw) == 0 {
+		return nil, "usage_file_empty"
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, "usage_file_too_large"
+	}
+	return raw, ""
+}
+
+func mkUsageDir(wsDir string) (string, error) {
+	for _, base := range []string{"", "/tmp"} {
+		cand, err := os.MkdirTemp(base, "loopd-usage-*")
+		if err != nil {
+			continue
+		}
+		if pathWithinDir(wsDir, cand) {
+			_ = os.RemoveAll(cand)
+			continue
+		}
+		return cand, nil
+	}
+	return "", errors.New("no temp dir outside worktree")
+}
 
 type cappedBuf struct {
 	buf       []byte

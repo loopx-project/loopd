@@ -47,20 +47,16 @@ var (
 	}
 )
 
-// filterCredentialEnv strips daemon/client credential variables from any env slice.
 func filterCredentialEnv(base []string, extra ...string) []string {
 	env := make([]string, 0, len(base)+len(extra))
 	for _, kv := range base {
-		k, _, _ := strings.Cut(kv, "=")
-		if k == "LOOPD_AUTH_TOKEN" || k == "LOOPD_ADMIN_TOKEN" {
-			continue
+		if k, _, _ := strings.Cut(kv, "="); k != "LOOPD_AUTH_TOKEN" && k != "LOOPD_ADMIN_TOKEN" {
+			env = append(env, kv)
 		}
-		env = append(env, kv)
 	}
 	return append(env, extra...)
 }
 
-// sanitizedSubprocessEnv copies os.Environ() while stripping daemon/client credential variables.
 func sanitizedSubprocessEnv(extra ...string) []string {
 	return filterCredentialEnv(os.Environ(), extra...)
 }
@@ -109,37 +105,25 @@ func ParseRetryAfterS(text string) int {
 	return 0
 }
 
-// extractStructuredErrorText pulls error fields from JSON / NDJSON stdout lines so
-// random numbers in ordinary stdout prose (e.g., "401 items") do not poison host error classification.
 func extractStructuredErrorText(stdout string) string {
 	trimmed := strings.TrimSpace(stdout)
 	if trimmed == "" {
 		return ""
 	}
 	var parts []string
-	collectObj := func(obj map[string]any) {
-		isErrObj := false
-		if b, ok := obj["is_error"].(bool); ok && b {
-			isErrObj = true
+	collect := func(raw string) {
+		var obj map[string]any
+		if json.Unmarshal([]byte(raw), &obj) != nil {
+			return
 		}
-		if t, ok := obj["type"].(string); ok && strings.Contains(strings.ToLower(t), "error") {
-			isErrObj = true
-		}
-		if _, ok := obj["error"]; ok {
-			isErrObj = true
-		}
-		if _, ok := obj["code"]; ok {
-			isErrObj = true
-		}
-		if _, ok := obj["reason"]; ok {
-			isErrObj = true
-		}
-		if !isErrObj {
+		isErr, _ := obj["is_error"].(bool)
+		t, _ := obj["type"].(string)
+		if !isErr && !strings.Contains(strings.ToLower(t), "error") && obj["error"] == nil && obj["code"] == nil && obj["reason"] == nil {
 			return
 		}
 		for _, k := range []string{"error", "code", "reason", "message", "detail", "result"} {
-			v, exists := obj[k]
-			if !exists || v == nil {
+			v := obj[k]
+			if v == nil {
 				continue
 			}
 			switch x := v.(type) {
@@ -156,21 +140,12 @@ func extractStructuredErrorText(stdout string) string {
 			}
 		}
 	}
-
 	if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") {
-		var obj map[string]any
-		if json.Unmarshal([]byte(trimmed), &obj) == nil {
-			collectObj(obj)
-		}
+		collect(trimmed)
 	}
 	for _, line := range strings.Split(trimmed, "\n") {
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "{") {
-			continue
-		}
-		var obj map[string]any
-		if json.Unmarshal([]byte(line), &obj) == nil {
-			collectObj(obj)
+		if line = strings.TrimSpace(line); strings.HasPrefix(line, "{") {
+			collect(line)
 		}
 	}
 	return strings.Join(parts, "\n")
@@ -261,9 +236,9 @@ func parseStrictNonNegInt64(v any) (int64, error) {
 	if s == "" {
 		return 0, errors.New("empty integer")
 	}
-	for i := 0; i < len(s); i++ {
+	for i := range len(s) {
 		if s[i] < '0' || s[i] > '9' {
-			return 0, fmt.Errorf("non-negative integer required, got %q", s)
+			return 0, fmt.Errorf("non-negative integer required: %q", s)
 		}
 	}
 	return strconv.ParseInt(s, 10, 64)
@@ -288,7 +263,7 @@ func safeSumPositiveTokens(vals ...int64) (int64, error) {
 		return 0, errors.New("total tokens must be positive")
 	}
 	if (sum-1)/1000+1 > maxSafeJSInt {
-		return 0, errors.New("billable units exceed safe integer range")
+		return 0, errors.New("billable units overflow")
 	}
 	return sum, nil
 }
@@ -353,12 +328,22 @@ func (c *codexStream) processLine(raw []byte) {
 	case "error", "turn.failed":
 		c.failed = true
 	case "item.completed":
-		if item, ok := obj["item"].(map[string]any); ok && item["type"] == "agent_message" {
+		item, ok := obj["item"].(map[string]any)
+		if !ok {
+			c.streamErr = fmt.Errorf("codex item.completed %d: non-object item", c.lineCount)
+			return
+		}
+		itype, ok := item["type"].(string)
+		if !ok || itype == "" {
+			c.streamErr = fmt.Errorf("codex item.completed %d: invalid item.type", c.lineCount)
+			return
+		}
+		if itype == "agent_message" {
 			c.hasAgentMsg = true
 			if txt, ok := item["text"].(string); ok {
 				c.agentMsgText, c.agentMsgErr = txt, nil
 			} else {
-				c.agentMsgText, c.agentMsgErr = "", errors.New("final codex agent_message missing string text")
+				c.agentMsgText, c.agentMsgErr = "", errors.New("agent_message missing string text")
 			}
 		}
 	case "turn.completed":
@@ -385,13 +370,13 @@ func (c *codexStream) ReviewPayload() (string, error) {
 	case c.streamErr != nil:
 		return "", c.streamErr
 	case c.lineCount == 0:
-		return "", errors.New("empty codex NDJSON stream")
+		return "", errors.New("empty codex stream")
 	case c.failed:
-		return "", errors.New("codex stream reported error/turn.failed")
+		return "", errors.New("codex error/turn.failed")
 	case c.completedCount != 1 || c.eventsAfterComplete:
-		return "", errors.New("codex stream missing unambiguous terminal turn.completed")
+		return "", errors.New("codex missing terminal turn.completed")
 	case !c.hasAgentMsg:
-		return "", errors.New("codex stream missing completed agent_message")
+		return "", errors.New("codex missing agent_message")
 	case c.agentMsgErr != nil:
 		return "", c.agentMsgErr
 	}
@@ -436,7 +421,7 @@ func (c *claudeStream) Finalize() {
 	raw := c.buf
 	c.buf = nil
 	if c.truncated {
-		c.decodeErr = errors.New("claude output exceeds 4 MiB")
+		c.decodeErr = errors.New("claude output > 4 MiB")
 		return
 	}
 	if len(bytes.Trim(raw, " \t\r\n")) == 0 {
@@ -445,26 +430,26 @@ func (c *claudeStream) Finalize() {
 	}
 	obj, err := decodeStrictSingleJSONObject(raw)
 	if err != nil {
-		c.decodeErr = fmt.Errorf("invalid claude JSON envelope: %w", err)
+		c.decodeErr = fmt.Errorf("invalid claude JSON: %w", err)
 		return
 	}
 	if t, ok := obj["type"].(string); !ok || t != "result" {
-		c.decodeErr = errors.New("claude envelope missing type=result")
+		c.decodeErr = errors.New("claude missing type=result")
 		return
 	}
 	if isErr, ok := obj["is_error"].(bool); !ok || isErr {
-		c.successErr = errors.New("claude result envelope is_error!=false")
+		c.successErr = errors.New("claude is_error!=false")
 	} else if sub, ok := obj["subtype"].(string); !ok || sub != "success" {
-		c.successErr = fmt.Errorf("claude result envelope subtype=%v (want success)", obj["subtype"])
+		c.successErr = fmt.Errorf("claude subtype=%v", obj["subtype"])
 	}
 	if s, ok := obj["result"].(string); ok {
 		c.resultText = s
 	} else {
-		c.resultErr = errors.New("claude result envelope missing string result")
+		c.resultErr = errors.New("claude missing string result")
 	}
 	u, ok := obj["usage"].(map[string]any)
 	if !ok {
-		c.usageErr = errors.New("claude envelope missing usage object")
+		c.usageErr = errors.New("claude missing usage")
 		return
 	}
 	inTok, e1 := parseStrictNonNegInt64(u["input_tokens"])
@@ -494,24 +479,10 @@ func (c *claudeStream) Usage() AdapterUsage {
 	return AdapterUsage{Tokens: c.usageTokens}
 }
 
-func readCmdUsageFile(path string) AdapterUsage {
-	if strings.TrimSpace(path) == "" {
-		return AdapterUsage{Reason: "usage_file_unconfigured"}
-	}
-	f, _, err := openRegularNoFollow(path)
-	if err != nil {
-		return AdapterUsage{Reason: "usage_file_open: " + err.Error()}
-	}
-	defer f.Close()
-	raw, err := io.ReadAll(io.LimitReader(f, maxUsageFileBytes+1))
-	if err != nil {
-		return AdapterUsage{Reason: "usage_file_read: " + err.Error()}
-	}
-	if len(raw) == 0 {
-		return AdapterUsage{Reason: "usage_file_empty"}
-	}
-	if len(raw) > maxUsageFileBytes {
-		return AdapterUsage{Reason: "usage_file_too_large"}
+func readCmdUsageFile(h *usageFH) AdapterUsage {
+	raw, reason := h.Read(maxUsageFileBytes)
+	if reason != "" {
+		return AdapterUsage{Reason: reason}
 	}
 	obj, err := decodeStrictSingleJSONObject(raw)
 	if err != nil {
@@ -520,15 +491,13 @@ func readCmdUsageFile(path string) AdapterUsage {
 	if len(obj) != 1 {
 		return AdapterUsage{Reason: "usage_file_unexpected_fields"}
 	}
-	n, err := parseStrictNonNegInt64(obj["total_tokens"])
-	if err != nil {
+	if n, err := parseStrictNonNegInt64(obj["total_tokens"]); err != nil {
 		return AdapterUsage{Reason: "usage_file_invalid_total_tokens: " + err.Error()}
-	}
-	tot, err := safeSumPositiveTokens(n)
-	if err != nil {
+	} else if tot, err := safeSumPositiveTokens(n); err != nil {
 		return AdapterUsage{Reason: "usage_file_invalid_total_tokens: " + err.Error()}
+	} else {
+		return AdapterUsage{Tokens: tot}
 	}
-	return AdapterUsage{Tokens: tot}
 }
 
 func ResolveUsageAccounting(adapter string, reserveUnits int, au AdapterUsage) UsageAccounting {
@@ -536,19 +505,12 @@ func ResolveUsageAccounting(adapter string, reserveUnits int, au AdapterUsage) U
 	if au.Reason == "" && au.Tokens > 0 {
 		u := (au.Tokens-1)/1000 + 1
 		overrun := res > 0 && u > res
-		var overU int64
-		if overrun {
-			overU = u - res
-		}
 		return UsageAccounting{
 			Meter: "measured", Source: cmp.Or(map[string]string{"codex": "codex_json", "claude": "claude_json", "cmd": "cmd_usage_file"}[adapter], adapter),
-			AdapterReported: true, TotalTokens: au.Tokens, ReservedUnits: res, ChargedUnits: u, Overrun: overrun, OverUn: overU,
+			AdapterReported: true, TotalTokens: au.Tokens, ReservedUnits: res, ChargedUnits: u, Overrun: overrun, OverUn: max(int64(0), u-res) * map[bool]int64{true: 1}[overrun],
 		}
 	}
-	return UsageAccounting{
-		Meter: "reserve_fallback", Reason: cmp.Or(au.Reason, "usage_unavailable"),
-		Source: "reserve_fallback", ReservedUnits: res, ChargedUnits: res,
-	}
+	return UsageAccounting{Meter: "reserve_fallback", Reason: cmp.Or(au.Reason, "usage_unavailable"), Source: "reserve_fallback", ReservedUnits: res, ChargedUnits: res}
 }
 
 func (u UsageAccounting) ToMap() M {
