@@ -390,69 +390,70 @@ func (r *Runner) fetchGateBinding(ctx context.Context, gateID string) (string, b
 // On UNKNOWN outcome it replays the exact same method/params (including effect_id) up to
 // 2 additional attempts within a 5-second monotonic window started after the initial attempt fails.
 func (r *Runner) callReconciled(ctx context.Context, isLeaseValid func() bool, method string, params M, out any) (error, bool) {
-	return r.callReconciledSplit(ctx, ctx, isLeaseValid, method, params, out)
+	err, unk, _ := r.callReconciledSplit(ctx, ctx, isLeaseValid, method, params, out)
+	return err, unk
 }
 
 // callReconciledSplit uses initCtx for attempt 0 and retryCtx for reconciliation retries (attempts 1..2).
-// When initCtx != retryCtx and attempt 0 fails with PreTransmitError while initCtx is canceled (and lease is valid),
-// it aborts immediately without retrying so unsent positive mutations can be rebuilt as failure cleanup.
-func (r *Runner) callReconciledSplit(initCtx, retryCtx context.Context, isLeaseValid func() bool, method string, params M, out any) (error, bool) {
+// canceledUnsent is true ONLY when attempt 0 itself failed before transmitting any byte while initCtx was canceled
+// (and lease remained valid); retries failing with PreTransmitError after a transmitted attempt 0 return canceledUnsent=false.
+func (r *Runner) callReconciledSplit(initCtx, retryCtx context.Context, isLeaseValid func() bool, method string, params M, out any) (error, bool, bool) {
 	backoffs := []time.Duration{0, 150 * time.Millisecond, 350 * time.Millisecond}
 	var deadline time.Time
 	var lastErr error
 	for attempt := 0; attempt <= reconcileMaxRetries; attempt++ {
 		if !isLeaseValid() {
-			return cmp.Or(lastErr, ErrLeaseLostDuringPreserve), true
+			return cmp.Or(lastErr, ErrLeaseLostDuringPreserve), true, false
 		}
 		callCtx := retryCtx
 		if attempt == 0 {
 			callCtx = initCtx
 			if initCtx != retryCtx && initCtx.Err() != nil {
 				if !isLeaseValid() {
-					return ErrLeaseLostDuringPreserve, true
+					return ErrLeaseLostDuringPreserve, true, false
 				}
-				return &PreTransmitError{Err: initCtx.Err()}, false
+				return &PreTransmitError{Err: initCtx.Err()}, false, true
 			}
 		} else {
 			rem := time.Until(deadline)
 			if rem <= 0 {
-				return lastErr, true
+				return lastErr, true, false
 			}
 			timer := time.NewTimer(min(backoffs[attempt], rem))
 			select {
 			case <-retryCtx.Done():
 				timer.Stop()
-				return lastErr, true
+				return lastErr, true, false
 			case <-timer.C:
 			}
 			if !isLeaseValid() {
-				return cmp.Or(lastErr, ErrLeaseLostDuringPreserve), true
+				return cmp.Or(lastErr, ErrLeaseLostDuringPreserve), true, false
 			}
 		}
 		callTimeout := 10 * time.Second
 		if attempt > 0 {
 			rem := time.Until(deadline)
 			if rem <= 0 {
-				return lastErr, true
+				return lastErr, true, false
 			}
 			callTimeout = min(callTimeout, rem)
 		}
 		err := r.Client.Call(callCtx, callTimeout, method, params, out)
 		if err == nil {
-			return nil, false
+			return nil, false, false
 		}
 		lastErr = err
 		if attempt == 0 && initCtx != retryCtx && isPreTransmitError(err) && isLeaseValid() && initCtx.Err() != nil {
-			return err, false
+			return err, false, true
 		}
 		if !isUnknownRPCError(err) {
-			return err, false
+			return err, false, false
 		}
 		if attempt == 0 {
 			deadline = time.Now().Add(reconcileMaxWindow)
 		}
 	}
-	return lastErr, true
+	return lastErr, true, false
 }
 
 func (r *Runner) Run(ctx context.Context) error {
@@ -1248,9 +1249,6 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 			markReviewInterrupted()
 		}
 	}
-	isReviewCanceledUnsent := func(err error) bool {
-		return err != nil && ctx.Err() != nil && isLeaseValid() && isPreTransmitError(err)
-	}
 
 	// 6. budget.spend for known expenditure (Sec 4.2: BEFORE verify.record_result and turn.settle!)
 	if budgetReserved && adapterRan && (out.Status == "completed" || preserveFailed) {
@@ -1293,8 +1291,8 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 		if reviewCtx.Candidate != nil {
 			vp["candidate"] = reviewCtx.Candidate
 		}
-		vErr, vUnknown := r.callReconciledSplit(opCtx, leaseCtx, isLeaseValid, "verify.record_result", vp, nil)
-		if isReviewCanceledUnsent(vErr) {
+		vErr, vUnknown, vCanceledUnsent := r.callReconciledSplit(opCtx, leaseCtx, isLeaseValid, "verify.record_result", vp, nil)
+		if vCanceledUnsent {
 			markReviewInterrupted()
 		} else if vErr != nil {
 			if needsRecovery(vErr, vUnknown, false) {
@@ -1353,8 +1351,9 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 	var settleErr error
 	var settleUnknown bool
 	if r.isReviewer() && out.Status == "completed" {
-		settleErr, settleUnknown = r.callReconciledSplit(opCtx, leaseCtx, isLeaseValid, "turn.settle", buildSettleParams(), nil)
-		if isReviewCanceledUnsent(settleErr) {
+		var settleCanceledUnsent bool
+		settleErr, settleUnknown, settleCanceledUnsent = r.callReconciledSplit(opCtx, leaseCtx, isLeaseValid, "turn.settle", buildSettleParams(), nil)
+		if settleCanceledUnsent {
 			markReviewInterrupted()
 			stCtx, stCancel := nextRPCCtx()
 			settleErr, settleUnknown = r.callReconciled(stCtx, isLeaseValid, "turn.settle", buildSettleParams(), nil)
@@ -1414,8 +1413,9 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 	var termErr error
 	var termUnknown bool
 	if r.isReviewer() && method == "task.complete" {
-		termErr, termUnknown = r.callReconciledSplit(opCtx, leaseCtx, isLeaseValid, method, tp, nil)
-		if isReviewCanceledUnsent(termErr) {
+		var termCanceledUnsent bool
+		termErr, termUnknown, termCanceledUnsent = r.callReconciledSplit(opCtx, leaseCtx, isLeaseValid, method, tp, nil)
+		if termCanceledUnsent {
 			terminalInFlight.Store(false)
 			markReviewInterrupted()
 			method, tp = buildTerm()

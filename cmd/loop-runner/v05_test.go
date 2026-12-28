@@ -1172,8 +1172,8 @@ func TestGate1AuditRegressions(t *testing.T) {
 		cPre, canPre := context.WithCancel(context.Background())
 		canPre()
 		rPre, _ := mkRunner(msPre.sock, "g-pre", "rev", nil)
-		if err, unk := rPre.callReconciledSplit(cPre, context.Background(), func() bool { return true }, "task.complete", M{"effect_id": "e1"}, nil); !isPreTransmitError(err) || unk || sawPre.Load() != 0 {
-			t.Fatalf("P1-03B pre-cancel leaked RPC: err=%v unk=%t calls=%d", err, unk, sawPre.Load())
+		if err, unk, unsent := rPre.callReconciledSplit(cPre, context.Background(), func() bool { return true }, "task.complete", M{"effect_id": "e1"}, nil); !isPreTransmitError(err) || unk || !unsent || sawPre.Load() != 0 {
+			t.Fatalf("P1-03B pre-cancel leaked RPC: err=%v unk=%t unsent=%t calls=%d", err, unk, unsent, sawPre.Load())
 		}
 		for _, canAt := range []string{"turn.record_event", "turn.settle"} {
 			cCtx, cCan := context.WithCancel(context.Background())
@@ -1213,13 +1213,81 @@ func TestGate1AuditRegressions(t *testing.T) {
 			_, _ = conn.Write(append(b, '\n'))
 		})
 		rMid, _ := mkRunner(sockMid, "g-mid", "rev", nil)
-		errMid, unkMid := rMid.callReconciledSplit(cMid, context.Background(), func() bool { return true }, "task.complete", M{"effect_id": "v05:t1:task.complete"}, nil)
+		errMid, unkMid, unsentMid := rMid.callReconciledSplit(cMid, context.Background(), func() bool { return true }, "task.complete", M{"effect_id": "v05:t1:task.complete"}, nil)
 		canMid()
 		mu.Lock()
 		gotEff := append([]string(nil), seenEff...)
 		mu.Unlock()
-		if errMid != nil || unkMid || len(gotEff) != 2 || gotEff[0] != "v05:t1:task.complete" || gotEff[1] != gotEff[0] {
-			t.Fatalf("P1-03B(b): expected reconciliation with unchanged effect_id, err=%v unk=%t effs=%v", errMid, unkMid, gotEff)
+		if errMid != nil || unkMid || unsentMid || len(gotEff) != 2 || gotEff[0] != "v05:t1:task.complete" || gotEff[1] != gotEff[0] {
+			t.Fatalf("P1-03B(b): expected reconciliation with unchanged effect_id, err=%v unk=%t unsent=%t effs=%v", errMid, unkMid, unsentMid, gotEff)
+		}
+
+		// P1-03B(c): attempt 0 transmits & drops, retries fail pre-transmit -> UNKNOWN recovery (NOT unsent cleanup rebuild!).
+		cDrop, canDrop := context.WithCancel(context.Background())
+		defer canDrop()
+		dropDir, err := os.MkdirTemp("", "lr-drop-*")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dropDir) })
+		dropSock := filepath.Join(dropDir, "d.sock")
+		dropLn, err := net.Listen("unix", dropSock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = dropLn.Close() })
+		var dropFailCount atomic.Int32
+		go func() {
+			for {
+				c, err := dropLn.Accept()
+				if err != nil {
+					return
+				}
+				go func(conn net.Conn) {
+					defer conn.Close()
+					line, err := bufio.NewReader(conn).ReadBytes('\n')
+					if err != nil {
+						return
+					}
+					var req rawReqFrame
+					if json.Unmarshal(line, &req) != nil {
+						return
+					}
+					switch req.Method {
+					case "goal.get":
+						writeOKFrame(conn, req.ID, M{"goal": M{"id": "g-drp", "status": "active"}})
+					case "task.list":
+						writeOKFrame(conn, req.ID, M{"tasks": []M{{"id": "t-drp", "goal_id": "g-drp", "title": "DRP", "depends_on": []string{"t-b1"}, "status": "pending", "payload": M{"gate_id": "gt-1", "cmd": `printf '{"passed":true,"summary":"ok","issues":[]}'`}}}})
+					case "task.get":
+						writeOKFrame(conn, req.ID, M{"task": M{"id": "t-b1", "goal_id": "g-drp", "status": "completed", "candidate": cand}})
+					case "turn.ledger":
+						writeOKFrame(conn, req.ID, M{"events": []M{{"seq": 1, "kind": "verify.gate_registered", "payload": M{"gate_id": "gt-1", "task_id": "t-b1"}}}, "next_seq": 1})
+					case "lease.acquire":
+						writeOKFrame(conn, req.ID, M{"lease": M{"fencing_token": 1}})
+					case "turn.begin":
+						writeOKFrame(conn, req.ID, M{"turn": M{"id": req.Params["id"]}})
+					case "task.complete":
+						canDrop()
+						_ = dropLn.Close()
+						_ = os.Remove(dropSock)
+						return // drop after transmit; retries hit PreTransmitError (ENOENT)
+					case "task.fail":
+						dropFailCount.Add(1)
+						writeOKFrame(conn, req.ID, M{"ok": true})
+					default:
+						writeOKFrame(conn, req.ID, M{"ok": true})
+					}
+				}(c)
+			}
+		}()
+		rDrp, _ := mkRunner(dropSock, "g-drp", "rev", func(c *Config) { c.Mode, c.Repo, c.RepoID, c.ArtifactDir = "reviewer", repo, "local/ex", artDir })
+		var reDrp *RecoveryError
+		if err := rDrp.Run(cDrop); !errors.As(err, &reDrp) || reDrp.Stage != "task.complete" || reDrp.FailureClass != "rpc_outcome_unknown" || !isPreTransmitError(reDrp.Err) || dropFailCount.Load() != 0 {
+			t.Fatalf("P1-03B(c): must enter UNKNOWN recovery without rebuilding task.fail: err=%v fails=%d", err, dropFailCount.Load())
+		}
+		if reDrp.WorktreePath != "" {
+			wt := reDrp.WorktreePath
+			t.Cleanup(func() { cleanupRetainedWT(repo, wt) })
 		}
 	})
 }
