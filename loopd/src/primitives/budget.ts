@@ -5,7 +5,7 @@ import {
   LoopdError, optionalBoolean, optionalNonNegativeInt, optionalObject, optionalPositiveInt,
   optionalString, requireNonEmptyString, requireNonNegativeInt,
 } from "./errors.ts";
-import { assertFreshLedger, releaseTurnReservations } from "./tx_helpers.ts";
+import { assertFreshLedger, assertTaskLeaseCurrentInTx, releaseTurnReservations } from "./tx_helpers.ts";
 import {
   TRUSTED_LOCAL_CTX, appendLedgerEvent, canonicalJson, checkIdempotencyReceipt, prepareCached,
   receiptBindingFromCtx, requireGoalExists, sha256Hex, storeIdempotencyReceipt,
@@ -142,7 +142,10 @@ export function createBudgetHandlers(storage: StorageBackend, clock: Clock) {
       const turnId = optionalString(params.turn_id, "turn_id");
       const fencingToken = optionalPositiveInt(params.fencing_token ?? params.lease_fencing_token, "fencing_token");
       const ifLedgerSeq = optionalNonNegativeInt(params.if_ledger_seq, "if_ledger_seq");
-      const requestDigest = sha256Hex(canonicalJson({ op: "budget.admit", goal_id: goalId, turn_id: turnId, units, reserve: true }));
+      const requestDigest = sha256Hex(canonicalJson({
+        op: "budget.admit", goal_id: goalId, turn_id: turnId, units, reserve: true,
+        ...(fencingToken !== undefined ? { fencing_token: fencingToken } : {}),
+      }));
       const binding = receiptBindingFromCtx("budget.admit", ctx);
 
       return storage.enqueueWrite((db) => {
@@ -167,27 +170,14 @@ export function createBudgetHandlers(storage: StorageBackend, clock: Clock) {
               reason: "TURN_GOAL_MISMATCH", turn_id: turnId, goal_id: goalId, turn_goal_id: turnRow.goal_id,
             });
           }
-          if (turnRow.settled_at_ms !== null || (turnRow.status !== "running" && turnRow.status !== "active")) {
+          if (turnRow.settled_at_ms !== null || turnRow.status !== "running") {
             throw new LoopdError("CONFLICT", "TURN_NOT_RUNNING", {
               reason: "TURN_NOT_RUNNING", turn_id: turnId, status: turnRow.status,
             });
           }
           assertPersistedOwnership(ctx, turnRow.agent_id, `turn:${turnId}`);
-          if (fencingToken !== undefined && turnRow.task_id !== null) {
-            const taskRow = prepareCached(db, "SELECT lease_fencing_token FROM tasks WHERE id = ?").get(turnRow.task_id) as
-              | { lease_fencing_token: number | null } | undefined;
-            if (!taskRow || taskRow.lease_fencing_token !== fencingToken) {
-              throw new LoopdError("LEASE_EXPIRED", "LEASE_NOT_CURRENT", {
-                reason: "LEASE_NOT_CURRENT", turn_id: turnId, task_id: turnRow.task_id, fencing_token: fencingToken,
-              });
-            }
-            const leaseRow = prepareCached(db, "SELECT owner, fencing_token, expires_at_ms FROM leases WHERE resource_key = ?")
-              .get(`task:${turnRow.task_id}`) as { owner: string | null; fencing_token: number; expires_at_ms: number } | undefined;
-            if (leaseRow && (leaseRow.owner === null || leaseRow.expires_at_ms <= now || leaseRow.fencing_token !== fencingToken)) {
-              throw new LoopdError("LEASE_EXPIRED", "LEASE_NOT_CURRENT", {
-                reason: "LEASE_NOT_CURRENT", turn_id: turnId, task_id: turnRow.task_id, fencing_token: fencingToken,
-              });
-            }
+          if (turnRow.task_id !== null) {
+            assertTaskLeaseCurrentInTx(db, turnRow.task_id, now, fencingToken, { turn_id: turnId });
           }
         }
 

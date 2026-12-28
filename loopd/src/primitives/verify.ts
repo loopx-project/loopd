@@ -166,11 +166,11 @@ export function getGoalDeliveryState(db: DatabaseSync, goalId: string): GoalDeli
   return { isDeliveryGoal: taskRows.length > 0 || hasRequiredDeliveryGate, pin, sources };
 }
 
-/** Rejects late mutations against an already completed delivery goal (Sec 3.7). */
-export function assertNotCompletedDeliveryGoal(db: DatabaseSync, goalId: string): void {
+/** Rejects late mutations against an already completed delivery goal or retroactive delivery activation on a completed goal (Sec 3.7). */
+export function assertNotCompletedDeliveryGoal(db: DatabaseSync, goalId: string, activatesDelivery = false): void {
   const g = db.prepare("SELECT status FROM goals WHERE id = ?").get(goalId) as { status: GoalStatus } | undefined;
   if (!g) throw new LoopdError("NOT_FOUND", `Goal not found: ${goalId}`, { goal_id: goalId });
-  if (g.status === "completed" && getGoalDeliveryState(db, goalId).isDeliveryGoal) {
+  if (g.status === "completed" && (activatesDelivery || getGoalDeliveryState(db, goalId).isDeliveryGoal)) {
     throw new LoopdError("CONFLICT", "GOAL_TERMINAL", { reason: "GOAL_TERMINAL", goal_id: goalId, status: g.status });
   }
 }
@@ -498,7 +498,7 @@ export function evaluateDeliveryBarrierInTx(
 export function createVerifyHandlers(storage: StorageBackend, clock: Clock) {
   return {
     "verify.register_gate": async (params: Record<string, unknown>, ctx: RpcExecContext = TRUSTED_LOCAL_CTX): Promise<{ gate: VerifierGateRecord }> => {
-      for (const alias of ["scope", "expected_base_sha", "verifier_version"]) {
+      for (const alias of ["scope", "repo_id", "expected_base_sha", "verifier_version"]) {
         if (Object.prototype.hasOwnProperty.call(params, alias)) {
           throw new LoopdError("INVALID_ARGUMENT", `${alias} must be nested under spec.delivery, not top-level params`, { field: alias });
         }
@@ -523,7 +523,7 @@ export function createVerifyHandlers(storage: StorageBackend, clock: Clock) {
       const gate = await storage.enqueueWrite((db) => {
         ctx.verifyInTx?.(db);
         requireGoalExists(db, goalId);
-        assertNotCompletedDeliveryGoal(db, goalId);
+        assertNotCompletedDeliveryGoal(db, goalId, deliveryPolicy !== null);
         assertFreshLedger(db, goalId, ifLedgerSeq);
         if (taskId !== null) {
           const task = db.prepare("SELECT id, goal_id FROM tasks WHERE id = ?").get(taskId) as { id: string; goal_id: string } | undefined;
@@ -555,10 +555,12 @@ export function createVerifyHandlers(storage: StorageBackend, clock: Clock) {
       const explicitGoalId = optionalString(params.goal_id, "goal_id");
       const turnId = optionalString(params.turn_id, "turn_id");
       const passed = requireBoolean(params.passed, "passed");
-      const id = optionalString(params.id, "id") ?? `vres_${randomUUID()}`;
+      const requestedId = optionalString(params.id, "id");
+      const id = requestedId ?? `vres_${randomUUID()}`;
       const effectId = optionalString(params.effect_id, "effect_id");
-      const subjectSha = optionalString(params.subject_sha, "subject_sha")?.trim() ?? null;
-      const suppliedActor = optionalString(params.actor, "actor")?.trim() ?? null;
+      const subjectSha = optionalString(params.subject_sha, "subject_sha");
+      const rawActor = optionalString(params.actor, "actor");
+      const suppliedActor = ctx.authMode === "enforce" ? rawActor : (rawActor?.trim() ?? null);
       const actor = resolveBoundPrincipal(ctx, suppliedActor, "actor", false);
       const artifactRefs = validateArtifactRefs(params.artifact_refs, "artifact_refs");
       const ifLedgerSeq = optionalNonNegativeInt(params.if_ledger_seq, "if_ledger_seq");
@@ -570,21 +572,22 @@ export function createVerifyHandlers(storage: StorageBackend, clock: Clock) {
         ? sha256Hex(canonicalJson({
             op: "verify.record_result", gate_id: gateId, goal_id: explicitGoalId, turn_id: turnId,
             passed, subject_sha: subjectSha, actor: suppliedActor, artifact_refs: artifactRefs, evidence: rawEvidence, candidate: rawCandidate,
+            ...(requestedId !== null ? { id: requestedId } : {}),
           }))
         : null;
       const binding = receiptBindingFromCtx("verify.record_result", ctx);
 
       return storage.enqueueWrite((db) => {
-        ctx.verifyInTx?.(db);
+        const activeIdentity = ctx.verifyInTx?.(db) ?? ctx.identity;
         if (effectId !== null && digest !== null) {
           const replayed = checkIdempotencyReceipt<{ result: VerifierResultRecord }>(db, effectId, digest, binding);
           if (replayed) return replayed;
         }
         const gate = db.prepare("SELECT * FROM verifier_gates WHERE id = ?").get(gateId) as unknown as GateRow | undefined;
         if (!gate) throw new LoopdError("NOT_FOUND", `Verifier gate not found: ${gateId}`, { gate_id: gateId });
-        if (ctx.authMode === "enforce" && (gate.kind ?? "automated") === "human") assertScopeAuthorized(ctx.identity!, "admin", "verify.record_result");
+        if (ctx.authMode === "enforce" && (gate.kind ?? "automated") === "human") assertScopeAuthorized(activeIdentity!, "admin", "verify.record_result");
         if (explicitGoalId !== null && explicitGoalId !== gate.goal_id) throw new LoopdError("INVALID_ARGUMENT", `goal_id ${explicitGoalId} does not match gate goal_id ${gate.goal_id}`, { gate_id: gateId });
-        assertNotCompletedDeliveryGoal(db, gate.goal_id);
+        assertNotCompletedDeliveryGoal(db, gate.goal_id, rawCandidate !== null);
         assertFreshLedger(db, gate.goal_id, ifLedgerSeq);
 
         if (turnId !== null && ctx.authMode === "enforce") {
@@ -672,8 +675,8 @@ export function createVerifyHandlers(storage: StorageBackend, clock: Clock) {
     "verify.evaluate": (params: Record<string, unknown>, ctx: RpcExecContext = TRUSTED_LOCAL_CTX): VerifierEvaluationRecord => {
       const goalId = requireNonEmptyString(params.goal_id, "goal_id");
       const taskId = optionalString(params.task_id, "task_id");
-      const expectedSubjectSha = optionalString(params.expected_subject_sha, "expected_subject_sha")?.trim() ?? null;
-      const expectedBaseSha = optionalString(params.expected_base_sha, "expected_base_sha")?.trim() ?? null;
+      const expectedSubjectSha = optionalString(params.expected_subject_sha, "expected_subject_sha");
+      const expectedBaseSha = optionalString(params.expected_base_sha, "expected_base_sha");
       const strict = optionalBoolean(params.strict ?? params.enforce, "strict", false);
       const candidate = params.candidate !== undefined && params.candidate !== null ? parseCandidateManifest(params.candidate, taskId !== null ? "leaf" : "integrated", "candidate") : null;
 
@@ -696,12 +699,13 @@ export function createVerifyHandlers(storage: StorageBackend, clock: Clock) {
     "verify.decide_human": async (params: Record<string, unknown>, ctx: RpcExecContext = TRUSTED_LOCAL_CTX): Promise<VerifyDecideHumanResult> => {
       const gateId = requireNonEmptyString(params.gate_id, "gate_id");
       const decision: HumanDecision = requireEnum(params.decision, "decision", HUMAN_DECISIONS);
-      const suppliedActor = optionalString(params.actor, "actor")?.trim() ?? null;
+      const rawActor = optionalString(params.actor, "actor");
+      const suppliedActor = ctx.authMode === "enforce" ? rawActor : (rawActor?.trim() ?? null);
       const actor = resolveBoundPrincipal(ctx, suppliedActor, "actor", true)!;
       const note = optionalString(params.note, "note");
       const effectId = requireNonEmptyString(params.effect_id, "effect_id");
       const explicitTaskId = optionalString(params.task_id, "task_id");
-      const subjectSha = optionalString(params.subject_sha, "subject_sha")?.trim() ?? null;
+      const subjectSha = optionalString(params.subject_sha, "subject_sha");
       const artifactRefs = validateArtifactRefs(params.artifact_refs, "artifact_refs");
       const ifLedgerSeq = optionalNonNegativeInt(params.if_ledger_seq, "if_ledger_seq");
       const rt = parseRedirectTask(params.redirect_task);
@@ -752,9 +756,7 @@ export function createVerifyHandlers(storage: StorageBackend, clock: Clock) {
               assertOneChange(db.prepare("UPDATE tasks SET status = 'pending', last_owner = COALESCE(last_owner, owner), owner = NULL, lease_fencing_token = NULL, wait_spec_json = NULL, not_before_ms = 0, version = ?, updated_at_ms = ? WHERE id = ? AND version = ?").run(taskRow.version + 1, now, targetTaskId, taskRow.version).changes, "task", targetTaskId);
               releaseTaskLease(db, targetTaskId, now);
             } else if (decision === "reject" && !TERMINAL_TASKS.has(taskRow.status)) {
-              if (taskRow.status === "claimed") {
-                closeActiveTaskTurnsInTx(db, targetTaskId, taskRow.goal_id, now, { turnStatus: "failed", failureClass: "task_fail", progressMade: false, reservationMode: "release", releaseReason: "human_rejected", recordProgress: false, eventKind: "turn.settled" });
-              }
+              closeActiveTaskTurnsInTx(db, targetTaskId, taskRow.goal_id, now, { turnStatus: "failed", failureClass: "task_fail", progressMade: false, reservationMode: "release", releaseReason: "human_rejected", recordProgress: false, eventKind: "turn.settled" });
               assertOneChange(db.prepare("UPDATE tasks SET status = 'failed', last_owner = COALESCE(last_owner, owner), owner = NULL, lease_fencing_token = NULL, last_failure_class = 'fatal', wait_spec_json = NULL, version = ?, updated_at_ms = ? WHERE id = ? AND version = ?").run(taskRow.version + 1, now, targetTaskId, taskRow.version).changes, "task", targetTaskId);
               releaseTaskLease(db, targetTaskId, now);
             }

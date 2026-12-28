@@ -120,8 +120,8 @@ export function createGoalHandlers(storage: StorageBackend, clock: Clock) {
       const expectedVersion = optionalPositiveInt(params.expected_version, "expected_version");
       const ifLedgerSeq = optionalNonNegativeInt(params.if_ledger_seq, "if_ledger_seq");
       const reason = optionalString(params.reason, "reason");
-      const expectedBaseSha = optionalString(params.expected_base_sha, "expected_base_sha")?.trim() ?? null;
-      const expectedSubjectSha = optionalString(params.expected_subject_sha, "expected_subject_sha")?.trim() ?? null;
+      const expectedBaseSha = optionalString(params.expected_base_sha, "expected_base_sha");
+      const expectedSubjectSha = optionalString(params.expected_subject_sha, "expected_subject_sha");
       const hasDeliveryParam =
         expectedBaseSha !== null || expectedSubjectSha !== null ||
         (params.candidate !== undefined && params.candidate !== null);

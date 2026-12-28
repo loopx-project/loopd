@@ -11,7 +11,7 @@ import {
   advanceRunawayState, isRunawayTriggered, parseProgressProbe, parseRunawayState,
 } from "./runaway.ts";
 import {
-  assertFreshLedger, assertGoalRunnable, recordTurnProgress, releaseTurnReservations,
+  assertFreshLedger, assertGoalRunnable, assertTaskLeaseCurrentInTx, recordTurnProgress, releaseTurnReservations,
   settleUnknownTurnReservations, type RecordTurnProgressResult,
 } from "./tx_helpers.ts";
 import {
@@ -93,10 +93,12 @@ export function createTurnHandlers(storage: StorageBackend, clock: Clock, watchH
       const requestedId = optionalString(params.id, "id");
       const id = requestedId ?? `turn_${randomUUID()}`;
       const effectId = optionalString(params.effect_id, "effect_id");
+      const fencingToken = optionalPositiveInt(params.fencing_token ?? params.lease_fencing_token, "fencing_token");
       const ifLedgerSeq = optionalNonNegativeInt(params.if_ledger_seq, "if_ledger_seq");
       const digestInput: Record<string, unknown> = { op: "turn.begin", goal_id: goalId, task_id: taskId };
       if (requestedId !== null) digestInput.id = requestedId;
       if (suppliedAgentId !== null) digestInput.agent_id = suppliedAgentId;
+      if (fencingToken !== undefined) digestInput.fencing_token = fencingToken;
       const requestDigest = effectId !== null ? sha256Hex(canonicalJson(digestInput)) : null;
       const binding = receiptBindingFromCtx("turn.begin", ctx);
 
@@ -106,6 +108,7 @@ export function createTurnHandlers(storage: StorageBackend, clock: Clock, watchH
           const replayed = checkIdempotencyReceipt<TurnBeginResult>(db, effectId, requestDigest, binding);
           if (replayed) return replayed;
         }
+        const now = clock();
         assertGoalRunnable(db, goalId);
         assertFreshLedger(db, goalId, ifLedgerSeq);
         if (taskId !== null) {
@@ -118,12 +121,12 @@ export function createTurnHandlers(storage: StorageBackend, clock: Clock, watchH
           if (ctx.authMode === "enforce") {
             assertPersistedOwnership(ctx, taskRow.status === "claimed" ? taskRow.owner : null, `task:${taskId}`);
           }
+          assertTaskLeaseCurrentInTx(db, taskId, now, fencingToken);
         }
         if (db.prepare("SELECT id FROM turns WHERE id = ?").get(id)) {
           throw new LoopdError("CONFLICT", `Turn already exists: ${id}`, { id });
         }
 
-        const now = clock();
         db.prepare(
           "INSERT INTO turns (id, goal_id, task_id, agent_id, status, effect_id, result_json, started_at_ms, settled_at_ms, failure_class, progress_made) VALUES (?, ?, ?, ?, 'running', NULL, NULL, ?, NULL, NULL, 1)",
         ).run(id, goalId, taskId, agentId, now);

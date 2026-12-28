@@ -26,7 +26,8 @@ export function defaultDbPath(env: NodeJS.ProcessEnv = process.env): string {
 }
 
 const parseNum = (name: string, raw: string, kind: "num" | "pos" | "nonneg"): number => {
-  const val = Number(raw);
+  const trimmed = raw.trim();
+  const val = trimmed.length > 0 ? Number(trimmed) : Number.NaN;
   const ok = kind === "num" ? Number.isFinite(val) && val >= 0
     : kind === "pos" ? Number.isInteger(val) && val > 0 : Number.isInteger(val) && val >= 0;
   if (!ok) {
@@ -42,17 +43,14 @@ const parseEnumArg = <T extends string>(name: string, raw: string, allowed: read
   throw new Error(`${name} must be ${allowed.map((v) => `'${v}'`).join(" or ")} (got '${raw}')`);
 };
 
+const VALID_CLI_FLAGS = new Set([
+  "--socket", "--db", "--flush-ms", "--max-batch", "--read-pool",
+  "--sweep-interval-ms", "--sync", "--auth-mode", "--admin-token", "--pid-file",
+]);
+
 export function parseDaemonArgs(argv: string[] = process.argv.slice(2), env: NodeJS.ProcessEnv = process.env): DaemonConfig {
-  let socketPath = defaultSocketPath(env);
-  let dbPath = defaultDbPath(env);
-  let flushDelayMs = env["LOOPD_FLUSH_MS"] ? parseNum("LOOPD_FLUSH_MS", env["LOOPD_FLUSH_MS"], "num") : 2;
-  let maxBatchSize = env["LOOPD_MAX_BATCH"] ? parseNum("LOOPD_MAX_BATCH", env["LOOPD_MAX_BATCH"], "pos") : 64;
-  let readPoolSize = env["LOOPD_READ_POOL"] ? parseNum("LOOPD_READ_POOL", env["LOOPD_READ_POOL"], "pos") : 4;
-  let sweepIntervalMs = env["LOOPD_SWEEP_INTERVAL_MS"] ? parseNum("LOOPD_SWEEP_INTERVAL_MS", env["LOOPD_SWEEP_INTERVAL_MS"], "nonneg") : DEFAULT_SWEEP_INTERVAL_MS;
-  let syncMode: WalSyncMode = env["LOOPD_SYNC"] ? parseEnumArg("LOOPD_SYNC", env["LOOPD_SYNC"], ["normal", "full"]) : "normal";
-  let authMode: AuthMode = env["LOOPD_AUTH_MODE"] !== undefined ? parseEnumArg("LOOPD_AUTH_MODE", env["LOOPD_AUTH_MODE"], ["trusted_local", "enforce"]) : "trusted_local";
-  let adminToken: string | undefined = env["LOOPD_ADMIN_TOKEN"] !== undefined ? env["LOOPD_ADMIN_TOKEN"] : undefined;
-  let pidPathExplicit: string | undefined, disablePidFile = false, help = false;
+  const cli: Record<string, string> = {};
+  let disablePidFile = false, help = false;
 
   const takeValue = (flag: string, idx: number): [string, number] => {
     const eq = flag.indexOf("=");
@@ -69,26 +67,36 @@ export function parseDaemonArgs(argv: string[] = process.argv.slice(2), env: Nod
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i]!;
     if (arg === "-h" || arg === "--help") { help = true; continue; }
-    if (arg === "--no-pid-file") { disablePidFile = true; pidPathExplicit = undefined; continue; }
+    if (arg === "--no-pid-file") { disablePidFile = true; delete cli["--pid-file"]; continue; }
     const flagName = arg.includes("=") ? arg.slice(0, arg.indexOf("=")) : arg;
-    const setters: Record<string, (v: string) => void> = {
-      "--socket": (v) => { socketPath = path.resolve(v); },
-      "--db": (v) => { dbPath = v === ":memory:" ? v : path.resolve(v); },
-      "--flush-ms": (v) => { flushDelayMs = parseNum("--flush-ms", v, "num"); },
-      "--max-batch": (v) => { maxBatchSize = parseNum("--max-batch", v, "pos"); },
-      "--read-pool": (v) => { readPoolSize = parseNum("--read-pool", v, "pos"); },
-      "--sweep-interval-ms": (v) => { sweepIntervalMs = parseNum("--sweep-interval-ms", v, "nonneg"); },
-      "--sync": (v) => { syncMode = parseEnumArg("--sync", v, ["normal", "full"]); },
-      "--auth-mode": (v) => { authMode = parseEnumArg("--auth-mode", v, ["trusted_local", "enforce"]); },
-      "--admin-token": (v) => { adminToken = v; },
-      "--pid-file": (v) => { pidPathExplicit = path.resolve(v); disablePidFile = false; },
-    };
-    const setter = setters[flagName];
-    if (!setter) throw new Error(`Unknown argument: ${arg}`);
+    if (!VALID_CLI_FLAGS.has(flagName)) throw new Error(`Unknown argument: ${arg}`);
     const [val, nextIdx] = takeValue(arg, i);
-    setter(val);
+    if (flagName === "--pid-file") disablePidFile = false;
+    cli[flagName] = val;
     i = nextIdx;
   }
+
+  const pick = (flag: string, envKey: string): { src: string; raw: string } | null =>
+    cli[flag] !== undefined ? { src: flag, raw: cli[flag]! } : env[envKey] !== undefined ? { src: envKey, raw: env[envKey]! } : null;
+  const numOpt = (flag: string, envKey: string, kind: "num" | "pos" | "nonneg", fallback: number): number => {
+    const chosen = pick(flag, envKey);
+    return chosen ? parseNum(chosen.src, chosen.raw, kind) : fallback;
+  };
+  const enumOpt = <T extends string>(flag: string, envKey: string, allowed: readonly T[], fallback: T): T => {
+    const chosen = pick(flag, envKey);
+    return chosen ? parseEnumArg(chosen.src, chosen.raw, allowed) : fallback;
+  };
+
+  const socketPath = cli["--socket"] !== undefined ? path.resolve(cli["--socket"]) : defaultSocketPath(env);
+  const dbPath = cli["--db"] !== undefined ? (cli["--db"] === ":memory:" ? ":memory:" : path.resolve(cli["--db"])) : defaultDbPath(env);
+  const flushDelayMs = numOpt("--flush-ms", "LOOPD_FLUSH_MS", "num", 2);
+  const maxBatchSize = numOpt("--max-batch", "LOOPD_MAX_BATCH", "pos", 64);
+  const readPoolSize = numOpt("--read-pool", "LOOPD_READ_POOL", "pos", 4);
+  const sweepIntervalMs = numOpt("--sweep-interval-ms", "LOOPD_SWEEP_INTERVAL_MS", "nonneg", DEFAULT_SWEEP_INTERVAL_MS);
+  const syncMode = enumOpt<WalSyncMode>("--sync", "LOOPD_SYNC", ["normal", "full"], "normal");
+  const authMode = enumOpt<AuthMode>("--auth-mode", "LOOPD_AUTH_MODE", ["trusted_local", "enforce"], "trusted_local");
+  const adminToken = cli["--admin-token"] !== undefined ? cli["--admin-token"] : env["LOOPD_ADMIN_TOKEN"];
+  const pidPathExplicit = cli["--pid-file"] !== undefined ? path.resolve(cli["--pid-file"]) : undefined;
 
   if (!help && authMode === "enforce" && (!adminToken || !isValidAdminToken(adminToken))) {
     throw new Error("--admin-token (or LOOPD_ADMIN_TOKEN) must be 64 non-zero lowercase hex chars when --auth-mode enforce");

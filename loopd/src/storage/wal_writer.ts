@@ -488,11 +488,21 @@ export class WalEngine {
     return err;
   }
 
+  #inspectTxState(): "open_tx" | "idle" | "indeterminate" {
+    try {
+      if (!this.#writer.isOpen) return "indeterminate";
+      return this.#writer.isTransaction ? "open_tx" : "idle";
+    } catch {
+      return "indeterminate";
+    }
+  }
+
   #rollbackOuterOrPoison(primaryErr: unknown): unknown {
-    if (!this.#writer.isOpen) {
+    const before = this.#inspectTxState();
+    if (before === "indeterminate") {
       return this.#poisonWriter(primaryErr);
     }
-    if (!this.#writer.isTransaction) {
+    if (before === "idle") {
       return primaryErr;
     }
     let rollbackErr: unknown = null;
@@ -501,14 +511,17 @@ export class WalEngine {
     } catch (err) {
       rollbackErr = err;
     }
-    if (rollbackErr !== null || (this.#writer.isOpen && this.#writer.isTransaction)) {
+    const after = this.#inspectTxState();
+    if (after !== "idle") {
       const primaryMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
       const rbMsg =
         rollbackErr !== null
           ? rollbackErr instanceof Error
             ? rollbackErr.message
             : String(rollbackErr)
-          : "writer connection remains inside an open transaction";
+          : after === "open_tx"
+            ? "writer connection remains inside an open transaction"
+            : "writer connection state is closed or indeterminate";
       const combined = new Error(
         `WalEngine outer ROLLBACK failed (${rbMsg}); original error: ${primaryMsg}`,
         { cause: { primary: primaryErr, rollback: rollbackErr } },
@@ -571,7 +584,7 @@ export class WalEngine {
             "WalEngine.enqueueWrite callback must be synchronous (returned a Promise/thenable)",
           );
         }
-        if (!this.#writer.isOpen || !this.#writer.isTransaction) {
+        if (this.#inspectTxState() !== "open_tx") {
           throw new Error(
             "Write callback unexpectedly closed the active batch transaction",
           );
@@ -591,7 +604,7 @@ export class WalEngine {
         outcomes[i] = { ok: false, error: opErr };
         failedCount += 1;
 
-        if (this.#writer.isOpen && this.#writer.isTransaction) {
+        if (this.#inspectTxState() === "open_tx") {
           try {
             this.#writer.exec(`ROLLBACK TO ${sp};`);
             this.#writer.exec(`RELEASE ${sp};`);
@@ -632,7 +645,17 @@ export class WalEngine {
       return;
     }
 
+    const notices = batchNotices ?? EMPTY_NOTICES;
+    const activeSubscribers = this.#selectCommitSubscribers(notices);
+    const needsLedgerSeq = activeSubscribers !== null && activeSubscribers.some((sub) => {
+      try { return !sub.needsLedgerSeq || sub.needsLedgerSeq(); } catch { return true; }
+    });
+    let commitMaxSeq = 0;
+
     try {
+      if (needsLedgerSeq) {
+        commitMaxSeq = this.#readCommitMaxSeqInTx();
+      }
       this.#writer.exec("COMMIT;");
     } catch (commitErr) {
       if (isSqliteBusyError(commitErr)) {
@@ -654,7 +677,7 @@ export class WalEngine {
       this.#maxObservedBatchSize = succeededCount;
     }
 
-    this.#notifyCommitListeners(batchNotices ?? EMPTY_NOTICES);
+    this.#notifyCommitListeners(activeSubscribers, commitMaxSeq, notices);
 
     for (let i = 0; i < batch.length; i++) {
       const outcome = outcomes[i]!;
@@ -666,7 +689,16 @@ export class WalEngine {
     }
   }
 
-  #readCommitMaxSeq(): number {
+  #selectCommitSubscribers(notices: readonly unknown[]): CommitSubscriber[] | null {
+    if (this.#commitListeners.size === 0) return null;
+    let active: CommitSubscriber[] | null = null;
+    for (const sub of this.#commitListeners) {
+      try { if (!sub.shouldNotify || sub.shouldNotify(notices)) (active ??= []).push(sub); } catch { /* isolate */ }
+    }
+    return active;
+  }
+
+  #readCommitMaxSeqInTx(): number {
     try {
       if (this.#commitSeqStmt === null) {
         this.#commitSeqStmt = this.#writer.prepare(
@@ -674,24 +706,22 @@ export class WalEngine {
         );
       }
       const row = this.#commitSeqStmt.get() as { max_seq?: unknown } | undefined;
-      return Number(row?.max_seq ?? 0);
-    } catch {
+      const seq = Number(row?.max_seq ?? Number.NaN);
+      if (!Number.isSafeInteger(seq) || seq < 0) {
+        throw new Error(`Invalid ledger_events MAX(seq): ${String(row?.max_seq)}`);
+      }
+      return seq;
+    } catch (err) {
       this.#commitSeqStmt = null;
-      return -1;
+      throw err;
     }
   }
 
-  #notifyCommitListeners(notices: readonly unknown[]): void {
-    if (this.#commitListeners.size === 0) return;
-    let active: CommitSubscriber[] | null = null;
-    for (const sub of this.#commitListeners) {
-      try { if (!sub.shouldNotify || sub.shouldNotify(notices)) (active ??= []).push(sub); } catch { /* isolate */ }
-    }
-    if (!active) return;
-    let maxSeq: number | undefined;
-    for (const sub of active) {
+  #notifyCommitListeners(subscribers: CommitSubscriber[] | null, commitMaxSeq: number, notices: readonly unknown[]): void {
+    if (subscribers === null) return;
+    for (const sub of subscribers) {
       try {
-        const seq = !sub.needsLedgerSeq || sub.needsLedgerSeq() ? (maxSeq ??= this.#readCommitMaxSeq()) : 0;
+        const seq = !sub.needsLedgerSeq || sub.needsLedgerSeq() ? commitMaxSeq : 0;
         sub.listener(seq, notices);
       } catch { /* isolate subscriber errors */ }
     }

@@ -31,7 +31,7 @@ export { createTurnHandlers, type TurnBeginResult, type TurnSettleResult } from 
 export {
   RUNNABLE_GOAL_STATUSES, RUNNABLE_GOAL_STATUS_SQL,
   assertFreshLedger, assertGoalRunnable, assertLegalGoalTransition, assertNoCycleInTx,
-  closeActiveTaskTurnsInTx, isGoalRunnable, parseStoredWaitSpec, parseWaitSpec,
+  assertTaskLeaseCurrentInTx, closeActiveTaskTurnsInTx, isGoalRunnable, parseStoredWaitSpec, parseWaitSpec,
   reclaimExpiredTaskLease, recordTurnProgress, releaseTurnReservations,
   settleUnknownTurnReservations, supersedeTaskInTx,
   type CloseActiveTaskTurnsOptions, type CloseActiveTaskTurnsResult,

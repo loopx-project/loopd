@@ -112,11 +112,10 @@ export class LedgerWatchHub implements WatchHub {
 
   notifyCommit(maxSeq: number): void {
     if (this.#waiters.size === 0 || this.#aborted) return;
-    const seqUnknown = !Number.isFinite(maxSeq) || maxSeq < 0;
     for (const w of [...this.#waiters]) {
       if (w.settled) continue;
-      if (!seqUnknown && maxSeq <= w.lastCheckedSeq) continue;
-      if (!seqUnknown) w.lastCheckedSeq = maxSeq;
+      if (maxSeq <= w.lastCheckedSeq) continue;
+      w.lastCheckedSeq = maxSeq;
       try {
         const events = w.readFn();
         if (events.length > 0) this.#resolve(this.#waiters, w, { events, next_seq: events[events.length - 1]!.seq, timed_out: false });
@@ -162,7 +161,7 @@ export class LedgerWatchHub implements WatchHub {
         const readHead = w.getHeadSeq();
         headSeq = timedOut ? readHead : Math.max(readHead, fallbackHeadSeq);
       } catch (e) {
-        const wrapped = e instanceof LoopdError
+        const wrapped = e instanceof LoopdError && e.code === "UNAVAILABLE"
           ? e
           : new LoopdError("UNAVAILABLE", e instanceof Error ? e.message : String(e));
         this.#reject(this.#boardWaiters, w, wrapped);

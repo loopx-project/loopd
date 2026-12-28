@@ -466,33 +466,36 @@ test("v0.5 P3-03 & P2-06: verify latest uses monotonic rowid DESC; runaway separ
     })) as { turn: { progress_made: boolean } };
     assert.equal(sPage.turn.progress_made, true);
 
-    // P2-06 Part 2: Historical trigger cleared from active_stall when genuine progress follows!
+    // P2-06 Part 2 (S1-4): Explicit { state_changed: true } ALONE clears active_stall & resets repeat streaks while retaining historical triggered=true!
     await router.dispatch("turn.begin", { id: "t-recover", goal_id: "g1", agent_id: "w1" });
-    await router.dispatch("turn.record_event", { turn_id: "t-recover", kind: "step", progress_probe: { action_key: "retry_cmd" } });
-    await router.dispatch("turn.record_event", { turn_id: "t-recover", kind: "step", progress_probe: { action_key: "retry_cmd" } });
-    const trig = (await router.dispatch("turn.record_event", {
-      turn_id: "t-recover", kind: "step", progress_probe: { action_key: "retry_cmd" },
-    })) as { runaway_signal: RunawaySignal };
-    assert.equal(trig.runaway_signal.triggered, true);
-
-    // Now make real progress on a different step -> clears active_stall while keeping historical triggered=true!
+    for (let i = 0; i < 3; i++) {
+      await router.dispatch("turn.record_event", { turn_id: "t-recover", kind: "step", progress_probe: { action_key: "retry_cmd" } });
+    }
     const nextStep = (await router.dispatch("turn.record_event", {
-      turn_id: "t-recover", kind: "step", progress_probe: { action_key: "apply_patch", state_changed: true },
+      turn_id: "t-recover", kind: "step", progress_probe: { state_changed: true },
     })) as { runaway_signal: RunawaySignal };
     assert.equal(nextStep.runaway_signal.triggered, false);
-
     const rawState = wal.read((db) =>
       (db.prepare("SELECT runaway_state_json FROM turns WHERE id = 't-recover'").get() as { runaway_state_json: string }).runaway_state_json,
     );
     const parsed = parseRunawayState(rawState);
     assert.equal(parsed.triggered, true, "historical diagnostic alert should remain true");
-    assert.equal(parsed.active_stall, false, "active_stall should be cleared by real progress");
+    assert.equal(parsed.active_stall, false, "active_stall should be cleared by { state_changed: true } alone");
     assert.equal(isRunawayTriggered(rawState), false);
-
-    const sRec = (await router.dispatch("turn.settle", {
-      turn_id: "t-recover", effect_id: "eff-rec", status: "completed",
-    })) as { turn: { progress_made: boolean } };
+    const sRec = (await router.dispatch("turn.settle", { turn_id: "t-recover", effect_id: "eff-rec", status: "completed" })) as { turn: { progress_made: boolean } };
     assert.equal(sRec.turn.progress_made, true);
+
+    // S1-4: { state_changed: true } alone clears abab_action_cycle; { cursor: 2 } alone clears polling_repeat!
+    await router.dispatch("turn.begin", { id: "t-abab-rec", goal_id: "g1", agent_id: "w1" });
+    for (const k of ["a", "b", "a", "b"]) await router.dispatch("turn.record_event", { turn_id: "t-abab-rec", kind: "step", progress_probe: { action_key: k } });
+    assert.equal(((await router.dispatch("turn.record_event", { turn_id: "t-abab-rec", kind: "step", progress_probe: { state_changed: true } })) as { runaway_signal: RunawaySignal }).runaway_signal.triggered, false);
+
+    await router.dispatch("turn.begin", { id: "t-poll-rec", goal_id: "g1", agent_id: "w1" });
+    for (let i = 0; i < 4; i++) await router.dispatch("turn.record_event", { turn_id: "t-poll-rec", kind: "poll", progress_probe: { polling: true, cursor: 1 } });
+    const pollAdv = (await router.dispatch("turn.record_event", { turn_id: "t-poll-rec", kind: "poll", progress_probe: { cursor: 2 } })) as { runaway_signal: RunawaySignal };
+    assert.equal(pollAdv.runaway_signal.triggered, false);
+    const sPoll = (await router.dispatch("turn.settle", { turn_id: "t-poll-rec", effect_id: "eff-poll-rec", status: "completed" })) as { turn: { progress_made: boolean } };
+    assert.equal(sPoll.turn.progress_made, true);
   } finally {
     await wal.close();
   }
@@ -501,54 +504,108 @@ test("v0.5 P3-03 & P2-06: verify latest uses monotonic rowid DESC; runaway separ
 test("v0.5 Storage, UDS & Watch hardening: allowHalfOpen, async write guard, outer rollback poison, user_version, --sync full, watch errors, sweep stats", async () => {
   const dir = makeTempDir();
   try {
-    // 1. Schema PRAGMA user_version tracking, atomic rollback on mid-migration failure, and forward-version refusal
-    const dbRollback = new DatabaseSync(path.join(dir, "mig_fail.sqlite"));
-    // Seed a legacy goals table + incompatible auth_leases table missing (status, expires_at_ms) so V4 index fails AFTER earlier DDL!
-    dbRollback.exec("CREATE TABLE goals (id TEXT PRIMARY KEY, title TEXT NOT NULL, spec_json TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'draft', version INTEGER NOT NULL DEFAULT 1, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL);");
-    dbRollback.exec("CREATE TABLE auth_leases (principal TEXT PRIMARY KEY);");
-    assert.throws(() => migrateSchema(dbRollback), /no such (table|column)/i);
-    // Entire migration MUST have rolled back: budget_reservations/board_members not created, goals not altered, user_version still 0!
-    assert.equal(dbRollback.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'budget_reservations'").get(), undefined);
-    assert.equal(dbRollback.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'board_members'").get(), undefined);
-    const goalColsAfterFail = (dbRollback.prepare("PRAGMA table_info(goals)").all() as Array<{ name: string }>).map((r) => r.name);
-    assert.equal(goalColsAfterFail.includes("wait_spec_json"), false);
+    // 1. S1-1: Authentic v4 DB (15 tables, user_version=0, missing v5 columns) rolls back atomically on late index failure;
+    //    view-only, colliding-table foreign DBs, and v4-shaped DB with user_version=5 are all refused!
+    const buildV4Db = (filePath: string): DatabaseSync => {
+      const d = new DatabaseSync(filePath);
+      d.exec(`
+        CREATE TABLE goals (id TEXT PRIMARY KEY, title TEXT NOT NULL, spec_json TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'draft', version INTEGER NOT NULL DEFAULT 1, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, wait_spec_json TEXT, max_no_progress_turns INTEGER NOT NULL DEFAULT 0, no_progress_streak INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE tasks (id TEXT PRIMARY KEY, goal_id TEXT NOT NULL, title TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}', status TEXT NOT NULL DEFAULT 'pending', owner TEXT, lease_fencing_token INTEGER, superseded_by TEXT, version INTEGER NOT NULL DEFAULT 1, created_at_ms INTEGER NOT NULL, updated_at_ms INTEGER NOT NULL, wait_spec_json TEXT, attempt_count INTEGER NOT NULL DEFAULT 0, max_attempts INTEGER NOT NULL DEFAULT 3, not_before_ms INTEGER NOT NULL DEFAULT 0, last_failure_class TEXT, role TEXT NOT NULL DEFAULT '', tags_json TEXT NOT NULL DEFAULT '[]');
+        CREATE TABLE task_deps (task_id TEXT NOT NULL, depends_on_id TEXT NOT NULL, PRIMARY KEY (task_id, depends_on_id));
+        CREATE TABLE leases (resource_key TEXT PRIMARY KEY, owner TEXT, fencing_token INTEGER NOT NULL DEFAULT 0, expires_at_ms INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL);
+        CREATE TABLE turns (id TEXT PRIMARY KEY, goal_id TEXT NOT NULL, task_id TEXT, agent_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'running', effect_id TEXT UNIQUE, result_json TEXT, started_at_ms INTEGER NOT NULL, settled_at_ms INTEGER, failure_class TEXT, progress_made INTEGER NOT NULL DEFAULT 1, runaway_state_json TEXT);
+        CREATE TABLE ledger_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, goal_id TEXT NOT NULL, turn_id TEXT, kind TEXT NOT NULL, payload_json TEXT NOT NULL DEFAULT '{}', digest TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+        CREATE TABLE budgets (goal_id TEXT PRIMARY KEY, limit_units INTEGER NOT NULL, spent_units INTEGER NOT NULL DEFAULT 0, reserved_units INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL);
+        CREATE TABLE budget_entries (effect_id TEXT PRIMARY KEY, goal_id TEXT NOT NULL, turn_id TEXT, todo_id TEXT, replan_id TEXT, effect_ref TEXT, units INTEGER NOT NULL, kind TEXT NOT NULL, request_digest TEXT NOT NULL, voided INTEGER NOT NULL DEFAULT 0, created_at_ms INTEGER NOT NULL);
+        CREATE TABLE budget_reservations (effect_id TEXT PRIMARY KEY, goal_id TEXT NOT NULL, turn_id TEXT, units INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'active', request_digest TEXT NOT NULL, created_at_ms INTEGER NOT NULL, resolved_at_ms INTEGER);
+        CREATE TABLE verifier_gates (id TEXT PRIMARY KEY, goal_id TEXT NOT NULL, name TEXT NOT NULL, required INTEGER NOT NULL DEFAULT 1, spec_json TEXT NOT NULL DEFAULT '{}', created_at_ms INTEGER NOT NULL, kind TEXT NOT NULL DEFAULT 'automated', task_id TEXT, require_independent_reviewer INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE verifier_results (id TEXT PRIMARY KEY, gate_id TEXT NOT NULL, goal_id TEXT NOT NULL, turn_id TEXT, passed INTEGER NOT NULL, evidence_json TEXT NOT NULL DEFAULT '{}', created_at_ms INTEGER NOT NULL, decision TEXT, actor TEXT, note TEXT, effect_id TEXT, subject_sha TEXT, artifact_refs_json TEXT NOT NULL DEFAULT '[]');
+        CREATE TABLE idempotency_receipts (effect_id TEXT PRIMARY KEY, request_digest TEXT NOT NULL, response_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
+        CREATE TABLE board_members (goal_id TEXT NOT NULL, agent_id TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'worker', state TEXT NOT NULL DEFAULT 'working', channels_json TEXT NOT NULL DEFAULT '["main"]', parked_since_seq INTEGER, mentions_only INTEGER NOT NULL DEFAULT 1, last_read_seq INTEGER NOT NULL DEFAULT 0, last_post_seq INTEGER NOT NULL DEFAULT 0, updated_at_ms INTEGER NOT NULL, PRIMARY KEY (goal_id, agent_id));
+        CREATE TABLE board_messages (seq INTEGER PRIMARY KEY AUTOINCREMENT, goal_id TEXT NOT NULL, channel TEXT NOT NULL DEFAULT 'main', sender TEXT NOT NULL, mentions_json TEXT NOT NULL DEFAULT '[]', kind TEXT NOT NULL DEFAULT 'update', refs_json TEXT NOT NULL DEFAULT '[]', artifacts_json TEXT NOT NULL DEFAULT '[]', visibility TEXT NOT NULL DEFAULT 'public', body TEXT NOT NULL, effect_id TEXT, created_at_ms INTEGER NOT NULL);
+        CREATE TABLE auth_leases (principal TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'active', scopes_json TEXT NOT NULL DEFAULT '[]', lease_token_sha256 TEXT, expires_at_ms INTEGER, updated_at_ms INTEGER NOT NULL);
+      `);
+      return d;
+    };
+    const dbRollback = buildV4Db(path.join(dir, "mig_fail.sqlite"));
+    dbRollback.exec(`
+      INSERT INTO goals (id, title, status, created_at_ms, updated_at_ms) VALUES ('g1', 'G', 'active', 1, 1);
+      INSERT INTO tasks (id, goal_id, title, status, owner, attempt_count, max_attempts, created_at_ms, updated_at_ms) VALUES ('t1', 'g1', 'T', 'pending', 'w1', 3, 3, 1, 1);
+      INSERT INTO turns (id, goal_id, task_id, agent_id, status, started_at_ms) VALUES ('turn1', 'g1', 't1', 'w1', 'active', 1);
+      INSERT INTO verifier_gates (id, goal_id, name, created_at_ms) VALUES ('gt1', 'g1', 'CI', 1);
+      INSERT INTO verifier_results (id, gate_id, goal_id, passed, created_at_ms, effect_id) VALUES ('r1', 'gt1', 'g1', 1, 1, 'dup-eff'), ('r2', 'gt1', 'g1', 1, 2, 'dup-eff');
+    `);
+    assert.throws(() => migrateSchema(dbRollback), /UNIQUE constraint failed/i);
+    // Late unique index failure MUST roll back ALL earlier ALTERs & UPDATEs!
+    assert.equal((dbRollback.prepare("PRAGMA table_info(tasks)").all() as Array<{ name: string }>).some((c) => c.name === "last_owner"), false);
+    assert.equal((dbRollback.prepare("SELECT status FROM turns WHERE id = 'turn1'").get() as { status: string }).status, "active");
+    assert.equal((dbRollback.prepare("SELECT status FROM tasks WHERE id = 't1'").get() as { status: string }).status, "pending");
     assert.equal((dbRollback.prepare("PRAGMA user_version;").get() as { user_version: number }).user_version, 0);
     dbRollback.close();
 
+    // v4-shaped DB falsely claiming user_version=5 MUST be refused!
+    const dbBadV5 = buildV4Db(path.join(dir, "bad_v5.sqlite"));
+    dbBadV5.exec(`PRAGMA user_version = ${SCHEMA_VERSION};`);
+    assert.throws(() => initSchema(dbBadV5), /Inconsistent database schema.*missing column/i);
+    dbBadV5.close();
+
+    // View-only DB & colliding-table foreign DB & empty DB with user_version>0 MUST be refused!
+    const dbView = new DatabaseSync(path.join(dir, "view_only.sqlite"));
+    dbView.exec("CREATE VIEW v_only AS SELECT 1 AS x;");
+    assert.throws(() => initSchema(dbView), /unrecognized non-empty database/i);
+    dbView.close();
+    const dbCollide = new DatabaseSync(path.join(dir, "collide.sqlite"));
+    dbCollide.exec("CREATE TABLE goals (id TEXT PRIMARY KEY); CREATE TABLE extra_app (k TEXT);");
+    assert.throws(() => initSchema(dbCollide), /unrecognized non-empty database/i);
+    dbCollide.close();
+    const dbEmptyUv = new DatabaseSync(path.join(dir, "empty_uv.sqlite"));
+    dbEmptyUv.exec("PRAGMA user_version = 1;");
+    assert.throws(() => initSchema(dbEmptyUv), /Inconsistent database schema.*empty database/i);
+    dbEmptyUv.close();
+
     const dbMig = new DatabaseSync(path.join(dir, "mig.sqlite"));
     initSchema(dbMig);
-    const uv = dbMig.prepare("PRAGMA user_version;").get() as { user_version: number };
-    assert.equal(uv.user_version, SCHEMA_VERSION);
+    assert.equal((dbMig.prepare("PRAGMA user_version;").get() as { user_version: number }).user_version, SCHEMA_VERSION);
     dbMig.exec(`PRAGMA user_version = ${SCHEMA_VERSION + 1};`);
     assert.throws(() => initSchema(dbMig), /Unsupported database schema user_version/);
     assert.throws(() => migrateSchema(dbMig), /Unsupported database schema user_version/);
     dbMig.close();
 
-    // 2. WalEngine --sync full sets PRAGMA synchronous = FULL (2), rejects invalid sync mode
+    // 2. WalEngine --sync full sets exact PRAGMA synchronous = 2 on writer (default = 1), rejects invalid/empty env, CLI overrides invalid env
     const fullWal = new WalEngine(path.join(dir, "full.sqlite"), { synchronous: "full", flushDelayMs: 0 });
+    const normWal = new WalEngine(path.join(dir, "norm.sqlite"), { flushDelayMs: 0 });
     try {
       assert.equal(fullWal.stats().synchronous, "FULL");
-      const rawSync = fullWal.read((db) => db.prepare("PRAGMA synchronous;").get() as { synchronous: number });
-      assert.equal(typeof rawSync.synchronous, "number");
+      assert.equal((await fullWal.enqueueWrite((db) => db.prepare("PRAGMA synchronous;").get() as { synchronous: number })).synchronous, 2);
+      assert.equal(normWal.stats().synchronous, "NORMAL");
+      assert.equal((await normWal.enqueueWrite((db) => db.prepare("PRAGMA synchronous;").get() as { synchronous: number })).synchronous, 1);
     } finally {
       await fullWal.close();
+      await normWal.close();
     }
     assert.throws(() => new WalEngine(":memory:", { synchronous: "off" as "normal" }), /Invalid WalEngine synchronous mode/);
-    assert.equal(parseDaemonArgs(["--sync", "full"], {}).syncMode, "full");
+    assert.equal(parseDaemonArgs(["--sync", "full"], { LOOPD_SYNC: "bogus" }).syncMode, "full");
+    assert.equal(parseDaemonArgs(["--auth-mode", "trusted_local"], { LOOPD_AUTH_MODE: "bogus" }).authMode, "trusted_local");
+    assert.throws(() => parseDaemonArgs([], { LOOPD_SYNC: "" }), /must be 'normal' or 'full'/);
+    assert.throws(() => parseDaemonArgs([], { LOOPD_FLUSH_MS: "" }), /LOOPD_FLUSH_MS/);
     assert.equal(parseDaemonArgs([], { LOOPD_SYNC: "full" }).syncMode, "full");
     assert.equal(parseDaemonArgs([], {}).syncMode, "normal");
     assert.throws(() => parseDaemonArgs(["--sync", "off"], {}), /must be 'normal' or 'full'/);
     assert.ok(daemonUsage().includes("--sync"));
 
-    // 3. WalEngine runtime guard rejects async/thenable write callbacks & rolls back SAVEPOINT cleanly without harming siblings
+    // 3. WalEngine runtime guard rejects async AND custom foreign thenable write callbacks & rolls back SAVEPOINT cleanly
     const guardWal = new WalEngine(path.join(dir, "guard.sqlite"), { flushDelayMs: 5, maxBatchSize: 16 });
     try {
-      const [badRes, goodRes] = await Promise.allSettled([
+      const [badRes, thenRes, goodRes] = await Promise.allSettled([
         guardWal.enqueueWrite((async (db: DatabaseSync) => {
           db.prepare("INSERT INTO goals (id, title, status, created_at_ms, updated_at_ms) VALUES ('g-async', 'Should rollback', 'active', 1, 1)").run();
           await Promise.resolve();
           return "never";
         }) as unknown as (db: DatabaseSync) => string),
+        guardWal.enqueueWrite(((db: DatabaseSync) => {
+          db.prepare("INSERT INTO goals (id, title, status, created_at_ms, updated_at_ms) VALUES ('g-then', 'Should rollback', 'active', 1, 1)").run();
+          return { then(res: (v: number) => void) { res(1); } };
+        }) as unknown as (db: DatabaseSync) => number),
         guardWal.enqueueWrite((db) => {
           db.prepare("INSERT INTO goals (id, title, status, created_at_ms, updated_at_ms) VALUES ('g-sync', 'Should commit', 'active', 1, 1)").run();
           return "ok";
@@ -556,52 +613,78 @@ test("v0.5 Storage, UDS & Watch hardening: allowHalfOpen, async write guard, out
       ]);
       assert.equal(badRes.status, "rejected");
       assert.match(String(badRes.reason), /must be synchronous/);
+      assert.equal(thenRes.status, "rejected");
+      assert.match(String(thenRes.reason), /must be synchronous/);
       assert.equal(goodRes.status, "fulfilled");
       assert.equal(goodRes.value, "ok");
 
-      // Confirm g-async was rolled back while g-sync committed!
-      assert.equal(guardWal.read((db) => db.prepare("SELECT id FROM goals WHERE id = 'g-async'").get()), undefined);
+      assert.equal(guardWal.read((db) => db.prepare("SELECT id FROM goals WHERE id IN ('g-async', 'g-then')").all()).length, 0);
       assert.ok(guardWal.read((db) => db.prepare("SELECT id FROM goals WHERE id = 'g-sync'").get()));
 
       // ReadPool cleans up leaked read transaction on owned read-only handle
-      assert.throws(() => {
-        guardWal.read((db) => {
-          db.exec("BEGIN;");
-          throw new Error("read-boom");
-        });
-      }, /read-boom/);
-      // Subsequent reads succeed cleanly with no lingering transaction
+      assert.throws(() => { guardWal.read((db) => { db.exec("BEGIN;"); throw new Error("read-boom"); }); }, /read-boom/);
       assert.equal(guardWal.read((db) => db.isTransaction), false);
+
+      // S1-3: Outer ROLLBACK throwing after SQLite already closed tx propagates original error WITHOUT poisoning writer!
+      await assert.rejects(
+        () => guardWal.enqueueWrite((db) => {
+          const origExec = db.exec.bind(db);
+          (db as unknown as { exec: (sql: string) => void }).exec = (sql: string) => {
+            if (sql === "COMMIT;") throw new Error("commit-boom");
+            if (sql === "ROLLBACK;") {
+              origExec("ROLLBACK;");
+              (db as unknown as { exec: (sql: string) => void }).exec = origExec;
+              throw new Error("cannot rollback - no transaction is active");
+            }
+            origExec(sql);
+          };
+          return "ok";
+        }),
+        /commit-boom/,
+      );
+      assert.equal(guardWal.isPoisoned, false, "Writer must NOT be poisoned when SQLite already ended tx cleanly");
+      assert.equal(await guardWal.enqueueWrite(() => "still-healthy"), "still-healthy");
     } finally {
       await guardWal.close();
     }
 
-    // 3b. WalEngine poisons broken writer instead of reusing it after corrupted/closed outer transaction
+    // 3b. WalEngine poisons broken writer when connection closed OR ROLLBACK fails leaving tx open
     const poisonWal = new WalEngine(path.join(dir, "poison.sqlite"), { flushDelayMs: 0 });
+    const stuckWal = new WalEngine(path.join(dir, "stuck.sqlite"), { flushDelayMs: 0 });
     try {
-      await assert.rejects(
-        () => poisonWal.enqueueWrite((db) => {
-          db.close();
-          return "closed-mid-tx";
-        }),
-      );
+      await assert.rejects(() => poisonWal.enqueueWrite((db) => { db.close(); return "closed-mid-tx"; }));
       assert.equal(poisonWal.isPoisoned, true);
       await assert.rejects(() => poisonWal.enqueueWrite(() => 1));
+
+      await assert.rejects(() => stuckWal.enqueueWrite((db) => {
+        const origExec = db.exec.bind(db);
+        (db as unknown as { exec: (sql: string) => void }).exec = (sql: string) => {
+          if (sql === "COMMIT;") throw new Error("commit-stuck");
+          if (sql === "ROLLBACK;") throw new Error("rollback-failed-still-open");
+          origExec(sql);
+        };
+        return "ok";
+      }), /poisoned/i);
+      assert.equal(stuckWal.isPoisoned, true);
+      await assert.rejects(() => stuckWal.enqueueWrite(() => 1));
     } finally {
       await poisonWal.close();
+      await stuckWal.close();
     }
 
-    // 4. WalEngine ledger MAX(seq) read error returns unknown (-1) rather than batch count; WatchHub re-reads and wakes!
+    // 4. S1-2: Authoritative MAX(seq) failure rolls back batch & rejects (ZERO -1 sentinel or batch-count fallback!)
     const noLedgerWal = new WalEngine(":memory:", { initSchema: false, flushDelayMs: 0 });
     try {
+      await noLedgerWal.enqueueWrite((db) => { db.exec("CREATE TABLE kv (k TEXT PRIMARY KEY);"); });
       const seenSeqs: number[] = [];
       noLedgerWal.subscribeCommit((maxSeq) => { seenSeqs.push(maxSeq); });
-      await noLedgerWal.enqueueWrite((db) => {
-        db.exec("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY);");
-        db.prepare("INSERT INTO kv (k) VALUES ('a')").run();
-      });
-      // ledger_events table absent -> MAX(seq) query fails -> MUST emit -1 (unknown), NEVER batchesCommitted (1)!
-      assert.deepEqual(seenSeqs, [-1]);
+      await assert.rejects(
+        () => noLedgerWal.enqueueWrite((db) => { db.prepare("INSERT INTO kv (k) VALUES ('a')").run(); }),
+        /no such table: ledger_events/i,
+      );
+      assert.deepEqual(seenSeqs, []);
+      assert.equal(noLedgerWal.read((db) => db.prepare("SELECT COUNT(*) AS n FROM kv").get() as { n: number }).n, 0);
+      assert.equal(noLedgerWal.isPoisoned, false);
     } finally {
       await noLedgerWal.close();
     }
@@ -609,52 +692,38 @@ test("v0.5 Storage, UDS & Watch hardening: allowHalfOpen, async write guard, out
     const watchWal = new WalEngine(":memory:", { flushDelayMs: 0 });
     try {
       const hub = new LedgerWatchHub();
-      let events: Array<{ seq: number; goal_id: string; turn_id: string | null; kind: string; payload: Record<string, unknown>; digest: string; created_at_ms: number }> = [];
-      const w = hub.watch({ after_seq: 100, timeout_ms: 2_000, limit: 10 }, () => events);
-      events = [{ seq: 101, goal_id: "g1", turn_id: null, kind: "x", payload: {}, digest: "d", created_at_ms: 1 }];
-      // Unknown seq (-1) MUST trigger re-read instead of skipping because -1 <= 100!
-      hub.notifyCommit(-1);
-      const res = await w;
-      assert.equal(res.timed_out, false);
-      assert.equal(res.next_seq, 101);
-
-      // WatchHub board getHeadSeq throwing on immediate / zero-timeout / timer rejects cleanly via #reject
-      await assert.rejects(
-        () => hub.watchBoard(
+      // S1-5: WatchHub board getHeadSeq throwing raw Error OR non-UNAVAILABLE LoopdError normalizes to LoopdError("UNAVAILABLE")!
+      await expectErr(
+        hub.watchBoard(
           { goal_id: "g1", agent_id: "a1", channels: ["main"], after_seq: 0, mentions_only: true, timeout_ms: 0, limit: 10 },
-          () => [],
-          undefined,
-          undefined,
-          () => { throw new Error("head-boom-zero"); },
+          () => [], undefined, undefined, () => { throw new LoopdError("INTERNAL_ERROR", "head-internal"); },
         ),
-        /head-boom-zero/,
+        "UNAVAILABLE",
       );
-      await assert.rejects(
-        () => hub.watchBoard(
+      await expectErr(
+        hub.watchBoard(
           { goal_id: "g1", agent_id: "a1", channels: ["main"], after_seq: 0, mentions_only: true, timeout_ms: 15, limit: 10 },
-          () => [],
-          undefined,
-          undefined,
-          () => { throw new Error("head-boom-timer"); },
+          () => [], undefined, undefined, () => { throw new Error("head-boom-timer"); },
         ),
-        /head-boom-timer/,
+        "UNAVAILABLE",
       );
       assert.equal(hub.boardWaiterCount, 0);
 
-      // Router dispose() cleans up self-owned commit subscription
       const standalone = createPrimitivesRouter(watchWal);
       standalone.dispose?.();
-      standalone.dispose?.(); // idempotent
+      standalone.dispose?.();
     } finally {
       await watchWal.close();
     }
 
-    // 5. UdsServer allowHalfOpen: client sends request and immediately half-closes (socket.end()) BEFORE async reply completes!
+    // 5. UdsServer allowHalfOpen + S1-6 writable backpressure (large burst queued & drained on slow reader without frame loss!)
     const halfSock = path.join(dir, "half.sock");
+    const bigBlob = "x".repeat(64 * 1024);
     const server = new UdsServer({
       socketPath: halfSock,
-      dispatch: async (_method, params) => {
-        await new Promise((r) => setTimeout(r, 30));
+      dispatch: async (method, params) => {
+        if (method === "echo.big") return { idx: params["idx"], blob: bigBlob };
+        await new Promise((r) => setTimeout(r, 25));
         return { echoed: params["val"] };
       },
     });
@@ -664,52 +733,70 @@ test("v0.5 Storage, UDS & Watch hardening: allowHalfOpen, async write guard, out
         const sock = net.createConnection({ path: halfSock });
         const parser = new NdjsonLineParser();
         let got: Record<string, unknown> | null = null;
-        sock.once("connect", () => {
-          // Write request AND immediately send FIN (half-close write side) while awaiting response!
-          sock.end(encodeMessage({ id: "half-1", method: "echo.delayed", params: { val: "preserved" } }));
-        });
+        sock.once("connect", () => sock.end(encodeMessage({ id: "half-1", method: "echo.delayed", params: { val: "preserved" } })));
         sock.on("data", (chunk: Buffer) => {
-          for (const item of parser.push(chunk)) {
-            if (item.kind === "line") {
-              const resp = parseRpcResponse(item.line);
-              assert.equal(resp.ok, true);
-              if (resp.ok) got = resp.result as Record<string, unknown>;
-            }
-          }
+          for (const item of parser.push(chunk)) if (item.kind === "line") { const r = parseRpcResponse(item.line); assert.equal(r.ok, true); if (r.ok) got = r.result as Record<string, unknown>; }
         });
-        sock.on("end", () => {
-          for (const item of parser.flush()) {
-            if (item.kind === "line") {
-              const resp = parseRpcResponse(item.line);
-              if (resp.ok) got = resp.result as Record<string, unknown>;
-            }
-          }
-          if (got) resolve(got);
-          else reject(new Error("Received EOF without response on half-open UDS connection"));
-        });
+        sock.on("end", () => { if (got) resolve(got); else reject(new Error("EOF without response")); });
         sock.once("error", reject);
       });
       assert.deepEqual(reply, { echoed: "preserved" });
+
+      // S1-6 backpressure test: pause client reads, send 40 big (~64 KiB) responses + half-close, then resume and verify all 40!
+      const receivedIds = await new Promise<number[]>((resolve, reject) => {
+        const sock = net.createConnection({ path: halfSock });
+        const parser = new NdjsonLineParser();
+        const ids: number[] = [];
+        sock.once("connect", () => {
+          sock.pause();
+          let payload = "";
+          for (let i = 0; i < 40; i++) payload += encodeMessage({ id: `bp-${i}`, method: "echo.big", params: { idx: i } });
+          sock.end(payload);
+          setTimeout(() => sock.resume(), 50);
+        });
+        sock.on("data", (chunk: Buffer) => {
+          for (const item of parser.push(chunk)) if (item.kind === "line") {
+            const r = parseRpcResponse(item.line);
+            assert.equal(r.ok, true);
+            if (r.ok) ids.push(Number((r.result as Record<string, unknown>)["idx"]));
+          }
+        });
+        sock.on("end", () => resolve(ids));
+        sock.once("error", reject);
+      });
+      assert.equal(receivedIds.length, 40, `Expected all 40 backpressured frames, got ${receivedIds.length}`);
+      assert.deepEqual(receivedIds.sort((a, b) => a - b), Array.from({ length: 40 }, (_, i) => i));
     } finally {
       await server.close();
     }
 
-    // 6. Daemon stats expose sweep_errors, last_sweep_success_ms, and synchronous=FULL
+    // 6. Daemon stats expose sweep_errors (forced real failure + recovery advancing last_sweep_success_ms) & synchronous=FULL
     const dSock = path.join(dir, "daemon.sock");
     const dDb = path.join(dir, "daemon.sqlite");
     const daemon = await startDaemon({
       socketPath: dSock, dbPath: dDb, flushDelayMs: 1, maxBatchSize: 32, readPoolSize: 2,
-      sweepIntervalMs: 30, syncMode: "full", pidPath: `${dSock}.pid`, help: false,
+      sweepIntervalMs: 15, syncMode: "full", pidPath: `${dSock}.pid`, help: false,
     });
     try {
-      await new Promise((r) => setTimeout(r, 80));
-      const st = await callUdsRpc({ socketPath: dSock, method: "system.stats" });
-      assert.equal(st.ok, true);
-      if (st.ok) {
-        const res = st.result as Record<string, unknown>;
+      await daemon.wal.enqueueWrite((db) => { db.exec("ALTER TABLE leases RENAME TO leases_bak;"); });
+      await new Promise((r) => setTimeout(r, 50));
+      const errStats = await callUdsRpc({ socketPath: dSock, method: "system.stats" });
+      assert.equal(errStats.ok, true);
+      if (errStats.ok) {
+        const res = errStats.result as Record<string, unknown>;
+        assert.ok(Number(res["sweep_errors"]) >= 1, `Expected sweep_errors >= 1, got ${String(res["sweep_errors"])}`);
+        assert.equal(typeof res["last_sweep_error"], "string");
+      }
+      await daemon.wal.enqueueWrite((db) => { db.exec("ALTER TABLE leases_bak RENAME TO leases;"); });
+      await new Promise((r) => setTimeout(r, 50));
+      const okStats = await callUdsRpc({ socketPath: dSock, method: "system.stats" });
+      assert.equal(okStats.ok, true);
+      if (okStats.ok) {
+        const res = okStats.result as Record<string, unknown>;
         assert.equal(res["synchronous"], "FULL");
-        assert.equal(res["sweep_errors"], 0);
+        assert.ok(Number(res["sweep_errors"]) >= 1);
         assert.equal(typeof res["last_sweep_success_ms"], "number");
+        assert.equal(res["last_sweep_error"], null);
       }
     } finally {
       await daemon.close();
@@ -1103,10 +1190,14 @@ test("v0.5 Sec 5.2/5.8/5.9: conservative debit without double-count, worktree_pa
       })) as { turn: TurnRecord };
       assert.equal(settled.turn.worktree_path, "/abs/wt/run1");
 
-      const b = (await router.dispatch("budget.status", { goal_id: "g1" })) as { budget: { spent_units: number; reserved_units: number; remaining_units: number } };
-      assert.equal(b.budget.spent_units, 55); // 25 + 30 (not double-counted!)
-      assert.equal(b.budget.reserved_units, 0);
-      assert.equal(b.budget.remaining_units, 45);
+      // Unlinked prior spend + active reservation on outcome_unknown: credits prior spend without double-counting!
+      await router.dispatch("turn.begin", { id: "t-u2", goal_id: "g1", agent_id: "w1" });
+      await router.dispatch("budget.spend", { goal_id: "g1", turn_id: "t-u2", effect_id: "sp-unlinked", units: 15 });
+      await router.dispatch("budget.admit", { goal_id: "g1", turn_id: "t-u2", units: 25, reserve: true, effect_id: "r-after" });
+      await router.dispatch("turn.settle", { turn_id: "t-u2", effect_id: "s-u2", status: "outcome_unknown" });
+      const b2 = (await router.dispatch("budget.status", { goal_id: "g1" })) as { budget: { spent_units: number; reserved_units: number } };
+      assert.equal(b2.budget.spent_units, 55 + 25); // 15 unlinked + (25-15)=10 conservative charge = 25 total for t-u2!
+      assert.equal(b2.budget.reserved_units, 0);
     } finally {
       await wal.close();
     }
@@ -1162,5 +1253,125 @@ test("v0.5 Sec 5.2/5.8/5.9: conservative debit without double-count, worktree_pa
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("v0.5 Gate 1 S2-1..S2-7 regressions: retroactive delivery, pending exits, lease fencing, digests, exhausted fatal, strict untrimmed inputs & reset_attempts scope", async () => {
+  const { wal, router, advanceClock } = createWalEnv(200_000);
+  try {
+    // S2-1: Retroactive delivery activation on a completed legacy goal -> CONFLICT/GOAL_TERMINAL
+    await router.dispatch("goal.create", { id: "g-leg", title: "Legacy", status: "active" });
+    await router.dispatch("task.add", { id: "t-leg", goal_id: "g-leg", title: "Claimed legacy" });
+    await router.dispatch("task.claim", { id: "t-leg", owner: "w1" });
+    await router.dispatch("verify.register_gate", { id: "gt-leg", goal_id: "g-leg", name: "Auto" });
+    await router.dispatch("verify.record_result", { gate_id: "gt-leg", passed: true });
+    await router.dispatch("goal.transition", { id: "g-leg", to_status: "verifying" });
+    await router.dispatch("goal.transition", { id: "g-leg", to_status: "completed" });
+    const leafCand: CandidateManifest = { repo_id: "local/demo", base_sha: SHA_B, candidate_sha: SHA_A, artifact_digest: DIG_A, verifier_version: "v1" };
+    assert.equal((await expectErr(router.dispatch("verify.register_gate", { id: "gt-late", goal_id: "g-leg", name: "Late", spec: { delivery: { scope: "integration", repo_id: "local/demo", expected_base_sha: SHA_B } } }), "CONFLICT")).details?.["reason"], "GOAL_TERMINAL");
+    assert.equal((await expectErr(router.dispatch("task.complete", { id: "t-leg", owner: "w1", candidate: leafCand }), "CONFLICT")).details?.["reason"], "GOAL_TERMINAL");
+    assert.equal((await expectErr(router.dispatch("verify.record_result", { gate_id: "gt-leg", passed: true, candidate: leafCand }), "CONFLICT")).details?.["reason"], "GOAL_TERMINAL");
+
+    // S2-2: Non-claimed pending/waiting task cooperative exits close running turns & release reservations
+    await router.dispatch("goal.create", { id: "g2", title: "S2", status: "active" });
+    await router.dispatch("budget.configure", { goal_id: "g2", limit_units: 200 });
+    for (const [tid, mode] of [["tp-wait", "wait"], ["tp-fail", "fail"], ["tp-hum", "hum"], ["tp-rq", "requeue"]] as const) {
+      await router.dispatch("task.add", { id: tid, goal_id: "g2", title: tid });
+      if (mode === "requeue") await router.dispatch("task.wait", { id: tid, status: "waiting_human" });
+      await router.dispatch("turn.begin", { id: `turn-${tid}`, goal_id: "g2", task_id: tid, agent_id: "w1" });
+      await router.dispatch("budget.admit", { goal_id: "g2", turn_id: `turn-${tid}`, units: 20, reserve: true, effect_id: `res-${tid}` });
+      if (mode === "wait") await router.dispatch("task.wait", { id: tid, status: "waiting_human" });
+      else if (mode === "fail") await router.dispatch("task.fail", { id: tid, failure_class: "fatal" });
+      else if (mode === "requeue") await router.dispatch("task.requeue", { id: tid });
+      else {
+        await router.dispatch("verify.register_gate", { id: "gh-p", goal_id: "g2", name: "H", kind: "human", task_id: tid });
+        await router.dispatch("verify.decide_human", { gate_id: "gh-p", decision: "reject", actor: "admin-1", effect_id: "eff-hp" });
+      }
+      const st = wal.read((db) => db.prepare("SELECT status, settled_at_ms FROM turns WHERE id = ?").get(`turn-${tid}`) as { status: string; settled_at_ms: number | null });
+      assert.equal(st.status, "failed");
+      assert.ok(st.settled_at_ms !== null);
+    }
+    assert.equal(((await router.dispatch("budget.status", { goal_id: "g2" })) as { budget: { reserved_units: number } }).budget.reserved_units, 0);
+
+    // S2-3: Non-canonical lease_resource_key rejected across all task lease ops
+    await router.dispatch("task.add", { id: "t-rk", goal_id: "g2", title: "RK" });
+    for (const [m, p] of [
+      ["task.claim", { id: "t-rk", owner: "w1", lease_resource_key: "task:other" }],
+      ["task.complete", { id: "t-rk", owner: "w1", lease_resource_key: "task:other" }],
+      ["task.fail", { id: "t-rk", owner: "w1", lease_resource_key: "task:other" }],
+      ["task.wait", { id: "t-rk", status: "waiting_human", lease_resource_key: "task:other" }],
+      ["task.requeue", { id: "t-rk", lease_resource_key: "task:other" }],
+      ["task.supersede", { id: "t-rk", title: "X", lease_resource_key: "task:other" }],
+    ] as const) {
+      await expectErr(router.dispatch(m, p), "INVALID_ARGUMENT");
+    }
+
+    // S2-4 & S2-5: Expired unswept task lease rejected on turn.begin & budget.admit (even without fencing_token);
+    //              budget.admit rejects legacy 'active' turn status; digests include verify id & fencing_token!
+    await router.dispatch("task.add", { id: "t-fence", goal_id: "g2", title: "Fenced", max_attempts: 1 });
+    await router.dispatch("lease.acquire", { resource_key: "task:t-fence", owner: "w1", ttl_ms: 1_000 });
+    await router.dispatch("task.claim", { id: "t-fence", owner: "w1", fencing_token: 1 });
+    await router.dispatch("turn.begin", { id: "turn-f1", goal_id: "g2", task_id: "t-fence", agent_id: "w1", fencing_token: 1, effect_id: "eff-tb-f" });
+    assert.equal((await expectErr(router.dispatch("turn.begin", { id: "turn-f1", goal_id: "g2", task_id: "t-fence", agent_id: "w1", fencing_token: 2, effect_id: "eff-tb-f" }), "CONFLICT")).details?.["reason"], "EFFECT_ID_REUSED");
+    await router.dispatch("budget.admit", { goal_id: "g2", turn_id: "turn-f1", units: 10, reserve: true, fencing_token: 1, effect_id: "eff-ba-f" });
+    assert.equal((await expectErr(router.dispatch("budget.admit", { goal_id: "g2", turn_id: "turn-f1", units: 10, reserve: true, fencing_token: 2, effect_id: "eff-ba-f" }), "CONFLICT")).details?.["reason"], "EFFECT_ID_REUSED");
+    // Stale if_ledger_seq with identical fencing_token still replays!
+    assert.equal(((await router.dispatch("budget.admit", { goal_id: "g2", turn_id: "turn-f1", units: 10, reserve: true, fencing_token: 1, effect_id: "eff-ba-f", if_ledger_seq: 0 })) as { replayed: boolean }).replayed, true);
+
+    advanceClock(2_000); // Lease expired, NOT swept!
+    assert.equal((await expectErr(router.dispatch("turn.begin", { id: "turn-f2", goal_id: "g2", task_id: "t-fence", agent_id: "w1" }), "LEASE_EXPIRED")).details?.["reason"], "LEASE_NOT_CURRENT");
+    assert.equal((await expectErr(router.dispatch("budget.admit", { goal_id: "g2", turn_id: "turn-f1", units: 5, reserve: true, effect_id: "eff-ba-exp" }), "LEASE_EXPIRED")).details?.["reason"], "LEASE_NOT_CURRENT");
+
+    // Legacy 'active' turn status rejected by budget.admit
+    await wal.enqueueWrite((db) => { db.prepare("INSERT INTO turns (id, goal_id, agent_id, status, started_at_ms) VALUES ('turn-act', 'g2', 'w1', 'active', 1)").run(); });
+    assert.equal((await expectErr(router.dispatch("budget.admit", { goal_id: "g2", turn_id: "turn-act", units: 5, reserve: true, effect_id: "eff-ba-act" }), "CONFLICT")).details?.["reason"], "TURN_NOT_RUNNING");
+
+    // S2-5: verify.record_result same effect_id + different caller id -> CONFLICT/EFFECT_ID_REUSED
+    await router.dispatch("verify.register_gate", { id: "gt-id", goal_id: "g2", name: "ID" });
+    await router.dispatch("verify.record_result", { id: "vr-1", gate_id: "gt-id", passed: true, effect_id: "eff-vr-id" });
+    assert.equal((await expectErr(router.dispatch("verify.record_result", { id: "vr-2", gate_id: "gt-id", passed: true, effect_id: "eff-vr-id" }), "CONFLICT")).details?.["reason"], "EFFECT_ID_REUSED");
+
+    // S2-6: Exhausted fatal task.requeue returns CONFLICT/ATTEMPTS_EXHAUSTED before fatal check
+    await router.dispatch("task.add", { id: "t-exfat", goal_id: "g2", title: "Exhausted fatal", max_attempts: 1 });
+    await router.dispatch("task.claim", { id: "t-exfat", owner: "w1" });
+    await router.dispatch("task.fail", { id: "t-exfat", owner: "w1", failure_class: "fatal" });
+    assert.equal((await expectErr(router.dispatch("task.requeue", { id: "t-exfat" }), "CONFLICT")).details?.["reason"], "ATTEMPTS_EXHAUSTED");
+  } finally {
+    await wal.close();
+  }
+
+  // S2-7 & worker reset_attempts=true under enforce mode
+  const eWal = new WalEngine(":memory:", { flushDelayMs: 0 });
+  const eRouter = createPrimitivesRouter(eWal, () => 300_000, { authMode: "enforce", adminTokenSha256: sha256Hex(ADMIN_TOKEN) });
+  try {
+    const w = (await eRouter.dispatch("auth.lease", { principal: "worker-1", scopes: ["worker"] }, ADMIN_TOKEN)) as AuthLeaseResult;
+    const rev = (await eRouter.dispatch("auth.lease", { principal: "reviewer-1", scopes: ["reviewer"] }, ADMIN_TOKEN)) as AuthLeaseResult;
+    const integ = (await eRouter.dispatch("auth.lease", { principal: "integrator-1", scopes: ["integrator"] }, ADMIN_TOKEN)) as AuthLeaseResult;
+    await eRouter.dispatch("goal.create", { id: "ge", title: "E", status: "active" }, integ.lease_token);
+    await eRouter.dispatch("task.add", { id: "te1", goal_id: "ge", title: "T1", max_attempts: 1 }, integ.lease_token);
+    // Flat repo_id alias rejected
+    await expectErr(eRouter.dispatch("verify.register_gate", { id: "g-bad", goal_id: "ge", name: "Bad", repo_id: "local/demo" }, integ.lease_token), "INVALID_ARGUMENT");
+    await eRouter.dispatch("verify.register_gate", {
+      id: "g-t1", goal_id: "ge", task_id: "te1", name: "T1", required: true,
+      spec: { delivery: { scope: "task", repo_id: "local/demo", expected_base_sha: SHA_B, verifier_version: "v1" } },
+    }, integ.lease_token);
+    await eRouter.dispatch("verify.register_gate", { id: "g-hum", goal_id: "ge", name: "Hum", kind: "human" }, integ.lease_token);
+    const l = (await eRouter.dispatch("lease.acquire", { resource_key: "task:te1", ttl_ms: 10_000 }, w.lease_token)) as { lease: { fencing_token: number } };
+    await eRouter.dispatch("task.claim", { id: "te1", fencing_token: l.lease.fencing_token }, w.lease_token);
+    // Worker cannot call task.requeue({ reset_attempts: true }) -> PERMISSION_DENIED/SCOPE_REQUIRED
+    assert.equal((await expectErr(eRouter.dispatch("task.requeue", { id: "te1", reset_attempts: true, fencing_token: l.lease.fencing_token }, w.lease_token), "PERMISSION_DENIED")).details?.["reason"], "SCOPE_REQUIRED");
+    const c1: CandidateManifest = { repo_id: "local/demo", base_sha: SHA_B, candidate_sha: SHA_A, artifact_digest: DIG_A, verifier_version: "v1" };
+    await eRouter.dispatch("task.complete", { id: "te1", fencing_token: l.lease.fencing_token, candidate: c1 }, w.lease_token);
+    // Untrimmed subject_sha / expected_base_sha / expected_subject_sha / enforced actor all rejected!
+    assert.equal((await expectErr(eRouter.dispatch("verify.record_result", { gate_id: "g-t1", passed: true, subject_sha: ` ${SHA_A} `, candidate: c1, artifact_refs: [`artifact://sha256/${DIG_A}`] }, rev.lease_token), "GATE_FAILED")).details?.["reason"], "SUBJECT_MISMATCH");
+    assert.equal((await expectErr(eRouter.dispatch("verify.record_result", { gate_id: "g-t1", passed: true, actor: " reviewer-1 ", subject_sha: SHA_A, candidate: c1, artifact_refs: [`artifact://sha256/${DIG_A}`] }, rev.lease_token), "PERMISSION_DENIED")).details?.["reason"], "PRINCIPAL_MISMATCH");
+    assert.equal((await expectErr(eRouter.dispatch("verify.decide_human", { gate_id: "g-hum", decision: "approve", actor: ` ${BOOTSTRAP_PRINCIPAL} `, effect_id: "e-pad-hum" }, ADMIN_TOKEN), "PERMISSION_DENIED")).details?.["reason"], "PRINCIPAL_MISMATCH");
+    const cm: CandidateManifest = { ...c1, candidate_sha: SHA_M, artifact_digest: DIG_M, integration_of: [{ task_id: "te1", candidate_sha: SHA_A }] };
+    await expectErr(eRouter.dispatch("verify.evaluate", { goal_id: "ge", expected_base_sha: ` ${SHA_B} `, expected_subject_sha: SHA_M, candidate: cm }, integ.lease_token), "INVALID_ARGUMENT");
+    await eRouter.dispatch("goal.transition", { id: "ge", to_status: "verifying" }, integ.lease_token);
+    await expectErr(eRouter.dispatch("goal.transition", { id: "ge", to_status: "completed", expected_base_sha: SHA_B, expected_subject_sha: ` ${SHA_M} `, candidate: cm }, integ.lease_token), "INVALID_ARGUMENT");
+  } finally {
+    eRouter.dispose?.();
+    await eWal.close();
   }
 });

@@ -565,35 +565,68 @@ export class UdsServer {
     let connInFlight = 0;
     let paused = false;
     let clientEnded = false;
-    let needsDrain = false;
+    let waitingDrain = false;
+    const pendingWrites: string[] = [];
 
     const resumeThreshold = Math.max(1, Math.floor(this.maxInFlightPerConnection / 2));
 
+    const pauseIntake = (): void => {
+      if (!paused && !socket.destroyed) {
+        paused = true;
+        socket.pause();
+      }
+    };
+
+    const maybeResumeIntake = (): void => {
+      if (paused && !waitingDrain && pendingWrites.length === 0 && connInFlight <= resumeThreshold && !socket.destroyed) {
+        paused = false;
+        socket.resume();
+      }
+    };
+
     const maybeFinishHalfOpen = (): void => {
-      if (clientEnded && connInFlight === 0 && !needsDrain && !socket.destroyed && socket.writable && !socket.writableEnded) {
+      if (clientEnded && connInFlight === 0 && !waitingDrain && pendingWrites.length === 0 && !socket.destroyed && socket.writable && !socket.writableEnded) {
         socket.end();
       }
     };
 
     const writeTracked = (response: RpcResponse): void => {
-      if (socket.destroyed || !socket.writable) return;
+      if (socket.destroyed || !socket.writable || socket.writableEnded) return;
+      const frame = encodeMessage(response);
+      if (waitingDrain || pendingWrites.length > 0) {
+        pendingWrites.push(frame);
+        pauseIntake();
+        return;
+      }
       try {
-        const ok = socket.write(encodeMessage(response));
-        if (!ok) needsDrain = true;
+        if (!socket.write(frame)) {
+          waitingDrain = true;
+          pauseIntake();
+        }
       } catch { /* ignore closing socket errors */ }
     };
 
     socket.on("drain", () => {
-      needsDrain = false;
+      waitingDrain = false;
+      while (pendingWrites.length > 0 && !socket.destroyed && socket.writable && !socket.writableEnded) {
+        const next = pendingWrites.shift()!;
+        try {
+          if (!socket.write(next)) {
+            waitingDrain = true;
+            break;
+          }
+        } catch {
+          pendingWrites.length = 0;
+          break;
+        }
+      }
+      maybeResumeIntake();
       maybeFinishHalfOpen();
     });
 
     const onRequestDone = (): void => {
       connInFlight = Math.max(0, connInFlight - 1);
-      if (paused && connInFlight <= resumeThreshold && !socket.destroyed) {
-        paused = false;
-        socket.resume();
-      }
+      maybeResumeIntake();
       maybeFinishHalfOpen();
     };
 
@@ -620,10 +653,7 @@ export class UdsServer {
         }
 
         connInFlight += 1;
-        if (!paused && connInFlight >= this.maxInFlightPerConnection) {
-          paused = true;
-          socket.pause();
-        }
+        if (connInFlight >= this.maxInFlightPerConnection) pauseIntake();
 
         void this.executeRequest(socket, parsed.request, writeTracked).finally(onRequestDone);
       }
@@ -645,6 +675,7 @@ export class UdsServer {
     });
 
     socket.on("close", () => {
+      pendingWrites.length = 0;
       this.connections.delete(socket);
     });
   }

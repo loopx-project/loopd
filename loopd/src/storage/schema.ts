@@ -175,16 +175,43 @@ const COLUMN_MIGRATIONS: ReadonlyArray<readonly [string, ReadonlyArray<readonly 
   ["idempotency_receipts", [["binding_json", "ALTER TABLE idempotency_receipts ADD COLUMN binding_json TEXT"]]],
 ];
 
-/** Preflights PRAGMA user_version and rejects future or unrecognized non-empty databases before any mutation. */
+const LEGACY_V1_CORE_TABLES = [
+  "goals", "tasks", "task_deps", "leases", "turns", "ledger_events",
+  "budgets", "budget_entries", "verifier_gates", "verifier_results", "idempotency_receipts",
+] as const;
+
+/** Preflights PRAGMA user_version and rejects future, unrecognized, or structurally inconsistent databases before any mutation. */
 export function assertSupportedSchemaVersion(db: DatabaseSync): number {
   const current = Number((db.prepare("PRAGMA user_version;").get() as { user_version?: unknown } | undefined)?.user_version ?? 0);
   if (!Number.isSafeInteger(current) || current < 0 || current > SCHEMA_VERSION) {
     throw new Error(`Unsupported database schema user_version ${current} (max supported: ${SCHEMA_VERSION})`);
   }
-  const tables = (db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").all() as Array<{ name: string }>).map((r) => r.name);
-  if (tables.length > 0 && tables.every((t) => !SCHEMA_TABLE_SET.has(t))) throw new Error("Refusing to open unrecognized non-empty database");
-  if (current === SCHEMA_VERSION && tables.length < SCHEMA_TABLES.length) {
-    throw new Error(`Inconsistent database schema: user_version=${current} but only ${tables.length}/${SCHEMA_TABLES.length} tables present`);
+  const objects = db.prepare("SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'").all() as unknown as Array<{ type: string; name: string }>;
+  if (objects.length === 0) {
+    if (current > 0) throw new Error(`Inconsistent database schema: user_version=${current} on empty database`);
+    return 0;
+  }
+  const tableNames = objects.filter((o) => o.type === "table").map((o) => o.name);
+  const tableSet = new Set(tableNames);
+  if (
+    tableNames.length === 0 ||
+    !LEGACY_V1_CORE_TABLES.every((t) => tableSet.has(t)) ||
+    tableNames.some((t) => !SCHEMA_TABLE_SET.has(t))
+  ) {
+    throw new Error("Refusing to open unrecognized non-empty database");
+  }
+  if (current === SCHEMA_VERSION) {
+    if (!SCHEMA_TABLES.every((t) => tableSet.has(t))) {
+      throw new Error(`Inconsistent database schema: user_version=${current} but only ${tableSet.size}/${SCHEMA_TABLES.length} tables present`);
+    }
+    for (const [table, columns] of COLUMN_MIGRATIONS) {
+      const existing = new Set((db.prepare(`PRAGMA table_info(${table})`).all() as unknown as Array<{ name: string }>).map((r) => r.name));
+      for (const [colName] of columns) {
+        if (!existing.has(colName)) {
+          throw new Error(`Inconsistent database schema: user_version=${current} missing column ${table}.${colName}`);
+        }
+      }
+    }
   }
   return current;
 }

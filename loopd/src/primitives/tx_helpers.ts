@@ -43,6 +43,52 @@ export function assertLegalGoalTransition(goalId: string, fromStatus: GoalStatus
   }
 }
 
+/** Verifies canonical task:<taskId> lease liveness & fencing token inside a write transaction (Sec 5.1/5.6). */
+export function assertTaskLeaseCurrentInTx(
+  db: DatabaseSync,
+  taskId: string,
+  now: number,
+  suppliedFencingToken?: number,
+  extra?: Record<string, unknown>,
+): void {
+  const taskRow = db.prepare("SELECT id, owner, lease_fencing_token FROM tasks WHERE id = ?").get(taskId) as
+    | { id: string; owner: string | null; lease_fencing_token: number | null } | undefined;
+  if (!taskRow) throw new LoopdError("NOT_FOUND", `Task not found: ${taskId}`, { task_id: taskId, ...(extra ?? {}) });
+  const resourceKey = `task:${taskId}`;
+  const leaseRow = db.prepare("SELECT owner, fencing_token, expires_at_ms FROM leases WHERE resource_key = ?").get(resourceKey) as
+    | { owner: string | null; fencing_token: number; expires_at_ms: number } | undefined;
+
+  if (taskRow.lease_fencing_token !== null) {
+    if (suppliedFencingToken !== undefined && suppliedFencingToken !== taskRow.lease_fencing_token) {
+      throw new LoopdError("LEASE_EXPIRED", "LEASE_NOT_CURRENT", {
+        reason: "LEASE_NOT_CURRENT", task_id: taskId, resource_key: resourceKey,
+        fencing_token: suppliedFencingToken, expected_fencing_token: taskRow.lease_fencing_token, ...(extra ?? {}),
+      });
+    }
+    if (leaseRow) {
+      if (
+        leaseRow.owner === null ||
+        leaseRow.expires_at_ms <= now ||
+        leaseRow.fencing_token !== taskRow.lease_fencing_token ||
+        (taskRow.owner !== null && leaseRow.owner !== taskRow.owner)
+      ) {
+        throw new LoopdError("LEASE_EXPIRED", "LEASE_NOT_CURRENT", {
+          reason: "LEASE_NOT_CURRENT", task_id: taskId, resource_key: resourceKey,
+          expected_fencing_token: taskRow.lease_fencing_token, current_fencing_token: leaseRow.fencing_token, ...(extra ?? {}),
+        });
+      }
+    }
+    return;
+  }
+
+  if (suppliedFencingToken !== undefined) {
+    throw new LoopdError("LEASE_EXPIRED", "LEASE_NOT_CURRENT", {
+      reason: "LEASE_NOT_CURRENT", task_id: taskId, resource_key: resourceKey,
+      fencing_token: suppliedFencingToken, expected_fencing_token: null, ...(extra ?? {}),
+    });
+  }
+}
+
 export interface CloseActiveTaskTurnsOptions {
   turnStatus: Extract<TurnStatus, "completed" | "failed" | "canceled" | "handover" | "outcome_unknown">;
   failureClass?: FailureClass | null; progressMade: boolean;

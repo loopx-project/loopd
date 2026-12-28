@@ -100,11 +100,21 @@ function assertLeaseOwnerMatch(ctx: RpcExecContext, taskId: string, resourceKey:
   throw new LoopdError("CONFLICT", `Lease ${resourceKey} is held by ${leaseOwner}, not ${owner}`, { task_id: taskId, owner, current_owner: leaseOwner });
 }
 
+function parseCanonicalTaskLeaseKey(raw: unknown, taskId: string): string | null {
+  const key = optionalString(raw, "lease_resource_key");
+  if (key !== null && key !== `task:${taskId}`) {
+    throw new LoopdError("INVALID_ARGUMENT", `lease_resource_key must match canonical 'task:${taskId}'`, {
+      field: "lease_resource_key", task_id: taskId, expected: `task:${taskId}`,
+    });
+  }
+  return key;
+}
+
 function verifyLeasedMutation(
   db: DatabaseSync, task: TaskRow, now: number, owner: string | null,
-  fencingToken: number | undefined, leaseResourceKey: string | null, ctx: RpcExecContext,
+  fencingToken: number | undefined, ctx: RpcExecContext,
 ): void {
-  const resourceKey = leaseResourceKey ?? `task:${task.id}`;
+  const resourceKey = `task:${task.id}`;
   const lease = getLeaseRow(db, resourceKey);
   if (task.lease_fencing_token !== null) {
     if (fencingToken === undefined || fencingToken !== task.lease_fencing_token) {
@@ -128,14 +138,17 @@ function verifyLeasedMutation(
   }
 }
 
-const parseMutationGuard = (params: Record<string, unknown>) => ({
-  id: requireNonEmptyString(params.id ?? params.task_id, "id"),
-  suppliedOwner: optionalString(params.owner ?? params.agent_id, "owner"),
-  expectedVersion: optionalPositiveInt(params.expected_version, "expected_version"),
-  fencingToken: optionalPositiveInt(params.fencing_token ?? params.lease_fencing_token, "fencing_token"),
-  leaseResourceKey: optionalString(params.lease_resource_key, "lease_resource_key"),
-  ifLedgerSeq: optionalNonNegativeInt(params.if_ledger_seq, "if_ledger_seq"),
-});
+const parseMutationGuard = (params: Record<string, unknown>) => {
+  const id = requireNonEmptyString(params.id ?? params.task_id, "id");
+  return {
+    id,
+    suppliedOwner: optionalString(params.owner ?? params.agent_id, "owner"),
+    expectedVersion: optionalPositiveInt(params.expected_version, "expected_version"),
+    fencingToken: optionalPositiveInt(params.fencing_token ?? params.lease_fencing_token, "fencing_token"),
+    leaseResourceKey: parseCanonicalTaskLeaseKey(params.lease_resource_key, id),
+    ifLedgerSeq: optionalNonNegativeInt(params.if_ledger_seq, "if_ledger_seq"),
+  };
+};
 
 function assertClaimedOwner(row: TaskRow, owner: string | null, ctx: RpcExecContext): void {
   if (row.status !== "claimed") return;
@@ -255,7 +268,7 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
       const callerRole = optionalTrimmedString(params.role, "role");
       const expectedVersion = optionalPositiveInt(params.expected_version, "expected_version");
       const fencingToken = optionalPositiveInt(params.fencing_token ?? params.lease_fencing_token, "fencing_token");
-      const leaseResourceKey = optionalString(params.lease_resource_key, "lease_resource_key");
+      parseCanonicalTaskLeaseKey(params.lease_resource_key, id);
       const ifLedgerSeq = optionalNonNegativeInt(params.if_ledger_seq, "if_ledger_seq");
 
       const task = await storage.enqueueWrite((db) => {
@@ -269,7 +282,7 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
           throw new LoopdError("CONFLICT", `Role mismatch for task ${id}: requires role '${taskRole}', caller passed '${callerRole}'`, { id, required_role: taskRole, caller_role: callerRole });
         }
 
-        const resourceKey = leaseResourceKey ?? `task:${id}`;
+        const resourceKey = `task:${id}`;
         const lease = getLeaseRow(db, resourceKey);
         let effectiveToken: number | null = null, hasActiveTakeoverLease = false;
         if (lease && lease.owner !== null && lease.expires_at_ms > now) {
@@ -332,19 +345,19 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
         }
         const now = clock();
         const row = loadTaskOrThrow(db, id, expectedVersion);
-        assertNotCompletedDeliveryGoal(db, row.goal_id);
+        assertNotCompletedDeliveryGoal(db, row.goal_id, candidate !== null);
         assertFreshLedger(db, row.goal_id, ifLedgerSeq);
         if (row.status !== "claimed" && row.status !== "pending") throw new LoopdError("CONFLICT", `Cannot mark task ${id} completed from status ${row.status}`, { id, status: row.status });
         if (row.status === "pending") {
           assertGoalRunnable(db, row.goal_id);
           if (ctx.authMode === "enforce") {
-            const rk = leaseResourceKey ?? `task:${id}`;
+            const rk = `task:${id}`;
             const lease = getLeaseRow(db, rk);
             if (fencingToken === undefined || !lease || lease.owner === null || lease.expires_at_ms <= now || lease.fencing_token !== fencingToken) leaseNotCurrent({ task_id: id, resource_key: rk });
             assertPersistedOwnership(ctx, lease.owner, rk);
           }
         } else assertClaimedOwner(row, owner, ctx);
-        verifyLeasedMutation(db, row, now, owner, fencingToken, leaseResourceKey, ctx);
+        verifyLeasedMutation(db, row, now, owner, fencingToken, ctx);
 
         const runningTurns = db.prepare("SELECT id FROM turns WHERE task_id = ? AND status IN ('running', 'active') ORDER BY id ASC").all(id) as unknown as Array<{ id: string }>;
         if (runningTurns.length > 0) throw new LoopdError("CONFLICT", "RUNNING_TURN", { reason: "RUNNING_TURN", task_id: id, turn_ids: runningTurns.map((t) => t.id) });
@@ -374,7 +387,7 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
             .run(nextLastOwner, nextLastOwnerVerified, candidate !== null ? canonicalJson(candidate) : null, nextVersion, now, id, row.version).changes,
           id,
         );
-        if (row.status === "claimed") deactivateMatchingTaskLease(db, leaseResourceKey ?? `task:${id}`, row.owner, row.lease_fencing_token, now);
+        if (row.status === "claimed") deactivateMatchingTaskLease(db, `task:${id}`, row.owner, row.lease_fencing_token, now);
 
         appendLedgerEvent(db, {
           goal_id: row.goal_id, turn_id: null, kind: "task.completed", created_at_ms: now,
@@ -422,16 +435,14 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
         assertFreshLedger(db, row.goal_id, ifLedgerSeq);
         if (row.status !== "claimed" && row.status !== "pending") throw new LoopdError("CONFLICT", `Cannot mark task ${id} failed from status ${row.status}`, { id, status: row.status });
         assertClaimedOwner(row, owner, ctx);
-        verifyLeasedMutation(db, row, now, owner, fencingToken, leaseResourceKey, ctx);
+        verifyLeasedMutation(db, row, now, owner, fencingToken, ctx);
 
         const nextVersion = row.version + 1;
         const doAutoRequeue = autoRequeue && failureClass === "retryable" && row.attempt_count < row.max_attempts;
-        if (row.status === "claimed") {
-          closeActiveTaskTurnsInTx(db, id, row.goal_id, now, {
-            turnStatus: "failed", failureClass: "task_fail", progressMade: false,
-            reservationMode: "release", releaseReason: doAutoRequeue ? "task_fail_requeue" : "task_failed", recordProgress: false, eventKind: "turn.settled",
-          });
-        }
+        closeActiveTaskTurnsInTx(db, id, row.goal_id, now, {
+          turnStatus: "failed", failureClass: "task_fail", progressMade: false,
+          reservationMode: "release", releaseReason: doAutoRequeue ? "task_fail_requeue" : "task_failed", recordProgress: false, eventKind: "turn.settled",
+        });
         if (doAutoRequeue) {
           const nextNotBefore = explicitNotBefore ?? (now + (delayMs ?? computeRetryBackoffMs(row.attempt_count)));
           assertOneChange(
@@ -439,7 +450,7 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
               .run(nextNotBefore, failureClass, nextVersion, now, id, row.version).changes,
             id,
           );
-          if (row.status === "claimed") deactivateMatchingTaskLease(db, leaseResourceKey ?? `task:${id}`, row.owner, row.lease_fencing_token, now);
+          if (row.status === "claimed") deactivateMatchingTaskLease(db, `task:${id}`, row.owner, row.lease_fencing_token, now);
           appendLedgerEvent(db, {
             goal_id: row.goal_id, turn_id: null, kind: "task.requeued", created_at_ms: now,
             payload: { task_id: id, from_status: row.status, owner: owner ?? row.owner, failure_class: failureClass, auto_requeue: true, not_before_ms: nextNotBefore, attempt_count: row.attempt_count, max_attempts: row.max_attempts, version: nextVersion, error: failureInfo },
@@ -450,7 +461,7 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
               .run(failureClass, nextVersion, now, id, row.version).changes,
             id,
           );
-          if (row.status === "claimed") deactivateMatchingTaskLease(db, leaseResourceKey ?? `task:${id}`, row.owner, row.lease_fencing_token, now);
+          if (row.status === "claimed") deactivateMatchingTaskLease(db, `task:${id}`, row.owner, row.lease_fencing_token, now);
           appendLedgerEvent(db, {
             goal_id: row.goal_id, turn_id: null, kind: "task.failed", created_at_ms: now,
             payload: { task_id: id, owner: owner ?? row.owner, failure_class: failureClass, version: nextVersion, error: failureInfo },
@@ -466,7 +477,7 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
     },
 
     "task.supersede": async (params: Record<string, unknown>, ctx: RpcExecContext = TRUSTED_LOCAL_CTX): Promise<{ superseded: TaskRecord; replacement: TaskRecord; rewired_dependents: string[] }> => {
-      const { id, suppliedOwner, expectedVersion, fencingToken, leaseResourceKey, ifLedgerSeq } = parseMutationGuard(params);
+      const { id, suppliedOwner, expectedVersion, fencingToken, ifLedgerSeq } = parseMutationGuard(params);
       const rewireDependents = optionalBoolean(params.rewire_dependents, "rewire_dependents", true);
       const releaseLease = optionalBoolean(params.release_lease, "release_lease", false);
       const nested = params.new_task !== undefined && params.new_task !== null ? optionalObject(params.new_task, "new_task") : null;
@@ -485,22 +496,18 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
         assertNotCompletedDeliveryGoal(db, oldRow.goal_id);
         assertFreshLedger(db, oldRow.goal_id, ifLedgerSeq);
         if (oldRow.status === "completed" || oldRow.status === "superseded") throw new LoopdError("CONFLICT", `Cannot supersede task ${id} in status ${oldRow.status}`, { id, status: oldRow.status });
-        verifyLeasedMutation(db, oldRow, now, suppliedOwner, fencingToken, leaseResourceKey, ctx);
-        const out = supersedeTaskInTx(db, {
+        verifyLeasedMutation(db, oldRow, now, suppliedOwner, fencingToken, ctx);
+        return supersedeTaskInTx(db, {
           task_id: id, expected_version: expectedVersion, rewire_dependents: rewireDependents,
           new_task_id: requestedNewId, title: requestedTitle, payload: requestedPayload,
           depends_on: requestedDeps, max_attempts: maxAttempts, not_before_ms: notBeforeMs,
           require_new: nested !== null, release_lease: releaseLease,
         }, now);
-        if ((releaseLease || oldRow.status === "claimed") && leaseResourceKey && leaseResourceKey !== `task:${id}`) {
-          deactivateMatchingTaskLease(db, leaseResourceKey, oldRow.owner, oldRow.lease_fencing_token, now);
-        }
-        return out;
       });
     },
 
     "task.wait": async (params: Record<string, unknown>, ctx: RpcExecContext = TRUSTED_LOCAL_CTX): Promise<{ task: TaskRecord }> => {
-      const { id, suppliedOwner, expectedVersion, fencingToken, leaseResourceKey, ifLedgerSeq } = parseMutationGuard(params);
+      const { id, suppliedOwner, expectedVersion, fencingToken, ifLedgerSeq } = parseMutationGuard(params);
       const owner = resolveBoundPrincipal(ctx, suppliedOwner, "owner", false);
       const targetStatus = requireEnum(params.status ?? params.to_status, "status", WAIT_STATUSES);
       const waitSpec = parseWaitSpec(params.wait_spec, targetStatus === "waiting_external");
@@ -513,13 +520,11 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
         assertFreshLedger(db, row.goal_id, ifLedgerSeq);
         if (row.status !== "pending" && row.status !== "claimed") throw new LoopdError("CONFLICT", `Cannot move task ${id} to ${targetStatus} from status ${row.status}`, { id, status: row.status, to_status: targetStatus });
         assertClaimedOwner(row, owner, ctx);
-        verifyLeasedMutation(db, row, now, owner, fencingToken, leaseResourceKey, ctx);
-        if (row.status === "claimed") {
-          closeActiveTaskTurnsInTx(db, id, row.goal_id, now, {
-            turnStatus: "failed", failureClass: "task_wait", progressMade: false,
-            reservationMode: "release", releaseReason: "task_wait", recordProgress: false, eventKind: "turn.settled",
-          });
-        }
+        verifyLeasedMutation(db, row, now, owner, fencingToken, ctx);
+        closeActiveTaskTurnsInTx(db, id, row.goal_id, now, {
+          turnStatus: "failed", failureClass: "task_wait", progressMade: false,
+          reservationMode: "release", releaseReason: "task_wait", recordProgress: false, eventKind: "turn.settled",
+        });
         const shouldRelease = row.status === "claimed" ? true : releaseLease;
         const nextNotBefore = waitSpec?.resume_at_ms ?? row.not_before_ms;
         const nextAttempt = row.status === "claimed" ? Math.max(0, row.attempt_count - 1) : row.attempt_count;
@@ -529,7 +534,7 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
             .run(targetStatus, waitSpec !== null ? canonicalJson(waitSpec) : null, nextNotBefore, shouldRelease ? null : row.owner, shouldRelease ? null : row.lease_fencing_token, nextAttempt, nextVersion, now, id, row.version).changes,
           id,
         );
-        if (shouldRelease && row.status === "claimed") deactivateMatchingTaskLease(db, leaseResourceKey ?? `task:${id}`, row.owner, row.lease_fencing_token, now);
+        if (shouldRelease && row.status === "claimed") deactivateMatchingTaskLease(db, `task:${id}`, row.owner, row.lease_fencing_token, now);
         appendLedgerEvent(db, {
           goal_id: row.goal_id, turn_id: null, kind: "task.waiting", created_at_ms: now,
           payload: { task_id: id, from_status: row.status, status: targetStatus, wait_spec: waitSpec, not_before_ms: nextNotBefore, released_lease: shouldRelease, attempt_count: nextAttempt, owner: owner ?? row.owner, version: nextVersion },
@@ -540,7 +545,7 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
     },
 
     "task.requeue": async (params: Record<string, unknown>, ctx: RpcExecContext = TRUSTED_LOCAL_CTX): Promise<{ task: TaskRecord }> => {
-      const { id, suppliedOwner, expectedVersion, fencingToken, leaseResourceKey, ifLedgerSeq } = parseMutationGuard(params);
+      const { id, suppliedOwner, expectedVersion, fencingToken, ifLedgerSeq } = parseMutationGuard(params);
       const owner = resolveBoundPrincipal(ctx, suppliedOwner, "owner", false);
       const explicitNotBefore = optionalNonNegativeInt(params.not_before_ms, "not_before_ms"), delayMs = optionalNonNegativeInt(params.delay_ms, "delay_ms");
       const reason = optionalString(params.reason, "reason");
@@ -554,28 +559,26 @@ export function createTaskHandlers(storage: StorageBackend, clock: Clock) {
         if (row.status === "completed" || row.status === "superseded" || row.status === "pending") throw new LoopdError("CONFLICT", `Cannot requeue task ${id} from status ${row.status}`, { id, status: row.status });
         if (row.status === "claimed" && (!force || (ctx.authMode === "enforce" && !ctx.identity?.isAdmin))) {
           assertClaimedOwner(row, owner, ctx);
-          verifyLeasedMutation(db, row, now, owner, fencingToken, leaseResourceKey, ctx);
-        }
-        if (row.status === "failed" && !force && !resetAttempts && row.last_failure_class === "fatal") {
-          throw new LoopdError("CONFLICT", `Cannot requeue fatal failed task ${id} without force or reset_attempts`, { id, last_failure_class: row.last_failure_class, attempt_count: row.attempt_count, max_attempts: row.max_attempts });
+          verifyLeasedMutation(db, row, now, owner, fencingToken, ctx);
         }
         const nextAttempt = resetAttempts ? 0 : handover ? Math.max(0, row.attempt_count - 1) : row.attempt_count;
         if (nextAttempt >= row.max_attempts) {
           throw new LoopdError("CONFLICT", "ATTEMPTS_EXHAUSTED", { reason: "ATTEMPTS_EXHAUSTED", task_id: id, attempt_count: row.attempt_count, max_attempts: row.max_attempts });
         }
-        if (row.status === "claimed") {
-          closeActiveTaskTurnsInTx(db, id, row.goal_id, now, {
-            turnStatus: "failed", failureClass: "task_requeue", progressMade: false,
-            reservationMode: "release", releaseReason: handover ? "task_requeue_handover" : "task_requeue", recordProgress: false, eventKind: "turn.settled",
-          });
+        if (row.status === "failed" && !force && !resetAttempts && row.last_failure_class === "fatal") {
+          throw new LoopdError("CONFLICT", `Cannot requeue fatal failed task ${id} without force or reset_attempts`, { id, last_failure_class: row.last_failure_class, attempt_count: row.attempt_count, max_attempts: row.max_attempts });
         }
+        closeActiveTaskTurnsInTx(db, id, row.goal_id, now, {
+          turnStatus: "failed", failureClass: "task_requeue", progressMade: false,
+          reservationMode: "release", releaseReason: handover ? "task_requeue_handover" : "task_requeue", recordProgress: false, eventKind: "turn.settled",
+        });
         const nextNotBefore = explicitNotBefore ?? (delayMs !== undefined ? now + delayMs : 0), nextVersion = row.version + 1;
         assertOneChange(
           db.prepare("UPDATE tasks SET status = 'pending', last_owner = COALESCE(last_owner, owner), owner = NULL, lease_fencing_token = NULL, wait_spec_json = NULL, attempt_count = ?, not_before_ms = ?, version = ?, updated_at_ms = ? WHERE id = ? AND version = ?")
             .run(nextAttempt, nextNotBefore, nextVersion, now, id, row.version).changes,
           id,
         );
-        if (row.status === "claimed") deactivateMatchingTaskLease(db, leaseResourceKey ?? `task:${id}`, row.owner, row.lease_fencing_token, now);
+        if (row.status === "claimed") deactivateMatchingTaskLease(db, `task:${id}`, row.owner, row.lease_fencing_token, now);
         appendLedgerEvent(db, {
           goal_id: row.goal_id, turn_id: null, kind: "task.requeued", created_at_ms: now,
           payload: { task_id: id, from_status: row.status, owner: owner ?? row.owner, reason, handover, reset_attempts: resetAttempts, force, attempt_count: nextAttempt, not_before_ms: nextNotBefore, version: nextVersion },
