@@ -99,13 +99,24 @@ test("DST v0.5 contract #1: ABA fencing, P1-01 2x2 matrix, P1-02..05, P2-01..04,
           const tr = db.prepare("SELECT status, failure_class FROM turns WHERE id = ?").get(`turn-${id}`) as Record<string, unknown>;
           const res = db.prepare("SELECT status FROM budget_reservations WHERE effect_id = ?").get(`res-${id}`) as { status: string };
           const u = Number((db.prepare("SELECT COALESCE(SUM(units), 0) AS u FROM budget_entries WHERE turn_id = ? AND voided = 0").get(`turn-${id}`) as { u: number }).u);
-          return { status: t.status, owner: t.owner, lastOwner: t.last_owner, fence: t.lease_fencing_token, attempts: Number(t.attempt_count), hasBackoff: Number(t.not_before_ms) > 0, turnStatus: tr.status, turnFc: tr.failure_class, resStatus: res.status, u };
+          const l = db.prepare("SELECT owner, fencing_token, expires_at_ms > 0 AS live FROM leases WHERE resource_key = ?").get(`task:${id}`) as { owner: string | null; fencing_token: number; live: number };
+          return {
+            core: { status: t.status, owner: t.owner, lastOwner: t.last_owner, fence: t.lease_fencing_token, attempts: Number(t.attempt_count), hasBackoff: Number(t.not_before_ms) > 0, turnStatus: tr.status, turnFc: tr.failure_class, resStatus: res.status, u },
+            lease: { owner: l.owner, fence: Number(l.fencing_token), live: Number(l.live) },
+          };
         });
-        assert.deepEqual(norm("t-acq-exh"), norm("t-swp-exh"));
-        assert.deepEqual(norm("t-acq-ret"), norm("t-swp-ret"));
-        assert.equal(norm("t-acq-exh").status, "failed"); assert.equal(norm("t-acq-ret").status, "pending"); assert.equal(norm("t-acq-ret").hasBackoff, true);
-        assert.equal(norm("t-acq-exh").turnStatus, "outcome_unknown"); assert.equal(norm("t-acq-exh").turnFc, "lease_expired");
-        assert.equal(norm("t-acq-exh").resStatus, "settled"); assert.equal(norm("t-acq-exh").u, 15);
+        const [acqExh, swpExh, acqRet, swpRet] = [norm("t-acq-exh"), norm("t-swp-exh"), norm("t-acq-ret"), norm("t-swp-ret")];
+        assert.deepEqual(acqExh.core, swpExh.core);
+        assert.deepEqual(acqRet.core, swpRet.core);
+        for (const [id, cell, wantStatus, wantBackoff, wantLease] of [
+          ["t-acq-exh", acqExh, "failed", false, { owner: "wB", fence: oldToks.get("t-acq-exh")! + 1, live: 1 }],
+          ["t-swp-exh", swpExh, "failed", false, { owner: null, fence: oldToks.get("t-swp-exh")!, live: 0 }],
+          ["t-acq-ret", acqRet, "pending", true, { owner: "wB", fence: oldToks.get("t-acq-ret")! + 1, live: 1 }],
+          ["t-swp-ret", swpRet, "pending", true, { owner: null, fence: oldToks.get("t-swp-ret")!, live: 0 }],
+        ] as const) {
+          assert.deepEqual(cell.core, { status: wantStatus, owner: null, lastOwner: "wA", fence: null, attempts: 1, hasBackoff: wantBackoff, turnStatus: "outcome_unknown", turnFc: "lease_expired", resStatus: "settled", u: 15 }, `${id} core mismatch`);
+          assert.deepEqual(cell.lease, wantLease, `${id} lease mismatch`);
+        }
         assert.equal(Number(unwrapObj(await c.callOk("budget.status", { goal_id: "g-p101" }), "budget").spent_units), 60);
       });
 
@@ -151,7 +162,9 @@ test("DST v0.5 contract #1: ABA fencing, P1-01 2x2 matrix, P1-02..05, P2-01..04,
 
         const gUnk = await prep("t-p102-unk", 1);
         await c.callOk("turn.settle", { turn_id: gUnk.tid, effect_id: "eff-unk-1", status: "outcome_unknown", failure_class: "rpc_outcome_unknown", fencing_token: gUnk.tok });
-        assert.equal(Number(unwrapObj(await c.callOk("budget.status", { goal_id: "g-p102" }), "budget").spent_units), 10);
+        const bUnkPre = unwrapObj(await c.callOk("budget.status", { goal_id: "g-p102" }), "budget");
+        assert.equal(Number(bUnkPre.spent_units), 10); assert.equal(Number(bUnkPre.reserved_units), 0);
+        withRoDb(dbPath, (db) => assert.equal((db.prepare("SELECT status FROM budget_reservations WHERE effect_id = ?").get("res-t-p102-unk") as { status: string }).status, "settled"));
         await c.callOk("task.fail", { id: "t-p102-unk", owner: "w1", fencing_token: gUnk.tok, auto_requeue: false });
         assert.equal(Number(unwrapObj(await c.callOk("budget.status", { goal_id: "g-p102" }), "budget").spent_units), 10);
         withRoDb(dbPath, (db) => assert.equal((db.prepare("SELECT status FROM budget_reservations WHERE effect_id = ?").get("res-t-p102-unk") as { status: string }).status, "settled"));
@@ -164,13 +177,17 @@ test("DST v0.5 contract #1: ABA fencing, P1-01 2x2 matrix, P1-02..05, P2-01..04,
         await c.callOk("task.add", { id: "t-exh", goal_id: "g-misc", title: "Exh", max_attempts: 1 });
         const tokExh = Number(unwrapObj(await c.callOk("lease.acquire", { resource_key: "task:t-exh", owner: "w1", ttl_ms: 5000 }), "lease").fencing_token);
         await c.callOk("task.claim", { id: "t-exh", owner: "w1", fencing_token: tokExh });
-        const snapExh = () => withRoDb(dbPath, (db) => ({
-          row: { ...(db.prepare("SELECT * FROM tasks WHERE id = ?").get("t-exh") as Record<string, unknown>) },
+        const snapGoalDb = () => withRoDb(dbPath, (db) => ({
+          tasks: (db.prepare("SELECT id, status, owner, last_owner, lease_fencing_token, attempt_count, version FROM tasks WHERE goal_id = ? ORDER BY id").all("g-misc") as Array<Record<string, unknown>>).map((r) => ({ ...r })),
+          leases: (db.prepare("SELECT resource_key, owner, fencing_token, expires_at_ms > 0 AS live FROM leases WHERE resource_key LIKE 'task:t-%' ORDER BY resource_key").all() as Array<Record<string, unknown>>).map((r) => ({ ...r })),
+          turns: (db.prepare("SELECT id, status, failure_class FROM turns WHERE goal_id = ? ORDER BY id").all("g-misc") as Array<Record<string, unknown>>).map((r) => ({ ...r })),
+          res: (db.prepare("SELECT effect_id, status FROM budget_reservations WHERE goal_id = ? ORDER BY effect_id").all("g-misc") as Array<Record<string, unknown>>).map((r) => ({ ...r })),
+          deps: (db.prepare("SELECT d.task_id, d.depends_on_id FROM task_deps d JOIN tasks t ON t.id = d.task_id WHERE t.goal_id = ? ORDER BY d.task_id, d.depends_on_id").all("g-misc") as Array<Record<string, unknown>>).map((r) => ({ ...r })),
           maxSeq: Number((db.prepare("SELECT COALESCE(MAX(seq), 0) AS m FROM ledger_events WHERE goal_id = ?").get("g-misc") as { m: number }).m),
         }));
-        const beforeExh = snapExh();
+        const beforeExh = snapGoalDb();
         await errReason("task.requeue", { id: "t-exh", owner: "w1", fencing_token: tokExh }, "CONFLICT", "ATTEMPTS_EXHAUSTED");
-        assert.deepEqual(snapExh(), beforeExh);
+        assert.deepEqual(snapGoalDb(), beforeExh);
         const resetT = unwrapObj(await c.callOk("task.requeue", { id: "t-exh", owner: "w1", fencing_token: tokExh, reset_attempts: true }), "task");
         assert.equal(resetT.status, "pending"); assert.equal(Number(resetT.attempt_count), 0);
         const tokReset = Number(unwrapObj(await c.callOk("lease.acquire", { resource_key: "task:t-exh", owner: "w-reset", ttl_ms: 5000 }), "lease").fencing_token);
@@ -191,10 +208,10 @@ test("DST v0.5 contract #1: ABA fencing, P1-01 2x2 matrix, P1-02..05, P2-01..04,
         await errReason("verify.record_result", { gate_id: "g-indep-fail", passed: true, actor: "author-1" }, "GATE_FAILED", "SELF_REVIEW_FORBIDDEN");
 
         for (const [tid, st] of [["t-clm", "claimed"], ["t-exh", "completed"], ["t-fail-sup", "failed"]] as const) {
-          const badId = `t-badblk-${st}`;
+          const badId = `t-badblk-${st}`, beforeBlk = snapGoalDb();
           const e = await c.callErr("task.add", { id: badId, goal_id: "g-misc", title: badId, blocks: [tid] }, "CONFLICT");
           assert.equal(e.details?.reason, "BLOCK_TARGET_NOT_PENDING"); assert.equal(e.details?.status, st);
-          withRoDb(dbPath, (db) => assert.equal(db.prepare("SELECT id FROM tasks WHERE id = ?").get(badId), undefined));
+          assert.deepEqual(snapGoalDb(), beforeBlk, `rejected blocks ${st} mutated DB`);
         }
 
         await c.callOk("task.add", { id: "t-pnd", goal_id: "g-misc", title: "Pending" });
@@ -301,9 +318,6 @@ test("DST v0.5 contract #2: --auth-mode enforce startup guard, protected reads, 
         await intC.callOk("task.add", { id: "t-enf-rev", goal_id: "g-enf", title: "Rev" });
         await intC.callOk("verify.register_gate", { id: "gate-enf", goal_id: "g-enf", task_id: "t-enf-rev", name: "indep", require_independent_reviewer: true });
 
-        for (const [m, p] of [["system.stats", {}], ["goal.list", {}], ["task.list", { goal_id: "g-enf" }], ["verify.evaluate", { goal_id: "g-enf" }], ["board.read", { goal_id: "g-enf", channel: "main" }]] as const) {
-          assert.equal((await anon.callErr(m, p, "UNAUTHENTICATED")).details?.reason, "INVALID_CREDENTIAL");
-        }
         assert.equal((await anon.callErr("system.stats", {}, "UNAUTHENTICATED", 5000, "loopd_lease_deadbeef")).details?.reason, "INVALID_CREDENTIAL");
         assert.equal((await anon.callErr("system.stats", {}, "UNAUTHENTICATED", 5000, trustedLocalTok)).details?.reason, "INVALID_CREDENTIAL");
 
@@ -333,6 +347,21 @@ test("DST v0.5 contract #2: --auth-mode enforce startup guard, protected reads, 
         assert.equal(unwrapObj(await wAC.callOk("task.claim", { id: "t-enf-a", fencing_token: Number(lA.fencing_token) }), "task").owner, "worker-a");
         const okRev = await revBC.callOk("verify.record_result", { gate_id: "gate-enf", passed: true });
         assert.equal(okRev.actor ?? unwrapObj(okRev, "result").actor, "reviewer-b");
+
+        // ALL 14 protected reads reject anonymous with UNAUTHENTICATED/INVALID_CREDENTIAL and pass authenticated!
+        await wAC.callOk("board.register", { goal_id: "g-enf", agent_id: "worker-a", role: "worker", channels: ["main"] });
+        for (const [m, p] of [
+          ["system.stats", {}], ["goal.get", { id: "g-enf" }], ["goal.list", {}], ["task.get", { id: "t-enf-a" }],
+          ["task.list", { goal_id: "g-enf" }], ["turn.recover", { goal_id: "g-enf" }], ["turn.ledger", { goal_id: "g-enf" }],
+          ["turn.watch", { goal_id: "g-enf", after_seq: 999999, timeout_ms: 1 }], ["budget.status", { goal_id: "g-enf" }],
+          ["verify.list_results", { goal_id: "g-enf" }], ["verify.evaluate", { goal_id: "g-enf" }],
+          ["board.read", { goal_id: "g-enf", channel: "main" }],
+          ["board.watch", { goal_id: "g-enf", agent_id: "worker-a", channels: ["main"], after_seq: 999999, timeout_ms: 1 }],
+          ["board.snapshot", { goal_id: "g-enf" }],
+        ] as const) {
+          assert.equal((await anon.callErr(m, p, "UNAUTHENTICATED")).details?.reason, "INVALID_CREDENTIAL", `anon ${m}`);
+          await wAC.callOk(m, p);
+        }
 
         await wAC.callOk("budget.spend", { goal_id: "g-enf", effect_id: "eff-enf-wA", units: 7 });
         assert.equal((await wRevC.callErr("budget.spend", { goal_id: "g-enf", effect_id: "eff-enf-wA", units: 7 }, "PERMISSION_DENIED")).details?.reason, "RECEIPT_PRINCIPAL_MISMATCH");
@@ -442,10 +471,19 @@ test("DST v0.5 contract #3: non-compositional Candidate Delivery Barrier, lower-
       assert.equal(unwrapObj(done, "goal").status, "completed"); assert.deepEqual(done.candidate, candMFixed);
       assert.equal((await c.callErr("verify.record_result", recParams("gate-integ", candMFixed, false), "CONFLICT")).details?.reason, "GOAL_TERMINAL");
 
-      // Negative control (Sec 6.6) using ACTUAL recorded DB/RPC results!
+      // Negative control (Sec 6.6): derive scope strictly from persisted verifier_gates.spec_json + verifier_results bindings!
       const latest = async (gid: string) => {
-        const r = ((await c.callOk("verify.list_results", { goal_id: goalId, gate_id: gid, limit: 1 })).results as Array<Record<string, unknown>>)[0]!;
-        return { scope: gid === "gate-integ" ? "integration" : "task", candidate_sha: String(r.subject_sha ?? ""), passed: Boolean(r.passed) };
+        const rpcRes = ((await c.callOk("verify.list_results", { goal_id: goalId, gate_id: gid, limit: 1 })).results as Array<Record<string, unknown>>)[0]!;
+        return withRoDb(dbPath, (db) => {
+          const gRow = db.prepare("SELECT id, spec_json FROM verifier_gates WHERE id = ?").get(gid) as { id: string; spec_json: string };
+          const rRow = db.prepare("SELECT id, gate_id, subject_sha, passed FROM verifier_results WHERE gate_id = ? ORDER BY rowid DESC LIMIT 1").get(gid) as { id: string; gate_id: string; subject_sha: string; passed: number };
+          assert.equal(rRow.gate_id, gRow.id);
+          assert.equal(rpcRes.id, rRow.id);
+          assert.equal(rpcRes.subject_sha, rRow.subject_sha);
+          const spec = JSON.parse(gRow.spec_json) as { delivery?: { scope?: string } };
+          assert.ok(spec.delivery?.scope, `missing persisted delivery scope for ${gid}`);
+          return { scope: spec.delivery.scope, candidate_sha: rRow.subject_sha, passed: rRow.passed === 1 };
+        });
       };
       const recordedProof: ProofObs = { branchAResult: await latest("gate-task-a"), branchCResult: await latest("gate-task-c"), integrationResult: await latest("gate-integ"), expectedIntegratedSha: shaMFixed };
       assertIntegratedDeliveryProof(recordedProof);

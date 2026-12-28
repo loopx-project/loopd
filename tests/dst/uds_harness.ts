@@ -222,7 +222,11 @@ export async function spawnDaemon(
   } catch (err) {
     if (child.pid && child.exitCode === null && child.signalCode === null) {
       killProcessStrict(child.pid, "SIGKILL");
-      await waitForExitBounded(exitPromise, 3000, "failed-start loopd").catch(() => {});
+      try {
+        await waitForExitBounded(exitPromise, 3000, "failed-start loopd");
+      } catch (reapErr) {
+        throw new AggregateError([err, reapErr], `loopd startup failed and child reap failed: ${String(reapErr)}`);
+      }
     }
     throw err;
   }
@@ -271,19 +275,33 @@ export function spawnProc(
 ): Promise<ProcRun> {
   const opts = typeof optsOrTimeout === "number" ? { timeoutMs: optsOrTimeout } : optsOrTimeout;
   const timeoutMs = opts.timeoutMs ?? 20_000;
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     const child = spawn(bin, args, { cwd: opts.cwd, env: opts.env ?? process.env, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "", stderr = "", done = false, timedOut = false, spawnError: string | null = null;
+    let reapTimer: ReturnType<typeof setTimeout> | undefined;
     const finish = (code: number | null, signal: NodeJS.Signals | null): void => {
       if (done) return;
       done = true;
       clearTimeout(timer);
+      if (reapTimer) clearTimeout(reapTimer);
       resolve({ code, signal, timedOut, spawnError, stdout, stderr, json: parseJsonObj(stdout), errJson: parseJsonObj(stderr), finishedAtMs: Date.now() });
+    };
+    const fail = (err: Error): void => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (reapTimer) clearTimeout(reapTimer);
+      reject(err);
     };
     const timer = setTimeout(() => {
       timedOut = true;
-      try { child.kill("SIGKILL"); } catch {}
-      setTimeout(() => finish(null, "SIGKILL"), 1500).unref();
+      try {
+        if (child.pid) killProcessStrict(child.pid, "SIGKILL");
+      } catch (kErr) {
+        fail(kErr instanceof Error ? kErr : new Error(String(kErr)));
+        return;
+      }
+      reapTimer = setTimeout(() => fail(new Error(`timed-out process (${bin}) failed to close after SIGKILL`)), 2000);
     }, timeoutMs);
     child.stdout?.setEncoding("utf8");
     child.stdout?.on("data", (c: string) => { stdout += c; });

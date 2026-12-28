@@ -55,22 +55,11 @@ const DEFAULT_CONFIG = {
 
 function printUsage(stream = process.stdout) {
   stream.write([
-    "Usage: node scripts/bench_loopd.mjs [options]", "", "Options:",
-    "  --markdown              Render GitHub-Flavored Markdown tables (default)",
-    "  --json                  Render machine-readable JSON report to stdout",
-    "  --ci-gate               Fail if any loopctl/warm-UDS P95 >= 15 ms, any frozen 16/32/64 tier fails, or busyErrors > 0",
-    "  --legacy-repo <path>    Optional external legacy checkout for live CLI & O_EXCL runs",
-    "  --runs <n>              Cold-start CLI iterations per command (default: 25)",
-    "  --warm-ops <n>          Warm persistent UDS sequential RPC count (default: 1000)",
-    "  --agents <csv>          Contention concurrency tiers (default: 16,32,64)",
-    "  --ops-per-agent <n>     Writes per concurrent agent (default: 20)",
-    "  --baseline-cap-ms <n>   Safety cap in ms for live legacy O_EXCL tier (default: 20000)",
-    "  --p95-limit-ms <n>      CI gate P95 threshold in ms (default: 15, max: 15)",
-    "  --flush-ms <n>          loopd WAL group-commit flush window in ms (default: 2)",
-    "  --max-batch <n>         loopd WAL max batch size (default: 64)",
-    "  --daemon/--loopctl/--cli-fallback/--python <path>",
-    "  --self-test             Run standalone harness self-test (mock UDS + stats + gate)",
-    "  -h, --help              Show this help", "",
+    "Usage: node scripts/bench_loopd.mjs [options]", "",
+    "  --markdown | --json | --ci-gate | --self-test | -h, --help",
+    "  --legacy-repo <path> | --runs <n> | --warm-ops <n> | --agents <csv> | --ops-per-agent <n>",
+    "  --baseline-cap-ms <n> | --p95-limit-ms <n> (<=15) | --flush-ms <n> | --max-batch <n>",
+    "  --daemon | --loopctl | --cli-fallback | --python <path>", "",
   ].join("\n"));
 }
 
@@ -571,15 +560,25 @@ export function evaluateCiGate(report, p95LimitMs = CI_MAX_P95_MS) {
   if (Array.isArray(report.config?.agents)) for (const a of report.config.agents) if (isPosInt(a)) reqTiers.add(a);
   const seen = new Set();
   for (const t of tiers) {
-    if (!isPosInt(t?.agents)) { failures.push(`invalid tier agents (${String(t?.agents)})`); continue; }
-    seen.add(t.agents);
+    if (!isPosInt(t?.agents) || !isPosInt(t?.ops_per_agent) || !isPosInt(t?.planned_ops) || t.planned_ops !== t.agents * t.ops_per_agent) {
+      failures.push(`invalid tier plan (agents=${String(t?.agents)}, ops=${String(t?.ops_per_agent)}, planned=${String(t?.planned_ops)})`);
+      continue;
+    }
     const ld = t.loopd_wal_group_commit;
-    if (!ld || ld.status === "skipped") failures.push(`loopd tier (${t.agents} agents) skipped: ${ld?.reason ?? "missing"}`);
-    else {
-      if (!isNonNegInt(ld.busy_errors)) failures.push(`tier ${t.agents} invalid busy_errors (${String(ld.busy_errors)})`); else totalBusy += ld.busy_errors;
-      if (ld.status !== "ok") failures.push(`loopd ${t.agents}-agent tier status=${ld.status}`);
-      if (!isPosInt(ld.planned_ops) || !isPosInt(ld.completed_ops) || !isNonNegInt(ld.failed_ops)) failures.push(`loopd ${t.agents}-agent tier invalid op counts`);
-      else if (ld.failed_ops > 0 || ld.completed_ops !== ld.planned_ops) failures.push(`loopd ${t.agents}-agent tier completed ${ld.completed_ops}/${ld.planned_ops} (${ld.failed_ops} failed)`);
+    if (!ld || ld.status === "skipped") { failures.push(`loopd tier (${t.agents} agents) skipped: ${ld?.reason ?? "missing"}`); continue; }
+    if (ld.agents !== t.agents || ld.ops_per_agent !== t.ops_per_agent || ld.planned_ops !== t.planned_ops) {
+      failures.push(`loopd tier mismatch (${t.agents}x${t.ops_per_agent}=${t.planned_ops} vs measured ${String(ld.agents)}x${String(ld.ops_per_agent)}=${String(ld.planned_ops)})`);
+      continue;
+    }
+    seen.add(t.agents);
+    if (!isNonNegInt(ld.busy_errors)) failures.push(`tier ${t.agents} invalid busy_errors (${String(ld.busy_errors)})`); else totalBusy += ld.busy_errors;
+    if (ld.status !== "ok") failures.push(`loopd ${t.agents}-agent tier status=${ld.status}`);
+    if (!isPosInt(ld.planned_ops) || !isPosInt(ld.completed_ops) || !isNonNegInt(ld.failed_ops)) failures.push(`loopd ${t.agents}-agent tier invalid op counts`);
+    else if (ld.failed_ops > 0 || ld.completed_ops !== ld.planned_ops) failures.push(`loopd ${t.agents}-agent tier completed ${ld.completed_ops}/${ld.planned_ops} (${ld.failed_ops} failed)`);
+    if (!isFiniteMetric(ld.ops_per_sec) || ld.ops_per_sec <= 0 || !isFiniteMetric(ld.wall_ms) || ld.wall_ms <= 0) failures.push(`loopd ${t.agents}-agent tier invalid throughput/wall_ms`);
+    const lat = ld.latency;
+    if (!lat || !isPosInt(lat.count) || lat.count !== ld.completed_ops || !isNonNegInt(lat.errors ?? 0) || (lat.errors ?? 0) > 0 || !isFiniteMetric(lat.p50_ms) || !isFiniteMetric(lat.p95_ms)) {
+      failures.push(`loopd ${t.agents}-agent tier invalid contention latency metrics`);
     }
   }
   for (const exp of reqTiers) if (!seen.has(exp)) failures.push(`loopd required contention tier (${exp} agents) missing`);
@@ -667,7 +666,7 @@ async function runSelfTest(tracker) {
     if (warm.status !== "ok" || warm.combined.count !== 60) throw new Error(`Warm UDS failed: ${JSON.stringify(warm)}`);
     const mkTier = (agents) => {
       const ref = FROZEN_LEGACY_BASELINE.contention.tiers[agents], p = agents * 20;
-      return { agents, ops_per_agent: 20, planned_ops: p, baseline_o_excl: ref, loopd_wal_group_commit: { status: "ok", agents, ops_per_agent: 20, planned_ops: p, completed_ops: p, failed_ops: 0, wall_ms: 90, ops_per_sec: p / 0.09, busy_errors: 0, avg_batch_size: Math.min(agents, 14.5), max_batch_size: agents, latency: summarizeLatencies([4.2, 4.8, 5.9]) }, throughput_speedup: computeSpeedup(p / 0.09, ref.ops_per_sec) };
+      return { agents, ops_per_agent: 20, planned_ops: p, baseline_o_excl: ref, loopd_wal_group_commit: { status: "ok", agents, ops_per_agent: 20, planned_ops: p, completed_ops: p, failed_ops: 0, wall_ms: 90, ops_per_sec: p / 0.09, busy_errors: 0, avg_batch_size: Math.min(agents, 14.5), max_batch_size: agents, latency: { ...summarizeLatencies([4.2, 4.8, 5.9]), count: p } }, throughput_speedup: computeSpeedup(p / 0.09, ref.ops_per_sec) };
     };
     const rep = {
       timestamp: new Date().toISOString(), environment: collectEnvironment(), config: { agents: [...CI_REQUIRED_CONCURRENCY_TIERS] },
@@ -696,12 +695,14 @@ async function runSelfTest(tracker) {
     if (!red.failures.some((f) => f.includes("64 agents"))) throw new Error("Expected 64 agents missing");
     mustFail("relaxed_limit", rep, 25.0, "exceeds frozen CI ceiling");
     mustFail("short_warm", { ...rep, benchmark_1_cold_start: { ...rep.benchmark_1_cold_start, warm_uds: { ...warm, ops: 2, combined: { count: 2, errors: 0, p95_ms: 1 }, by_method: { "goal.get": { count: 1, errors: 0, p95_ms: 1 }, "task.add": { count: 1, errors: 0, p95_ms: 1 } } } } }, CI_MAX_P95_MS, "lease.acquire");
-    mustFail("malformed_count", { ...rep, benchmark_2_contention: { ...rep.benchmark_2_contention, tiers: rep.benchmark_2_contention.tiers.map((t, i) => (i === 0 ? { ...t, loopd_wal_group_commit: { ...t.loopd_wal_group_commit, planned_ops: 320.5 } } : t)) } }, CI_MAX_P95_MS, "invalid op counts");
+    mustFail("malformed_count", { ...rep, benchmark_2_contention: { ...rep.benchmark_2_contention, tiers: rep.benchmark_2_contention.tiers.map((t, i) => (i === 0 ? { ...t, loopd_wal_group_commit: { ...t.loopd_wal_group_commit, completed_ops: 320.5 } } : t)) } }, CI_MAX_P95_MS, "invalid op counts");
+    mustFail("swapped_tier", { ...rep, benchmark_2_contention: { ...rep.benchmark_2_contention, tiers: rep.benchmark_2_contention.tiers.map((t, i) => (i === 2 ? { ...t, loopd_wal_group_commit: rep.benchmark_2_contention.tiers[0].loopd_wal_group_commit } : t)) } }, CI_MAX_P95_MS, "tier mismatch");
+    mustFail("bad_contention_metric", { ...rep, benchmark_2_contention: { ...rep.benchmark_2_contention, tiers: rep.benchmark_2_contention.tiers.map((t, i) => (i === 0 ? { ...t, loopd_wal_group_commit: { ...t.loopd_wal_group_commit, ops_per_sec: Number.NaN, latency: { ...t.loopd_wal_group_commit.latency, p95_ms: null } } } : t)) } }, CI_MAX_P95_MS, "invalid throughput");
     mustFail("non_finite", { ...rep, benchmark_1_cold_start: { ...rep.benchmark_1_cold_start, loopctl_go: { ...rep.benchmark_1_cold_start.loopctl_go, commands: { ...rep.benchmark_1_cold_start.loopctl_go.commands, goal_create: { status: "ok", stats: { count: 3, errors: 0, p95_ms: Number.NaN } } } } } }, CI_MAX_P95_MS, "non-finite");
 
     const md = formatMarkdown(rep);
     if (!md.includes("Benchmark 1") || !md.includes("Benchmark 2") || !md.includes("loopx@09706894") || !md.includes("PASS")) throw new Error("Markdown missing sections");
-    return { self_test: "PASS", frozen_baseline_ref: FROZEN_LEGACY_BASELINE.ref, mock_uds_warm_60_ops: warm.combined, ci_gate_pass_check: rep.ci_gate.passed, ci_gate_fail_catch_count: badGate.failures.length, negative_controls_passed: 9, markdown_bytes: Buffer.byteLength(md, "utf8") };
+    return { self_test: "PASS", frozen_baseline_ref: FROZEN_LEGACY_BASELINE.ref, mock_uds_warm_60_ops: warm.combined, ci_gate_pass_check: rep.ci_gate.passed, ci_gate_fail_catch_count: badGate.failures.length, negative_controls_passed: 11, markdown_bytes: Buffer.byteLength(md, "utf8") };
   } finally { await new Promise((r) => server.close(r)); }
 }
 

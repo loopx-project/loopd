@@ -33,17 +33,18 @@ npm ci && make build
 node loopd/dist/server/daemon.js \
   --socket /tmp/loopd.sock --db /tmp/loopd.sqlite --sweep-interval-ms 5000 &
 
-# 2. 通过 loopctl 创建目标、构建任务及独立评审门禁（verify.register_gate）
+# 2. 通过 loopctl 创建目标、构建任务、独立评审门禁（verify.register_gate）及绑定评审任务
 export LOOPD_SOCKET=/tmp/loopd.sock
 ./bin/loopctl health
 ./bin/loopctl goal create --id g-demo --title "harden-wal-engine" --status active
 ./bin/loopctl task add --id t-1 --goal g-demo --title "implement-fix" --role builder --tags backend
 ./bin/loopctl task add --id t-2 --goal g-demo --title "add-regression" --role builder --tags backend
 ./bin/loopctl verify register-gate --id gate-rev --goal g-demo --task-id t-1 --name "review-t1" --require-independent-reviewer
+./bin/loopctl task add --id t-rev --goal g-demo --title "review-t1" --role reviewer --depends-on t-1 --payload '{"target_task_id":"t-1","gate_id":"gate-rev"}'
 
-# 3. 启动并行隔离 worktree 构建工作器、独立评审工作器，并完成目标终态迁移
-./bin/loop-runner --goal g-demo --workers 2 --role-filter builder --repo .
-./bin/loop-runner --goal g-demo --mode reviewer --gate-id gate-rev --owner reviewer-1 --repo .
+# 3. 启动有界隔离 worktree 构建工作器、单次独立评审工作器（--once），并完成目标终态迁移
+./bin/loop-runner --goal g-demo --workers 2 --max-tasks 2 --role-filter builder --repo .
+./bin/loop-runner --goal g-demo --mode reviewer --gate-id gate-rev --role-filter reviewer --owner reviewer-1 --once --repo .
 ./bin/loopctl goal transition g-demo verifying && ./bin/loopctl goal transition g-demo completed
 
 # 4. 运行单元测试、确定性故障仿真（DST）、性能门禁、棘轮与 ABBA 自测

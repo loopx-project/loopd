@@ -300,10 +300,15 @@ def check_base_ref(
 ) -> list[dict[str, Any]]:
     if not isinstance(base_ref, str) or not base_ref.strip():
         return [_v("base_ref_invalid", "blank --base-ref is forbidden", base_ref=base_ref)]
-    proc = subprocess.run(["git", "-C", str(repo), "show", f"{base_ref}:{cfg_rel}"], capture_output=True, check=False)
+    rev = subprocess.run(["git", "-C", str(repo), "rev-parse", "--verify", "--end-of-options", f"{base_ref}^{{commit}}"], capture_output=True, check=False)
+    if rev.returncode != 0:
+        err = rev.stderr.decode("utf-8", "replace").strip() or f"git rev-parse exited {rev.returncode}"
+        return [_v("base_ref_unavailable", f"failed to resolve base commit '{base_ref}': {err}", base_ref=base_ref, config=cfg_rel)]
+    resolved_sha = rev.stdout.decode("utf-8", "replace").strip()
+    proc = subprocess.run(["git", "-C", str(repo), "show", f"{resolved_sha}:{cfg_rel}"], capture_output=True, check=False)
     if proc.returncode != 0:
         err = proc.stderr.decode("utf-8", "replace").strip() or f"git show exited {proc.returncode}"
-        return [_v("base_ref_unavailable", f"failed to read '{base_ref}:{cfg_rel}': {err}", base_ref=base_ref, config=cfg_rel)]
+        return [_v("base_ref_unavailable", f"failed to read '{resolved_sha}:{cfg_rel}': {err}", base_ref=base_ref, config=cfg_rel)]
     try:
         base_cfg = json.loads(proc.stdout.decode("utf-8"))
     except Exception as exc:
@@ -397,7 +402,7 @@ def run_self_test() -> dict[str, Any]:
         _req(check_base_ref(repo, cfg_rel, base_cfg, base_sha) == [], "same base pass")
         _req(check_base_ref(repo, cfg_rel, v05_cfg, base_sha) == [], "v0.4->v0.5 pass")
         checks += 2
-        for ref, want in (("refs/heads/nope-999", "base_ref_unavailable"), ("", "base_ref_invalid"), ("   ", "base_ref_invalid"), (bad_json_sha, "base_ref_invalid")):
+        for ref, want in (("refs/heads/nope-999", "base_ref_unavailable"), (f"{base_sha}^{{tree}}", "base_ref_unavailable"), ("HEAD^{tree}", "base_ref_unavailable"), ("", "base_ref_invalid"), ("   ", "base_ref_invalid"), (bad_json_sha, "base_ref_invalid")):
             _req(any(v["check"] == want for v in check_base_ref(repo, cfg_rel, base_cfg, ref)), f"bad base {ref!r}")
             checks += 1
         for sha, mk in inc_shas:

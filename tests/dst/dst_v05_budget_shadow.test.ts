@@ -8,57 +8,25 @@ import { safeRmDir, shortTmpDir, spawnDaemon, stopDaemon, UdsRpcClient, withRoDb
 import { VirtualClock } from "./virtual_clock.ts";
 
 type ReservationState = "active" | "settled" | "released";
-interface ShadowReservation {
-  effectId: string;
-  turnId: string | null;
-  units: number;
-  state: ReservationState;
-  signature: string;
-  originalResult: Record<string, unknown> | null;
-}
-interface ShadowSpend {
-  effectId: string;
-  units: number;
-  voided: boolean;
-  signature: string;
-  originalResult: Record<string, unknown> | null;
-}
+interface ShadowReservation { effectId: string; turnId: string | null; units: number; state: ReservationState; signature: string; originalResult: Record<string, unknown> | null; }
+interface ShadowSpend { effectId: string; units: number; voided: boolean; signature: string; originalResult: Record<string, unknown> | null; }
 interface BudgetObservation {
-  limit_units: number;
-  spent_units: number;
-  reserved_units: number;
-  remaining_units: number;
-  active_reservation_ids: readonly string[];
-  settled_reservation_ids: readonly string[];
-  released_reservation_ids: readonly string[];
-  active_entry_count: number;
-  voided_entry_ids: readonly string[];
+  limit_units: number; spent_units: number; reserved_units: number; remaining_units: number;
+  active_reservation_ids: readonly string[]; settled_reservation_ids: readonly string[]; released_reservation_ids: readonly string[];
+  active_entries: ReadonlyArray<readonly [string, number]>; voided_entry_ids: readonly string[];
 }
 
-const stripReplayed = (obj: Record<string, unknown>): Record<string, unknown> => {
-  const copy = { ...obj };
-  delete copy.replayed;
-  return copy;
-};
+const stripReplayed = (o: Record<string, unknown>): Record<string, unknown> => { const c = { ...o }; delete c.replayed; return c; };
 
-/** Pure-JS independent Map reference oracle (Gate 0 Sec 6.5). Zero kernel imports; computes predictions BEFORE dispatch. */
+/** Pure-JS independent Map reference oracle (Sec 6.5; zero kernel imports). */
 class BudgetShadowOracle {
   readonly limit: number;
   readonly reservations = new Map<string, ShadowReservation>();
   readonly spends = new Map<string, ShadowSpend>();
   readonly turnStatus = new Map<string, "running" | "settled">();
-  private conservativeDebitSeq = 0;
-
-  admittedReserves = 0;
-  admittedSpends = 0;
-  settledReservations = 0;
-  releasedReservations = 0;
-  voidedSpends = 0;
-  rejectedOverBudget = 0;
-  unknownConservativeDebits = 0;
-  cooperativeReleases = 0;
-  terminalResRejects = 0;
-  changedPayloadRejects = 0;
+  admittedReserves = 0; admittedSpends = 0; settledReservations = 0; releasedReservations = 0;
+  voidedSpends = 0; rejectedOverBudget = 0; unknownConservativeDebits = 0;
+  cooperativeReleases = 0; terminalResRejects = 0; changedPayloadRejects = 0;
 
   constructor(limit: number) { this.limit = limit; }
 
@@ -68,7 +36,7 @@ class BudgetShadowOracle {
   canAdmit(units: number, settlingReservedUnits = 0): boolean { return this.effectiveSpent() + (this.outstandingReserved() - settlingReservedUnits) + units <= this.limit; }
   activeReservationsForTurn(turnId: string): ShadowReservation[] { return [...this.reservations.values()].filter((r) => r.state === "active" && r.turnId === turnId); }
   reservationIdsInState(st: ReservationState): string[] { return [...this.reservations.values()].filter((r) => r.state === st).map((r) => r.effectId).sort(); }
-  activeSpendCount(): number { let n = 0; for (const s of this.spends.values()) if (!s.voided) n += 1; return n; }
+  activeEntryAmounts(): Array<[string, number]> { return [...this.spends.values()].filter((s) => !s.voided).map((s) => [s.effectId, s.units] as [string, number]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)); }
   voidedSpendIds(): string[] { return [...this.spends.values()].filter((s) => s.voided).map((s) => s.effectId).sort(); }
 
   registerTurn(turnId: string): void { this.turnStatus.set(turnId, "running"); }
@@ -108,8 +76,8 @@ class BudgetShadowOracle {
     let debited = 0;
     for (const r of this.activeReservationsForTurn(turnId)) {
       r.state = "settled";
-      const syntheticId = `unknown-debit:${turnId}:${r.effectId}:${++this.conservativeDebitSeq}`;
-      this.spends.set(syntheticId, { effectId: syntheticId, units: r.units, voided: false, signature: String(r.units), originalResult: null });
+      const entryId = `unknown:${r.effectId}`;
+      this.spends.set(entryId, { effectId: entryId, units: r.units, voided: false, signature: String(r.units), originalResult: null });
       this.unknownConservativeDebits += 1;
       debited += r.units;
     }
@@ -133,7 +101,8 @@ class BudgetShadowOracle {
     assert.deepEqual([...obs.active_reservation_ids].sort(), this.reservationIdsInState("active"), `${label}: active reservation set mismatch`);
     assert.deepEqual([...obs.settled_reservation_ids].sort(), this.reservationIdsInState("settled"), `${label}: settled reservation set mismatch`);
     assert.deepEqual([...obs.released_reservation_ids].sort(), this.reservationIdsInState("released"), `${label}: released reservation set mismatch`);
-    assert.equal(obs.active_entry_count, this.activeSpendCount(), `${label}: active spend cardinality mismatch`);
+    const sortedObs = [...obs.active_entries].map(([k, v]) => [k, v] as [string, number]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+    assert.deepEqual(sortedObs, this.activeEntryAmounts(), `${label}: nonvoid effect->amount map mismatch`);
     assert.deepEqual([...obs.voided_entry_ids].sort(), this.voidedSpendIds(), `${label}: voided spend set mismatch`);
   }
 }
@@ -147,32 +116,24 @@ function queryBudgetTables(db: DatabaseSync, goalId: string) {
     else if (r.status === "released") released.push(r.effect_id);
     else throw new Error(`unexpected reservation status ${r.status}`);
   }
-  const entryCount = Number((db.prepare("SELECT COUNT(*) AS n FROM budget_entries WHERE goal_id = ? AND voided = 0").get(goalId) as { n: number }).n);
+  const activeEntries = (db.prepare("SELECT effect_id, units FROM budget_entries WHERE goal_id = ? AND voided = 0 ORDER BY effect_id").all(goalId) as Array<{ effect_id: string; units: number }>)
+    .map((r) => [r.effect_id, Number(r.units)] as [string, number]);
   const voidedIds = (db.prepare("SELECT effect_id FROM budget_entries WHERE goal_id = ? AND voided = 1 ORDER BY effect_id").all(goalId) as Array<{ effect_id: string }>).map((r) => r.effect_id);
-  return { active, settled, released, entryCount, voidedIds };
+  return { active, settled, released, activeEntries, voidedIds };
 }
 
-async function observeBudget(call: RpcCall, engine: WalEngineLike, goalId: string): Promise<BudgetObservation> {
-  const st = unwrapObj(await call("budget.status", { goal_id: goalId }), "budget");
-  const sql = engine.read((db) => queryBudgetTables(db, goalId));
+function buildObs(st: Record<string, unknown>, sql: ReturnType<typeof queryBudgetTables>): BudgetObservation {
   return {
     limit_units: Number(st.limit_units), spent_units: Number(st.spent_units),
     reserved_units: Number(st.reserved_units), remaining_units: Number(st.remaining_units),
     active_reservation_ids: sql.active, settled_reservation_ids: sql.settled,
-    released_reservation_ids: sql.released, active_entry_count: sql.entryCount, voided_entry_ids: sql.voidedIds,
+    released_reservation_ids: sql.released, active_entries: sql.activeEntries, voided_entry_ids: sql.voidedIds,
   };
 }
-
-async function observeBudgetLive(c: UdsRpcClient, dbPath: string, goalId: string): Promise<BudgetObservation> {
-  const st = unwrapObj(await c.callOk("budget.status", { goal_id: goalId }), "budget");
-  const sql = withRoDb(dbPath, (db) => queryBudgetTables(db, goalId));
-  return {
-    limit_units: Number(st.limit_units), spent_units: Number(st.spent_units),
-    reserved_units: Number(st.reserved_units), remaining_units: Number(st.remaining_units),
-    active_reservation_ids: sql.active, settled_reservation_ids: sql.settled,
-    released_reservation_ids: sql.released, active_entry_count: sql.entryCount, voided_entry_ids: sql.voidedIds,
-  };
-}
+const observeBudget = async (call: RpcCall, engine: WalEngineLike, goalId: string) =>
+  buildObs(unwrapObj(await call("budget.status", { goal_id: goalId }), "budget"), engine.read((db) => queryBudgetTables(db, goalId)));
+const observeBudgetLive = async (c: UdsRpcClient, dbPath: string, goalId: string) =>
+  buildObs(unwrapObj(await c.callOk("budget.status", { goal_id: goalId }), "budget"), withRoDb(dbPath, (db) => queryBudgetTables(db, goalId)));
 
 test("DST v0.5 budget_shadow #1: exact concurrent 7+2+2 reserve race, terminal-res rejection & changed-payload spend", async () => {
   const tmpDir = shortTmpDir("ldst-v5-bs1-"), clock = new VirtualClock(1_700_500_000_000);
@@ -208,6 +169,7 @@ test("DST v0.5 budget_shadow #1: exact concurrent 7+2+2 reserve race, terminal-r
     const sp0Rep = await call("budget.spend", { goal_id: goalId, effect_id: "sp0", units: 5, reservation_effect_id: "r0" });
     assert.equal(sp0Rep.replayed, true);
     assert.deepEqual(stripReplayed(sp0Rep), stripReplayed(sp0));
+    oracle.assertMatchesObservation(await observeBudget(call, engine, goalId), "after_sp0_replay");
     await assert.rejects(() => call("budget.spend", { goal_id: goalId, effect_id: "sp0", units: 6, reservation_effect_id: "r0" }), (e: unknown) => errorCode(e) === "CONFLICT");
     oracle.assertMatchesObservation(await observeBudget(call, engine, goalId), "after_sp0_changed_payload");
 
@@ -221,6 +183,7 @@ test("DST v0.5 budget_shadow #1: exact concurrent 7+2+2 reserve race, terminal-r
     oracle.recordReleaseById(winners[0]!.id);
     oracle.assertMatchesObservation(await observeBudget(call, engine, goalId), "after_release_winner");
     assert.equal((await call("budget.release", { effect_id: winners[0]!.id })).already_released, true);
+    oracle.assertMatchesObservation(await observeBudget(call, engine, goalId), "after_release_idempotent");
     await assert.rejects(() => call("budget.spend", { goal_id: goalId, effect_id: "sp-reuse-rel", units: 1, reservation_effect_id: winners[0]!.id }), (e: unknown) => errorCode(e) === "CONFLICT");
     oracle.assertMatchesObservation(await observeBudget(call, engine, goalId), "after_spend_released_res");
 
@@ -339,6 +302,10 @@ test("DST v0.5 budget_shadow #2: 80-trace randomized interleavings vs independen
             const out = await call("budget.spend", { goal_id: goalId, effect_id: effId, units });
             assert.equal(out.replayed, false);
             oracle.recordSpend(effId, units, String(units), [], out);
+            await check(`step=${step}:spend_standalone`);
+            const rep = await call("budget.spend", { goal_id: goalId, effect_id: effId, units });
+            assert.equal(rep.replayed, true);
+            assert.deepEqual(stripReplayed(rep), stripReplayed(out));
           } else {
             await assert.rejects(() => call("budget.spend", { goal_id: goalId, effect_id: effId, units }), (e: unknown) => errorCode(e) === "BUDGET_EXCEEDED");
             oracle.rejectedOverBudget += 1;
@@ -357,7 +324,7 @@ test("DST v0.5 budget_shadow #2: 80-trace randomized interleavings vs independen
             }
           }
         } else if (action === "spend_replay_and_reuse") {
-          const explicit = [...oracle.spends.values()].filter((s) => !s.effectId.startsWith("unknown-debit:"));
+          const explicit = [...oracle.spends.values()].filter((s) => !s.effectId.startsWith("unknown:"));
           if (explicit.length > 0) {
             const rec = ctx.rng.pick(explicit);
             const [uStr, resRef] = rec.signature.split("|");
@@ -391,7 +358,7 @@ test("DST v0.5 budget_shadow #2: 80-trace randomized interleavings vs independen
             await assert.rejects(() => call("budget.release", { effect_id: rec.effectId }), (e: unknown) => errorCode(e) === "CONFLICT");
           }
         } else if (action === "void_spend") {
-          const explicit = [...oracle.spends.values()].filter((s) => !s.effectId.startsWith("unknown-debit:"));
+          const explicit = [...oracle.spends.values()].filter((s) => !s.effectId.startsWith("unknown:"));
           if (explicit.length > 0) {
             const rec = ctx.rng.pick(explicit);
             if (!rec.voided) { assert.equal((await call("budget.void", { effect_id: rec.effectId })).voided, true); oracle.recordVoid(rec.effectId); }
@@ -479,14 +446,17 @@ test("DST v0.5 budget_shadow #3: daemon restart & replay with REAL SQLite observ
         await c.callOk("budget.configure", { goal_id: goalId, limit_units: 50 });
         const r1 = await c.callOk("budget.admit", { goal_id: goalId, units: 15, reserve: true, effect_id: "res-1" });
         oracle.recordReserve("res-1", null, 15, "15", r1);
+        oracle.assertMatchesObservation(await observeBudgetLive(c, dbPath, goalId), "pre_restart_r1");
         const r2 = await c.callOk("budget.admit", { goal_id: goalId, units: 10, reserve: true, effect_id: "res-2" });
         oracle.recordReserve("res-2", null, 10, "10", r2);
+        oracle.assertMatchesObservation(await observeBudgetLive(c, dbPath, goalId), "pre_restart_r2");
         const sp1 = await c.callOk("budget.spend", { goal_id: goalId, effect_id: "sp-1", units: 12, reservation_effect_id: "res-1" });
         oracle.recordSpend("sp-1", 12, "12", ["res-1"], sp1);
+        oracle.assertMatchesObservation(await observeBudgetLive(c, dbPath, goalId), "pre_restart_sp1");
       } finally { c.close(); }
     }
 
-    // Restart live daemon WITHOUT rebuilding oracle; inspect ACTUAL SQLite rows post-restart!
+    // Restart live daemon WITHOUT rebuilding oracle; inspect ACTUAL SQLite rows BEFORE and AFTER each replay!
     await stopDaemon(sock, daemon);
     daemon = await spawnDaemon(sock, dbPath, ["--sweep-interval-ms", "0"]);
 
@@ -495,17 +465,18 @@ test("DST v0.5 budget_shadow #3: daemon restart & replay with REAL SQLite observ
     {
       const c = await UdsRpcClient.connect(sock);
       try {
+        oracle.assertMatchesObservation(await observeBudgetLive(c, dbPath, goalId), "post_restart_before_replay");
         const repR2 = await c.callOk("budget.admit", { goal_id: goalId, units: 10, reserve: true, effect_id: "res-2" });
         assert.equal(repR2.replayed, true);
         assert.deepEqual(stripReplayed(repR2), stripReplayed(oracle.reservations.get("res-2")!.originalResult!));
+        oracle.assertMatchesObservation(await observeBudgetLive(c, dbPath, goalId), "post_restart_after_repR2");
         const repSp1 = await c.callOk("budget.spend", { goal_id: goalId, effect_id: "sp-1", units: 12, reservation_effect_id: "res-1" });
         assert.equal(repSp1.replayed, true);
         assert.deepEqual(stripReplayed(repSp1), stripReplayed(oracle.spends.get("sp-1")!.originalResult!));
 
         preReleaseObs = await observeBudgetLive(c, dbPath, goalId);
-        oracle.assertMatchesObservation(preReleaseObs, "post_restart_replay");
+        oracle.assertMatchesObservation(preReleaseObs, "post_restart_after_repSp1");
 
-        // Now perform real release of res-2 on live daemon, update oracle, observe real post-release DB!
         await c.callOk("budget.release", { effect_id: "res-2" });
         oracle.recordReleaseById("res-2");
         postReleaseObs = await observeBudgetLive(c, dbPath, goalId);
@@ -514,11 +485,8 @@ test("DST v0.5 budget_shadow #3: daemon restart & replay with REAL SQLite observ
     }
 
     // Gate 0 Sec 6.5 ALL 4 mandatory negative controls using the exact same comparison routine on observed snapshots!
-    // 1. Omitting a release (feed pre-release snapshot where res-2 is still active against post-release oracle).
     assert.throws(() => oracle.assertMatchesObservation(preReleaseObs, "neg_omit_release"), /reserved=|active reservation/);
-    // 2. Double-applying a spend (+12 extra spend).
-    assert.throws(() => oracle.assertMatchesObservation({ ...postReleaseObs, spent_units: postReleaseObs.spent_units + 12, remaining_units: postReleaseObs.remaining_units - 12, active_entry_count: postReleaseObs.active_entry_count + 1 }, "neg_double_spend"), /spent=/);
-    // 3. Expiring the wrong reservation (active set contains res-X instead of res-Y).
+    assert.throws(() => oracle.assertMatchesObservation({ ...postReleaseObs, spent_units: postReleaseObs.spent_units + 12, remaining_units: postReleaseObs.remaining_units - 12, active_entries: [...postReleaseObs.active_entries, ["sp-dup", 12]] }, "neg_double_spend"), /spent=/);
     const oracle3 = new BudgetShadowOracle(50);
     oracle3.recordReserve("res-X", null, 10, "10");
     oracle3.recordReserve("res-Y", null, 10, "10");
@@ -526,9 +494,8 @@ test("DST v0.5 budget_shadow #3: daemon restart & replay with REAL SQLite observ
     assert.throws(() => oracle3.assertMatchesObservation({
       limit_units: 50, spent_units: 0, reserved_units: 10, remaining_units: 40,
       active_reservation_ids: ["res-X"], settled_reservation_ids: [], released_reservation_ids: ["res-Y"],
-      active_entry_count: 0, voided_entry_ids: [],
+      active_entries: [], voided_entry_ids: [],
     }, "neg_wrong_expiry"), /active reservation set mismatch/);
-    // 4. Reporting one extra unit of available capacity.
     assert.throws(() => oracle.assertMatchesObservation({ ...postReleaseObs, remaining_units: postReleaseObs.remaining_units + 1 }, "neg_extra_avail"), /available=/);
   } finally {
     await stopDaemon(sock, daemon);

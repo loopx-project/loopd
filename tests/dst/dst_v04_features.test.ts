@@ -270,9 +270,12 @@ test("DST v0.4 #6: 6-signal RunawayGuard (abab_action_cycle, exact_action_repeat
     assert.ok(((await c.callOk("turn.ledger", { goal_id: goalId })).events as Array<{ kind: string }>).some((e) => e.kind === "circuit_breaker.tripped"));
 
     const g2 = `g-run2-${sfx}`; await c.callOk("goal.create", { id: g2, title: "Other 3 signals", status: "active" });
-    assert.equal((await drive(g2, [1, 2, 3].map((i) => ({ action_key: `a-${i}`, result_key: "same", state_changed: false })))).kind, "exact_result_repeat");
-    assert.equal((await drive(g2, [1, 2, 3].map((i) => ({ action_key: `e-${i}`, result_key: `r-${i}`, error_family: "ECONNREFUSED", state_changed: false })))).kind, "same_error_family");
-    assert.equal((await drive(g2, [1, 2, 3, 4].map((i) => ({ action_key: `u-${i}`, result_key: `ur-${i}`, state_changed: false, artifact_changed: false })))).kind, "unchanged_progress_repeat");
+    const sigRes = await drive(g2, [1, 2, 3].map((i) => ({ action_key: `a-${i}`, result_key: "same", state_changed: false })));
+    assert.equal(sigRes.triggered, true); assert.equal(sigRes.kind, "exact_result_repeat");
+    const sigErr = await drive(g2, [1, 2, 3].map((i) => ({ action_key: `e-${i}`, result_key: `r-${i}`, error_family: "ECONNREFUSED", state_changed: false })));
+    assert.equal(sigErr.triggered, true); assert.equal(sigErr.kind, "same_error_family");
+    const sigUnch = await drive(g2, [1, 2, 3, 4].map((i) => ({ action_key: `u-${i}`, result_key: `ur-${i}`, state_changed: false, artifact_changed: false })));
+    assert.equal(sigUnch.triggered, true); assert.equal(sigUnch.kind, "unchanged_progress_repeat");
     history.push({ step: "all_6_signals_verified" });
   });
 });

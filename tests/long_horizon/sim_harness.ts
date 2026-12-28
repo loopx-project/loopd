@@ -1,25 +1,23 @@
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, writeFileSync } from "node:fs";
 import http from "node:http";
-import net from "node:net";
-import os from "node:os";
+import type net from "node:net";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { fileURLToPath } from "node:url";
 
 import { createDstRng, deriveSeed, resolveDstSeed, unwrapObj, type DstRng } from "../dst/rng.ts";
+import {
+  killProcessStrict, safeRmDir, shortTmpDir, sleep, spawnDaemon, stopDaemon,
+  UdsRpcClient as BaseUdsClient, waitForExitBounded, withRoDb,
+  type DaemonExit, type DaemonHandle, type RpcError, type RpcResponse,
+} from "../dst/uds_harness.ts";
 import { VirtualClock } from "../dst/virtual_clock.ts";
 
-export { createDstRng, deriveSeed, resolveDstSeed, unwrapObj, VirtualClock, type DstRng };
+export { createDstRng, deriveSeed, resolveDstSeed, sleep, unwrapObj, VirtualClock, type DaemonExit, type DstRng, type RpcError, type RpcResponse };
 
-export interface RpcError { code: string; message: string; details?: Record<string, unknown>; }
-export interface RpcResponse { id: string | null; ok: boolean; result?: Record<string, unknown>; error?: RpcError; }
-export interface DaemonExit { code: number | null; signal: NodeJS.Signals | null; }
 export type MockFaultMode =
   | "ok" | "rate_limit_429" | "overloaded_529" | "ambiguous_hang"
   | "context_wall" | "infinite_loop" | "no_progress_spin" | "reward_hack";
-
 export interface MockTurnRequest {
   goal_id: string; task_id: string; turn_id: string; worker_id: string;
   attempt: number; fault?: MockFaultMode; tokens_hint?: number; delay_ms?: number;
@@ -35,7 +33,6 @@ export interface ScenarioReport {
   redlines: Record<string, boolean>; metrics: Record<string, number | string | boolean>;
 }
 
-export const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 export const asEvents = (r: Record<string, unknown>): Array<Record<string, unknown>> => (r.events as Array<Record<string, unknown>>) ?? [];
 export const asTasks = (r: Record<string, unknown>): Array<Record<string, unknown>> => (r.tasks as Array<Record<string, unknown>>) ?? [];
 
@@ -46,168 +43,58 @@ export function percentile(values: readonly number[], p: number): number {
 }
 
 export class UdsRpcClient {
-  private readonly socket: net.Socket;
-  private buffer = "";
-  private nextId = 1;
-  private readonly pending = new Map<string, { resolve: (r: RpcResponse) => void; reject: (e: Error) => void }>();
-  private closed = false;
-
-  private constructor(socket: net.Socket) {
-    this.socket = socket;
-    socket.setEncoding("utf8");
-    socket.on("data", (chunk: string) => {
-      this.buffer += chunk;
-      for (let nl = this.buffer.indexOf("\n"); nl !== -1; nl = this.buffer.indexOf("\n")) {
-        const line = this.buffer.slice(0, nl).trim();
-        this.buffer = this.buffer.slice(nl + 1);
-        if (!line) continue;
-        const msg = JSON.parse(line) as RpcResponse;
-        const entry = msg.id ? this.pending.get(msg.id) : undefined;
-        if (entry) { this.pending.delete(msg.id!); entry.resolve(msg); }
-      }
-    });
-    const failAll = (err: Error): void => {
-      this.closed = true;
-      for (const [, p] of this.pending) p.reject(err);
-      this.pending.clear();
-    };
-    socket.on("error", failAll);
-    socket.on("close", () => failAll(new Error("UDS socket closed")));
-  }
-
-  static connect(socketPath: string): Promise<UdsRpcClient> {
-    return new Promise((resolve, reject) => {
-      const sock = net.createConnection(socketPath);
-      const onErr = (err: Error): void => { sock.destroy(); reject(err); };
-      sock.once("error", onErr);
-      sock.once("connect", () => { sock.off("error", onErr); resolve(new UdsRpcClient(sock)); });
-    });
-  }
-
-  call(method: string, params: Record<string, unknown> = {}, timeoutMs = 8000): Promise<RpcResponse> {
-    if (this.closed) return Promise.reject(new Error("UDS client closed"));
-    const id = `lh-${this.nextId++}`;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`RPC timeout (${timeoutMs}ms): ${method}`)); }, timeoutMs);
-      this.pending.set(id, {
-        resolve: (res) => { clearTimeout(timer); resolve(res); },
-        reject: (err) => { clearTimeout(timer); reject(err); },
-      });
-      this.socket.write(`${JSON.stringify({ id, method, params })}\n`);
-    });
-  }
-
-  async callOk(method: string, params: Record<string, unknown> = {}, timeoutMs = 8000): Promise<Record<string, unknown>> {
-    const res = await this.call(method, params, timeoutMs);
-    if (!res.ok) throw new Error(`RPC ${method} failed: ${JSON.stringify(res.error)}`);
-    return res.result ?? {};
-  }
-
-  async callExpectError(method: string, params: Record<string, unknown>, expectedCode: string): Promise<RpcError> {
-    const res = await this.call(method, params);
-    assert.equal(res.ok, false, `Expected ${method} -> ${expectedCode}, succeeded: ${JSON.stringify(res.result)}`);
-    assert.equal(res.error?.code, expectedCode, `Expected ${expectedCode} for ${method}, got ${JSON.stringify(res.error)}`);
-    return res.error!;
-  }
-
+  private readonly inner: BaseUdsClient;
+  private constructor(inner: BaseUdsClient) { this.inner = inner; }
+  static async connect(socketPath: string): Promise<UdsRpcClient> { return new UdsRpcClient(await BaseUdsClient.connect(socketPath)); }
+  call(method: string, params: Record<string, unknown> = {}, timeoutMs = 8000): Promise<RpcResponse> { return this.inner.call(method, params, timeoutMs); }
+  callOk(method: string, params: Record<string, unknown> = {}, timeoutMs = 8000): Promise<Record<string, unknown>> { return this.inner.callOk(method, params, timeoutMs); }
+  callExpectError(method: string, params: Record<string, unknown>, expectedCode: string): Promise<RpcError> { return this.inner.callErr(method, params, expectedCode); }
   async latestSeq(goalId: string, afterSeq: number): Promise<{ seq: number; events: Array<Record<string, unknown>> }> {
     const res = await this.callOk("turn.ledger", { goal_id: goalId, after_seq: afterSeq, limit: 1000 });
-    const events = asEvents(res);
-    return { seq: res.next_seq !== null && res.next_seq !== undefined ? Number(res.next_seq) : afterSeq, events };
+    return { seq: res.next_seq !== null && res.next_seq !== undefined ? Number(res.next_seq) : afterSeq, events: asEvents(res) };
   }
-
-  close(): void { this.closed = true; this.socket.destroy(); }
+  close(): void { this.inner.close(); }
 }
 
 export class LiveLoopd {
   readonly tmpDir: string;
   readonly socketPath: string;
   readonly dbPath: string;
-  private child: ChildProcess | null = null;
-  private exitPromise: Promise<DaemonExit> | null = null;
-  private stderr: string[] = [];
+  private handle: DaemonHandle | null = null;
   private readonly clients = new Set<UdsRpcClient>();
 
   constructor(prefix: string) {
-    const base = os.tmpdir().length <= 64 ? os.tmpdir() : "/tmp";
-    this.tmpDir = mkdtempSync(path.join(base, `lh-${prefix}-`));
+    this.tmpDir = shortTmpDir(`lh-${prefix}-`);
     this.socketPath = path.join(this.tmpDir, "d.sock");
     this.dbPath = path.join(this.tmpDir, "loopd.sqlite");
   }
-
-  get pid(): number { assert.ok(this.child?.pid, "loopd not running"); return this.child.pid; }
-
-  async start(): Promise<void> {
-    const entry = fileURLToPath(new URL("../../loopd/dist/server/daemon.js", import.meta.url));
-    assert.ok(existsSync(entry), `compiled loopd daemon missing at ${entry}`);
-    this.stderr = [];
-    const child = spawn(
-      process.execPath,
-      [entry, "--socket", this.socketPath, "--db", this.dbPath, "--flush-ms", "1", "--max-batch", "64", "--no-pid-file"],
-      { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env } },
-    );
-    this.child = child;
-    child.stderr?.setEncoding("utf8");
-    child.stderr?.on("data", (c: string) => this.stderr.push(c));
-    this.exitPromise = new Promise<DaemonExit>((r) => child.once("exit", (code, signal) => r({ code, signal })));
-    const deadline = Date.now() + 8000;
-    while (Date.now() < deadline) {
-      if (child.exitCode !== null || child.signalCode !== null) throw new Error(`loopd exited prematurely: ${this.stderr.join("")}`);
-      try {
-        const probe = await UdsRpcClient.connect(this.socketPath);
-        try {
-          const h = await probe.callOk("system.health");
-          if (h.status === "ok" && Number(h.pid) === child.pid && Number(h.schema_version) >= 2) return;
-        } finally { probe.close(); }
-      } catch { await sleep(20); }
-    }
-    throw new Error(`loopd failed system.health on ${this.socketPath}: ${this.stderr.join("")}`);
-  }
-
+  get pid(): number { assert.ok(this.handle?.pid, "loopd not running"); return this.handle.pid; }
+  async start(): Promise<void> { this.handle = await spawnDaemon(this.socketPath, this.dbPath); }
   async connect(): Promise<UdsRpcClient> { const c = await UdsRpcClient.connect(this.socketPath); this.clients.add(c); return c; }
   closeAllClients(): void { for (const c of this.clients) c.close(); this.clients.clear(); }
-
   async sigkill(): Promise<number> {
-    const killedPid = this.pid, exitP = this.exitPromise!;
-    process.kill(killedPid, "SIGKILL");
-    const exited = await exitP;
+    const h = this.handle!;
+    assert.ok(h, "loopd not running");
+    killProcessStrict(h.pid, "SIGKILL");
+    const exited = await waitForExitBounded(h.exitPromise, 5000, "lh loopd");
     this.closeAllClients();
-    this.child = null;
-    this.exitPromise = null;
+    this.handle = null;
     assert.equal(exited.signal, "SIGKILL", `expected SIGKILL exit, got ${JSON.stringify(exited)}`);
-    return killedPid;
+    return h.pid;
   }
-
   async restart(): Promise<number> { await this.start(); return this.pid; }
   openDbReadOnly(): DatabaseSync { return new DatabaseSync(this.dbPath, { readOnly: true }); }
-
   verifySqliteIntegrity(): { integrity: string; walMode: string } {
-    const db = this.openDbReadOnly();
-    try {
-      return {
-        integrity: String((db.prepare("PRAGMA integrity_check").get() as { integrity_check: string }).integrity_check),
-        walMode: String((db.prepare("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode).toLowerCase(),
-      };
-    } finally { db.close(); }
+    return withRoDb(this.dbPath, (db) => ({
+      integrity: String((db.prepare("PRAGMA integrity_check").get() as { integrity_check: string }).integrity_check),
+      walMode: String((db.prepare("PRAGMA journal_mode").get() as { journal_mode: string }).journal_mode).toLowerCase(),
+    }));
   }
-
   async cleanup(): Promise<void> {
     this.closeAllClients();
-    if (this.child && this.child.exitCode === null && this.child.signalCode === null) {
-      try {
-        const bye = await UdsRpcClient.connect(this.socketPath);
-        try { await bye.call("system.shutdown", {}, 1500); } catch {} finally { bye.close(); }
-      } catch {}
-      const exitP = this.exitPromise ?? Promise.resolve({ code: null, signal: null });
-      const ok = await Promise.race([exitP.then(() => true), sleep(1500).then(() => false)]);
-      if (!ok && this.child.exitCode === null && this.child.signalCode === null) {
-        try { process.kill(this.child.pid!, "SIGKILL"); } catch {}
-        await exitP;
-      }
-    }
-    this.child = null;
-    this.exitPromise = null;
-    rmSync(this.tmpDir, { recursive: true, force: true });
+    await stopDaemon(this.socketPath, this.handle);
+    this.handle = null;
+    safeRmDir(this.tmpDir);
   }
 }
 

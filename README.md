@@ -24,28 +24,29 @@ Models can organize their own exploration, but they cannot self-grant authority,
 
 ## Quickstart
 
-Prerequisites: **Daemon runtime** Node.js `>= 24.19.0`; **full source build** adds Go `>= 1.24.0`; **contributor ratchet** uses system `python3` (stdlib only).
+Prerequisites: **Runtime** Node.js `>= 24.19.0`; **source build** adds Go `>= 1.24.0`; **ratchet** uses system `python3` (stdlib only).
 
 ```bash
 npm ci && make build
 
-# 1. Start the daemon (default --auth-mode trusted_local, --sync normal; use --sync full for power-loss safety)
+# 1. Start daemon (--auth-mode trusted_local, --sync normal; add --sync full for power-loss safety)
 node loopd/dist/server/daemon.js --socket /tmp/loopd.sock --db /tmp/loopd.sqlite --sweep-interval-ms 5000 &
 
-# 2. Seed a goal, builder tasks, and an independent verifier gate (verify.register_gate)
+# 2. Seed goal, builder tasks, independent verifier gate (verify.register_gate), and bound review task
 export LOOPD_SOCKET=/tmp/loopd.sock
 ./bin/loopctl health
 ./bin/loopctl goal create --id g-demo --title "harden-wal-engine" --status active
 ./bin/loopctl task add --id t-1 --goal g-demo --title "implement-fix" --role builder --tags backend
 ./bin/loopctl task add --id t-2 --goal g-demo --title "add-regression" --role builder --tags backend
 ./bin/loopctl verify register-gate --id gate-rev --goal g-demo --task-id t-1 --name "review-t1" --require-independent-reviewer
+./bin/loopctl task add --id t-rev --goal g-demo --title "review-t1" --role reviewer --depends-on t-1 --payload '{"target_task_id":"t-1","gate_id":"gate-rev"}'
 
-# 3. Run parallel builders, independent reviewer, and close the goal
-./bin/loop-runner --goal g-demo --workers 2 --role-filter builder --repo .
-./bin/loop-runner --goal g-demo --mode reviewer --gate-id gate-rev --owner reviewer-1 --repo .
+# 3. Run bounded builders, independent reviewer (--once), and close the goal
+./bin/loop-runner --goal g-demo --workers 2 --max-tasks 2 --role-filter builder --repo .
+./bin/loop-runner --goal g-demo --mode reviewer --gate-id gate-rev --role-filter reviewer --owner reviewer-1 --once --repo .
 ./bin/loopctl goal transition g-demo verifying && ./bin/loopctl goal transition g-demo completed
 
-# 4. Run unit tests, deterministic simulation (DST), latency gate, ratchet & ABBA self-tests
+# 4. Run unit tests, DST, latency gate, ratchet & ABBA self-tests
 ./bin/loopctl shutdown
 make test dst bench ratchet
 node --no-warnings scripts/experiment_ratchet.mjs --self-test
@@ -70,7 +71,7 @@ node --no-warnings scripts/experiment_ratchet.mjs --self-test
 ## Verified Scoreboard
 
 <!-- SCOREBOARD:START -->
-> Verified live (`2026-12-27`, Linux x64, 4 vCPU AMD EPYC 7K62, Node `v24.19.0`, Go `1.26.6`) via `node --no-warnings scripts/bench_loopd.mjs --markdown --ci-gate` (`PASS`, exit `0`; short-window latency/contention microbenchmark, not a 72h autonomy proof). Legacy baseline: frozen `loopx@09706894` on the same host.
+> Verified live (`2026-12-27`, Linux x64, 4 vCPU AMD EPYC 7K62, Node `v24.19.0`, Go `1.26.6`) via `node --no-warnings scripts/bench_loopd.mjs --markdown --ci-gate` (`PASS`; microbenchmark, not 72h autonomy). Baseline: frozen `loopx@09706894`.
 
 ### CLI Cold-Start & Warm UDS Latency (25 cold runs/cmd; 1,000 warm UDS RPCs)
 
@@ -89,7 +90,7 @@ node --no-warnings scripts/experiment_ratchet.mjs --self-test
 | 32 (`640/640`) | `69.2 ops/s` (`1,876.53 ms`) | **`7,471.3 ops/s`** (`4.00 / 5.75 ms`) | `27.9 / 32` | **`0`** | **`108.0x`** |
 | 64 (`1,280/1,280`) | `71.0 ops/s` (`4,420.40 ms`) | **`12,291.3 ops/s`** (`5.14 / 8.95 ms`) | `55.7 / 64` | **`0`** | **`173.1x`** |
 
-> **Footprint & Gates (`v0.5`)**: `<= 8,750` core LOC (`<= 12k` hard cap), `0` runtime deps, `4` blocking CI jobs + trailer-parsed DCO · Ratchet **PASS** (`<= 42k` total LOC, `<= 1.95 MB` / `2.2 MiB` hard cap, monotonic forbidden sets, bounded `assets/*.svg`).
+> **Footprint (`v0.5`)**: `<= 8,750` core LOC (`<= 12k` hard cap), `0` runtime deps, `4` blocking CI jobs + trailer DCO · Ratchet **PASS** (`<= 42k` LOC, `<= 1.95 MB`, monotonic forbidden sets, bounded `assets/*.svg`).
 <!-- SCOREBOARD:END -->
 
 ## Roadmap (`v0.5 → v1.0`)

@@ -38,7 +38,7 @@ for arg in "$@"; do
   case "$arg" in -C|-c|--git-dir|--work-tree) SKIP=1; continue;; -*) continue;; *) SUBCMD="$arg"; break;; esac
 done
 if [ -n "\${FAULT_GIT_LOG:-}" ]; then
-  case "$SUBCMD" in update-ref|branch|checkout|push|reset|merge) printf '%s\\n' "$*" >> "$FAULT_GIT_LOG";; esac
+  printf '%s\\n' "$*" >> "$FAULT_GIT_LOG"
 fi
 if [ "$SUBCMD" = "commit" ] && [ "\${FAULT_GIT_FAIL_COMMIT:-0}" = "1" ]; then
   [ -n "\${FAULT_WITNESS:-}" ] && printf 'commit_failed\\n' > "$FAULT_WITNESS"
@@ -51,9 +51,13 @@ if [ "$SUBCMD" = "diff" ] && [ "\${FAULT_GIT_PARTIAL_DIFF:-0}" = "1" ]; then
 fi
 if [ "$SUBCMD" = "diff" ] && [ -n "\${FAULT_GIT_SLOW_DIFF_SEC:-}" ]; then
   [ -n "\${FAULT_GIT_SLOW_MARKER:-}" ] && printf 'entered\\n' > "$FAULT_GIT_SLOW_MARKER"
-  [ -n "\${FAULT_TIMING_LOG:-}" ] && printf 'start:%s\\n' "$(date +%s%3N)" >> "$FAULT_TIMING_LOG"
-  sleep "$FAULT_GIT_SLOW_DIFF_SEC"
-  [ -n "\${FAULT_TIMING_LOG:-}" ] && printf 'end:%s\\n' "$(date +%s%3N)" >> "$FAULT_TIMING_LOG"
+  if [ -n "\${FAULT_TIMING_LOG:-}" ]; then
+    printf 'start:%s\\n' "$(date +%s%3N)" >> "$FAULT_TIMING_LOG"
+    sleep "$FAULT_GIT_SLOW_DIFF_SEC"
+    printf 'end:%s\\n' "$(date +%s%3N)" >> "$FAULT_TIMING_LOG"
+  else
+    exec sleep "$FAULT_GIT_SLOW_DIFF_SEC"
+  fi
 fi
 if [ "$SUBCMD" = "update-ref" ] && [ "\${FAULT_GIT_COLLIDE_RECOVERY_REF:-0}" = "1" ]; then
   GIT_C="" ; PREV="" ; REF=""
@@ -82,15 +86,24 @@ exec "$REAL_GIT" "$@"
   return shimDir;
 }
 
-interface ObservedRpc { method: string; effectId: string; tsMs: number; ok?: boolean; }
+const canonJson = (v: unknown): string => {
+  if (v === null || typeof v !== "object") return JSON.stringify(v);
+  if (Array.isArray(v)) return `[${v.map(canonJson).join(",")}]`;
+  const o = v as Record<string, unknown>;
+  return `{${Object.keys(o).sort().map((k) => `${JSON.stringify(k)}:${canonJson(o[k])}`).join(",")}}`;
+};
+
+interface ObservedRpc { method: string; effectId: string; paramsJson: string; tsMs: number; deliveredOk?: boolean; deliveredReplayed?: boolean; }
 interface RunnerFaultProxy {
-  socketPath: string; requests: ObservedRpc[]; renewSuccessTs: number[]; firstRenewRejectTs: number | null;
-  droppedAcks: number; droppedEffectIds: string[]; rejectedRenews: number; close(): Promise<void>;
+  socketPath: string; requests: ObservedRpc[]; renewSuccessTs: number[];
+  firstRenewRejectSeq: number | null; firstRenewRejectTs: number | null;
+  droppedAcks: number; droppedEffectIds: string[]; rejectedRenews: number;
+  close(): Promise<void>;
 }
 
-async function startRunnerUdsProxy(proxySock: string, targetSock: string, opts: { dropMethodAck?: string; dropCount?: number; failRenewWhenMarkerExists?: string } = {}): Promise<RunnerFaultProxy> {
+async function startRunnerUdsProxy(proxySock: string, targetSock: string, opts: { dropMethodAck?: string; dropCount?: number; rewriteAcquireTtlMs?: number } = {}): Promise<RunnerFaultProxy> {
   const requests: ObservedRpc[] = [], renewSuccessTs: number[] = [], droppedEffectIds: string[] = [], sockets = new Set<net.Socket>();
-  let droppedAcks = 0, rejectedRenews = 0, firstRenewRejectTs: number | null = null, dropsScheduled = 0;
+  let droppedAcks = 0, rejectedRenews = 0, firstRenewRejectSeq: number | null = null, firstRenewRejectTs: number | null = null, dropsScheduled = 0;
   const maxDrops = opts.dropCount ?? (opts.dropMethodAck ? 1 : 0);
   const server = net.createServer((cSock) => {
     sockets.add(cSock); const uSock = net.createConnection(targetSock); sockets.add(uSock);
@@ -105,15 +118,14 @@ async function startRunnerUdsProxy(proxySock: string, targetSock: string, opts: 
         let req: { id?: string; method?: string; params?: Record<string, unknown> };
         try { req = JSON.parse(line); } catch { uSock.write(`${line}\n`); continue; }
         const method = String(req.method ?? ""), effectId = typeof req.params?.effect_id === "string" ? req.params.effect_id : "";
-        const rec: ObservedRpc = { method, effectId, tsMs: Date.now() };
+        const rec: ObservedRpc = { method, effectId, paramsJson: canonJson(req.params ?? {}), tsMs: Date.now() };
         requests.push(rec); if (typeof req.id === "string") pendingReq.set(req.id, rec);
-        if (method === "lease.renew" && opts.failRenewWhenMarkerExists && existsSync(opts.failRenewWhenMarkerExists)) {
-          rejectedRenews += 1; if (firstRenewRejectTs === null) firstRenewRejectTs = Date.now(); rec.ok = false;
-          cSock.write(`${JSON.stringify({ id: req.id ?? null, ok: false, error: { code: "LEASE_EXPIRED", message: "injected lease loss", details: { reason: "LEASE_NOT_CURRENT" } } })}\n`);
-          continue;
+        let wireLine = line;
+        if (method === "lease.acquire" && opts.rewriteAcquireTtlMs && req.params) {
+          wireLine = JSON.stringify({ ...req, params: { ...req.params, ttl_ms: opts.rewriteAcquireTtlMs } });
         }
         if (opts.dropMethodAck && method === opts.dropMethodAck && dropsScheduled < maxDrops && typeof req.id === "string") { dropsScheduled += 1; pendingDrop.set(req.id, effectId); }
-        uSock.write(`${line}\n`);
+        uSock.write(`${wireLine}\n`);
       }
     });
     uSock.on("data", (ch: string) => {
@@ -123,8 +135,21 @@ async function startRunnerUdsProxy(proxySock: string, targetSock: string, opts: 
         let resp: RpcResponse; try { resp = JSON.parse(line); } catch { cSock.write(`${line}\n`); continue; }
         if (typeof resp.id === "string") {
           const tr = pendingReq.get(resp.id);
-          if (tr) { tr.ok = resp.ok; if (tr.method === "lease.renew" && resp.ok === true) renewSuccessTs.push(Date.now()); pendingReq.delete(resp.id); }
-          if (pendingDrop.has(resp.id) && resp.ok === true) { droppedAcks += 1; droppedEffectIds.push(pendingDrop.get(resp.id)!); pendingDrop.delete(resp.id); cleanup(); return; }
+          if (pendingDrop.has(resp.id) && resp.ok === true) {
+            droppedAcks += 1; droppedEffectIds.push(pendingDrop.get(resp.id)!); pendingDrop.delete(resp.id); pendingReq.delete(resp.id); cleanup(); return;
+          }
+          if (tr) {
+            tr.deliveredOk = resp.ok;
+            tr.deliveredReplayed = Boolean(resp.result?.replayed);
+            if (tr.method === "lease.renew") {
+              if (resp.ok === true) renewSuccessTs.push(Date.now());
+              else {
+                rejectedRenews += 1;
+                if (firstRenewRejectSeq === null) { firstRenewRejectSeq = requests.length; firstRenewRejectTs = Date.now(); }
+              }
+            }
+            pendingReq.delete(resp.id);
+          }
         }
         cSock.write(`${line}\n`);
       }
@@ -135,7 +160,8 @@ async function startRunnerUdsProxy(proxySock: string, targetSock: string, opts: 
   await new Promise<void>((res, rej) => { server.once("error", rej); server.listen(proxySock, () => res()); });
   return {
     socketPath: proxySock, requests, renewSuccessTs, droppedEffectIds,
-    get firstRenewRejectTs() { return firstRenewRejectTs; }, get droppedAcks() { return droppedAcks; }, get rejectedRenews() { return rejectedRenews; },
+    get firstRenewRejectSeq() { return firstRenewRejectSeq; }, get firstRenewRejectTs() { return firstRenewRejectTs; },
+    get droppedAcks() { return droppedAcks; }, get rejectedRenews() { return rejectedRenews; },
     close: () => { for (const s of sockets) s.destroy(); sockets.clear(); return new Promise((r) => server.close(() => r())); },
   };
 }
@@ -194,11 +220,16 @@ test("DST v0.5 runner_faults #1: shared-workdir refusal + unified preserve-failu
             env: { ...process.env, PATH: `${shimDir}:${process.env.PATH ?? ""}`, FAULT_WITNESS: wit, FAULT_GIT_COLLIDE_OID: baseSha, ...(cfg.env ?? {}) },
           });
           assertAppExit(run1, 1, `preserve ${cfg.id}`);
-          if (cfg.artFile) assert.equal(readFileSync(art, "utf8"), "blocking-regular-file\n"); else assert.ok(existsSync(wit));
+          if (cfg.artFile) {
+            assert.equal(readFileSync(art, "utf8"), "blocking-regular-file\n");
+            assert.match(run1.stderr, /not a directory|ENOTDIR|preserve_failed/i, `${cfg.id}: missing artifact write-failure diagnostic`);
+          } else assert.ok(existsSync(wit));
           const rec = parseRecoveryRequiredEvent(run1.stderr);
           assert.ok(rec && rec.failure_class === "preserve_failed");
           const wt = String(rec.worktree_path ?? "");
           assert.ok(path.isAbsolute(wt) && readFileSync(path.join(wt, cfg.file), "utf8") === cfg.bytes);
+          const stateMarker = JSON.parse(readFileSync(path.join(path.dirname(wt), "state.json"), "utf8")) as { cleanup_allowed: boolean };
+          assert.equal(stateMarker.cleanup_allowed, false, `${cfg.id}: state.json must record cleanup_allowed=false`);
           assert.equal(proxy.requests.some((r) => r.method === "task.complete"), false);
           const taskRow = unwrapObj(await admin.callOk("task.get", { id: `t-${cfg.id}` }), "task");
           assert.equal(taskRow.status, "failed");
@@ -252,28 +283,52 @@ test("DST v0.5 runner_faults #2: P1-02 slow-preserve renewals, lease-loss + real
         } finally { await proxy.close(); }
       });
 
-      await t.test("P1-02 fault + real successor overlap: lease loss cancels preserve, retains bytes, protects shared refs & successor", async () => {
+      await t.test("P1-02 fault + real live successor overlap: overlap barrier, cancellation witness, zero-grace exclusion & complete git log", async () => {
         const repo = path.join(tmpDir, "repo-hb-loss"), art = path.join(tmpDir, "art-hb-loss"), baseSha = initGitRepo(repo);
         git(repo, ["branch", "loopd-work/t-hb-loss-a1", baseSha]);
+        const snapshotSharedRefs = () => git(repo, ["for-each-ref", "--format=%(refname) %(objectname)", "refs/heads/loopd-work/"]);
+        const initialSharedRefs = snapshotSharedRefs();
         const marker = path.join(tmpDir, "entered.flag"), gitLog = path.join(tmpDir, "git-ref.log"), pSock = path.join(tmpDir, "p-loss.sock");
-        const proxy = await startRunnerUdsProxy(pSock, sock, { failRenewWhenMarkerExists: marker });
+        // Skew server lease TTL to 350ms while stale worker believes 2400ms (next renew at 1200ms) -> real server expiry & live overlap!
+        const proxy = await startRunnerUdsProxy(pSock, sock, { rewriteAcquireTtlMs: 350 });
         try {
           await admin.callOk("goal.create", { id: "g-hb-loss", title: "Loss", status: "active" });
           await admin.callOk("task.add", { id: "t-hb-loss", goal_id: "g-hb-loss", title: "Overlap", max_attempts: 3 });
-          const staleP = spawnProc(runnerBin, bArgs(pSock, "g-hb-loss", "b-stale", repo, art, "printf 'stale-work\\n' > stale.txt", ["--lease-ttl-ms", "450"]), {
-            env: { ...process.env, PATH: `${shimDir}:${process.env.PATH ?? ""}`, FAULT_GIT_SLOW_DIFF_SEC: "2.5", FAULT_GIT_SLOW_MARKER: marker, FAULT_GIT_LOG: gitLog },
-          });
-          await waitUntil(async () => proxy.rejectedRenews >= 1, "proxy rejects renew", 6000);
-          await sleep(500); await admin.callOk("lease.sweep_expired", { backoff_ms: 1 }); await sleep(10);
+          let staleExited = false;
+          const staleP = spawnProc(runnerBin, bArgs(pSock, "g-hb-loss", "b-stale", repo, art, "printf 'stale-work\\n' > stale.txt", ["--lease-ttl-ms", "2400"]), {
+            env: { ...process.env, PATH: `${shimDir}:${process.env.PATH ?? ""}`, FAULT_GIT_SLOW_DIFF_SEC: "5.0", FAULT_GIT_SLOW_MARKER: marker, FAULT_GIT_LOG: gitLog },
+          }).then((r) => { staleExited = true; return r; });
+
+          await waitUntil(async () => existsSync(marker), "stale enters preserve", 6000);
+          // Natural server lease expiry & real overlapping successor claim WHILE stale worker is STILL ALIVE!
+          await waitUntil(async () => {
+            const sw = await admin.callOk("lease.sweep_expired", { backoff_ms: 1 });
+            return (sw.reclaimed_tasks as string[]).includes("t-hb-loss");
+          }, "stale lease naturally expired and reclaimed", 4000);
+          await sleep(10);
           const succP = spawnProc(runnerBin, bArgs(sock, "g-hb-loss", "b-succ", repo, art, "printf 'successor-work\\n' > successor.txt", ["--lease-ttl-ms", "5000"]));
+          await waitUntil(async () => {
+            const tr = unwrapObj(await admin.callOk("task.get", { id: "t-hb-loss" }), "task");
+            return tr.owner === "b-succ" || tr.status === "completed";
+          }, "successor claim overlap", 4000);
+          assert.equal(staleExited, false, "stale worker must still be alive during successor claim overlap");
+
+          // Stale worker's next real lease.renew hits daemon -> REAL LEASE_EXPIRED cancels 5.0s git diff promptly!
           const [staleRun, succRun] = await Promise.all([staleP, succP]);
+          assert.ok(proxy.firstRenewRejectSeq !== null && proxy.firstRenewRejectTs !== null, "daemon must deliver real LEASE_EXPIRED");
+          assert.ok(staleRun.finishedAtMs - proxy.firstRenewRejectTs < 2000, "stale worker failed to cancel 5.0s preserve promptly");
           assertAppExit(staleRun, (c) => c !== 0, "stale worker"); assertAppExit(succRun, 0, "successor");
           const rec = parseRecoveryRequiredEvent(staleRun.stderr);
           assert.ok(rec && rec.failure_class === "lease_lost" && readFileSync(path.join(String(rec.worktree_path), "stale.txt"), "utf8") === "stale-work\n");
-          const afterLoss = proxy.requests.filter((r) => proxy.firstRenewRejectTs !== null && r.tsMs > proxy.firstRenewRejectTs + 20);
-          for (const m of ["turn.settle", "task.complete", "task.fail", "verify.record_result"]) assert.equal(afterLoss.some((r) => r.method === m), false);
-          assert.equal(git(repo, ["rev-parse", "refs/heads/loopd-work/t-hb-loss-a1"]), baseSha);
-          if (existsSync(gitLog)) assert.equal(readFileSync(gitLog, "utf8").includes("loopd-work/"), false);
+
+          // Strict ZERO-grace sequential exclusion of all terminal mutations after LEASE_EXPIRED!
+          const afterLoss = proxy.requests.slice(proxy.firstRenewRejectSeq);
+          for (const m of ["turn.settle", "task.complete", "task.fail", "task.requeue", "verify.record_result"]) {
+            assert.equal(afterLoss.some((r) => r.method === m), false, `post-loss ${m} forbidden`);
+          }
+          assert.equal(existsSync(gitLog), true, "complete git shim log must exist");
+          assert.equal(readFileSync(gitLog, "utf8").includes("loopd-work/"), false, "unauthorized loopd-work ref write logged");
+          assert.equal(snapshotSharedRefs(), initialSharedRefs, "shared loopd-work/* OIDs changed");
           assert.equal(unwrapObj(await admin.callOk("task.get", { id: "t-hb-loss" }), "task").status, "completed");
           const compEv = ((await admin.callOk("turn.ledger", { goal_id: "g-hb-loss", kind: "task.completed", limit: 10 })).events as Array<{ payload?: { result?: { subject_sha?: string } } }>)[0];
           assert.equal(git(repo, ["show", `${String(compEv?.payload?.result?.subject_sha ?? "")}:successor.txt`]), "successor-work");
@@ -292,7 +347,12 @@ test("DST v0.5 runner_faults #2: P1-02 slow-preserve renewals, lease-loss + real
             assertAppExit(await spawnProc(runnerBin, bArgs(pSock, `g-${id}`, `b-${id}`, repo, art, `printf 'x\\n' >> ${JSON.stringify(cntF)} && printf 'ok\\n' > w_${id}.txt`, ["--reserve-units", "10"])), 0, method);
             assert.equal(proxy.droppedAcks, 1);
             const mReqs = proxy.requests.filter((r) => r.method === method);
-            assert.ok(mReqs.length >= 2 && mReqs[0]!.effectId.length > 0 && mReqs.every((r) => r.effectId === mReqs[0]!.effectId));
+            assert.ok(mReqs.length >= 2 && mReqs.length <= 3, `${method}: expected 2..3 attempts (<=2 retries), got ${mReqs.length}`);
+            assert.ok(mReqs[mReqs.length - 1]!.tsMs - mReqs[0]!.tsMs <= 5000, `${method}: retries exceeded 5s window`);
+            assert.ok(mReqs[0]!.effectId.length > 0 && mReqs.every((r) => r.effectId === mReqs[0]!.effectId && r.paramsJson === mReqs[0]!.paramsJson), `${method}: retries must match exact normalized params`);
+            const lastReq = mReqs[mReqs.length - 1]!;
+            assert.equal(lastReq.deliveredOk, true, `${method}: final replay must succeed`);
+            assert.equal(lastReq.deliveredReplayed, true, `${method}: final retry must be idempotent replay`);
             assert.equal(readFileSync(cntF, "utf8").trim().split("\n").filter(Boolean).length, 1);
             assert.equal(unwrapObj(await admin.callOk("task.get", { id: `t-${id}` }), "task").status, "completed");
             const b = unwrapObj(await admin.callOk("budget.status", { goal_id: `g-${id}` }), "budget");
@@ -301,7 +361,7 @@ test("DST v0.5 runner_faults #2: P1-02 slow-preserve renewals, lease-loss + real
         });
       }
 
-      await t.test("P1-06 unrecoverable ACK-loss fails closed with rpc_outcome_unknown and retains worktree", async () => {
+      await t.test("P1-06 unrecoverable ACK-loss fails closed with bounded <=2 retries, rpc_outcome_unknown & mutation/heartbeat cessation", async () => {
         const repo = path.join(tmpDir, "repo-unrec"), art = path.join(tmpDir, "art-unrec"), pSock = path.join(tmpDir, "p-unrec.sock");
         initGitRepo(repo);
         const proxy = await startRunnerUdsProxy(pSock, sock, { dropMethodAck: "budget.spend", dropCount: 10 });
@@ -309,11 +369,20 @@ test("DST v0.5 runner_faults #2: P1-02 slow-preserve renewals, lease-loss + real
           await admin.callOk("goal.create", { id: "g-unrec", title: "Unrec", status: "active" });
           await admin.callOk("budget.configure", { goal_id: "g-unrec", limit_units: 100 });
           await admin.callOk("task.add", { id: "t-unrec", goal_id: "g-unrec", title: "Unrec" });
-          const run = await spawnProc(runnerBin, bArgs(pSock, "g-unrec", "b-unrec", repo, art, "printf 'unrec-work\\n' > unrec.txt", ["--reserve-units", "10"]));
-          assertAppExit(run, 1, "unrecoverable ACK loss"); assert.ok(proxy.droppedAcks >= 2);
+          const run = await spawnProc(runnerBin, bArgs(pSock, "g-unrec", "b-unrec", repo, art, "printf 'unrec-work\\n' > unrec.txt", ["--reserve-units", "10", "--lease-ttl-ms", "400"]));
+          assertAppExit(run, 1, "unrecoverable ACK loss");
+          const spendReqs = proxy.requests.filter((r) => r.method === "budget.spend");
+          assert.ok(spendReqs.length >= 2 && spendReqs.length <= 3, `expected bounded <=2 retries (2..3 attempts), got ${spendReqs.length}`);
+          assert.ok(spendReqs[spendReqs.length - 1]!.tsMs - spendReqs[0]!.tsMs <= 5000);
+          assert.ok(spendReqs.every((r) => r.paramsJson === spendReqs[0]!.paramsJson));
+          const reqCountAtExit = proxy.requests.length;
+          await sleep(300);
+          assert.equal(proxy.requests.length, reqCountAtExit, "mutations/heartbeats must cease after unresolved uncertainty");
           const rec = parseRecoveryRequiredEvent(run.stderr);
           assert.ok(rec && rec.failure_class === "rpc_outcome_unknown" && readFileSync(path.join(String(rec.worktree_path), "unrec.txt"), "utf8") === "unrec-work\n");
-          for (const m of ["task.complete", "budget.release", "budget.void", "turn.settle"]) assert.equal(proxy.requests.some((r) => r.method === m), false);
+          for (const m of ["task.complete", "task.fail", "task.requeue", "budget.release", "budget.void", "turn.settle", "verify.record_result"]) {
+            assert.equal(proxy.requests.some((r) => r.method === m), false, `unrecoverable unknown must not call ${m}`);
+          }
           assert.notEqual(unwrapObj(await admin.callOk("task.get", { id: "t-unrec" }), "task").status, "completed");
         } finally { await proxy.close(); }
       });
@@ -335,6 +404,11 @@ test("DST v0.5 runner_faults #3: P1-03..05 complete review fault matrix with exa
       await admin.callOk("goal.create", { id: goalId, title: "Review matrix", status: "active" });
       await admin.callOk("task.add", { id: "t-build-src", goal_id: goalId, title: "Builder", role: "builder" });
       assertAppExit(await spawnProc(runnerBin, bArgs(sock, goalId, "builder-src", repoDir, artDir, "printf 'feature-v2\\n' > feature.txt", ["--role-filter", "builder"])), 0, "seed builder");
+      // Witness active cleanup positive control: confirmed builder run actively removed its temporary worktree!
+      const gitCommon = path.resolve(repoDir, git(repoDir, ["rev-parse", "--git-common-dir"]));
+      const buildTurn = withRoDb(dbPath, (db) => db.prepare("SELECT id FROM turns WHERE task_id = 't-build-src' ORDER BY rowid DESC LIMIT 1").get() as { id: string });
+      const buildRunKey = sha256Hex(Buffer.concat([Buffer.from("t-build-src", "utf8"), Buffer.from([0]), Buffer.from(buildTurn.id, "utf8")]));
+      assert.equal(existsSync(path.join(gitCommon, "loopd", "runs", buildRunKey, "worktree")), false, "active cleanup must remove cleanly preserved worktree");
       const compRes = ((await admin.callOk("turn.ledger", { goal_id: goalId, kind: "task.completed", limit: 20 })).events as Array<{ payload?: { task_id?: string; result?: { subject_sha?: string; artifact_refs?: string[] } } }>).find((e) => e.payload?.task_id === "t-build-src")?.payload?.result;
       const validSha = String(compRes?.subject_sha ?? ""), validArtUri = String(compRes?.artifact_refs?.[0] ?? "");
       const validDigest = /^artifact:\/\/sha256\/([0-9a-f]{64})$/.exec(validArtUri)![1]!;
@@ -376,8 +450,17 @@ test("DST v0.5 runner_faults #3: P1-03..05 complete review fault matrix with exa
 
         const mutWit = path.join(tmpDir, "mut-wit.txt");
         const o4 = await runRev({ sfx: "muthead", sha: validSha, uri: validArtUri, cmd: `git commit --allow-empty -q -m "tamper" && git rev-parse HEAD > ${JSON.stringify(mutWit)} && printf '{"passed":true}'` });
-        assertAppExit(o4.run, 1); assert.ok(existsSync(mutWit) && readFileSync(mutWit, "utf8").trim() !== validSha);
+        assertAppExit(o4.run, 1);
+        const mutHead = readFileSync(mutWit, "utf8").trim();
+        assert.ok(mutHead.length >= 40 && mutHead !== validSha);
         assert.equal(o4.turnRow?.failure_class, "subject_mismatch"); assert.equal(o4.results.length, 0);
+        // Active-cleanup retention witness (preserveFailed=false, ev.PreserveConfirmed=false at main.go:1315): worktree retained with cleanup_allowed=false even after 2nd startup!
+        const mutTurn = withRoDb(dbPath, (db) => db.prepare("SELECT id FROM turns WHERE task_id = 't-rev-muthead' ORDER BY rowid DESC LIMIT 1").get() as { id: string });
+        const mutRunDir = path.join(gitCommon, "loopd", "runs", sha256Hex(Buffer.concat([Buffer.from("t-rev-muthead", "utf8"), Buffer.from([0]), Buffer.from(mutTurn.id, "utf8")])));
+        assert.equal((JSON.parse(readFileSync(path.join(mutRunDir, "state.json"), "utf8")) as { cleanup_allowed: boolean }).cleanup_allowed, false);
+        assert.equal(git(path.join(mutRunDir, "worktree"), ["rev-parse", "HEAD"]), mutHead);
+        assertAppExit(await spawnProc(runnerBin, bArgs(sock, goalId, "rev-muthead-2", repoDir, artDir, "true", ["--mode", "reviewer", "--role-filter", "reviewer", "--tag-filter", "muthead", "--watch-timeout-ms", "150"])), 0, "muthead 2nd startup");
+        assert.equal(git(path.join(mutRunDir, "worktree"), ["rev-parse", "HEAD"]), mutHead, "active-cleanup retained worktree lost on 2nd startup");
         measuredMismatchObs = { faultKind: "subject_mismatch", taskStatus: String(o4.revTask.status), positiveResultsRecorded: o4.results.filter((r) => r.passed).length };
         assertRunnerFaultOutcome(measuredMismatchObs);
       });

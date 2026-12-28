@@ -12,44 +12,18 @@ import {
 } from "./uds_harness.ts";
 
 type FaultRule = "drop_after_commit" | "drop_before_forward";
-interface ProxyStats {
-  commitThenAckLost: number;
-  droppedBeforeDaemon: number;
-  forwardedResponses: number;
-  observedCommitted: Map<string, { method: string; response: RpcResponse }>;
-}
-interface FaultProxy {
-  socketPath: string;
-  stats: ProxyStats;
-  setRule(effectId: string, rule: FaultRule): void;
-  close(): Promise<void>;
-}
-interface DurableSnapshot {
-  spent: number;
-  entries: Array<{ effect_id: string; units: number }>;
-  receiptRows: Array<{ effect_id: string; request_digest: string }>;
-  reservationCount: number;
-  maxSeq: number;
-}
+interface ProxyStats { commitThenAckLost: number; droppedBeforeDaemon: number; forwardedResponses: number; observedCommitted: Map<string, { method: string; response: RpcResponse }>; }
+interface FaultProxy { socketPath: string; stats: ProxyStats; setRule(effectId: string, rule: FaultRule): void; close(): Promise<void>; }
+interface DurableSnapshot { spent: number; entries: Array<{ effect_id: string; units: number }>; receiptRows: Array<{ effect_id: string; request_digest: string }>; reservationCount: number; maxSeq: number; }
 interface LedgerClosureObservation {
-  openingSpent: number;
-  ackedEffects: Map<string, number>;
-  lostCommittedEffects: Map<string, number>;
-  beforeReplaySpent: number;
-  afterReplaySpent: number;
-  durableEntries: Array<{ effect_id: string; units: number }>;
-  durableReceiptRows: Array<{ effect_id: string; request_digest: string }>;
-  beforeReservationCount: number;
-  afterReservationCount: number;
+  openingSpent: number; ackedEffects: Map<string, number>; lostCommittedEffects: Map<string, number>;
+  beforeReplaySpent: number; afterReplaySpent: number;
+  durableEntries: Array<{ effect_id: string; units: number }>; durableReceiptRows: Array<{ effect_id: string; request_digest: string }>;
+  beforeReservationCount: number; afterReservationCount: number;
 }
+const stripReplayed = (o: Record<string, unknown>): Record<string, unknown> => { const c = { ...o }; delete c.replayed; return c; };
 
-const stripReplayed = (obj: Record<string, unknown>): Record<string, unknown> => {
-  const copy = { ...obj };
-  delete copy.replayed;
-  return copy;
-};
-
-/** Pure exact-once ledger closure checker (Gate 0 Sec 6.4). Forbids weak `beforeSpent >= sum(ACK)` bounds. */
+/** Pure exact-once ledger closure checker (Sec 6.4). */
 function assertExactLedgerClosure(obs: LedgerClosureObservation): void {
   const committedUnion = new Map<string, number>();
   for (const [id, u] of obs.ackedEffects) committedUnion.set(id, u);
@@ -57,23 +31,18 @@ function assertExactLedgerClosure(obs: LedgerClosureObservation): void {
     if (committedUnion.has(id)) assert.equal(committedUnion.get(id), u, `inconsistent amount for ${id}`);
     committedUnion.set(id, u);
   }
-  const unionSum = [...committedUnion.values()].reduce((a, b) => a + b, 0);
-  const expectedBeforeReplay = obs.openingSpent + unionSum;
+  const expectedBeforeReplay = obs.openingSpent + [...committedUnion.values()].reduce((a, b) => a + b, 0);
   assert.equal(obs.beforeReplaySpent, expectedBeforeReplay, `exact-once violation before replay: observed=${obs.beforeReplaySpent}, expected=${expectedBeforeReplay}`);
   assert.equal(obs.afterReplaySpent, obs.beforeReplaySpent, `replay mutated spent_units: ${obs.beforeReplaySpent} -> ${obs.afterReplaySpent}`);
   assert.equal(obs.afterReservationCount, obs.beforeReservationCount, `replay mutated reservations: ${obs.beforeReservationCount} -> ${obs.afterReservationCount}`);
-
-  // Exact entry multiplicity (raw rows, never collapsed into Set).
   const byEffect = new Map<string, number>();
   for (const row of obs.durableEntries) {
     assert.equal(byEffect.has(row.effect_id), false, `duplicate durable budget_entries row for ${row.effect_id}`);
     byEffect.set(row.effect_id, row.units);
   }
-  // Exact receipt multiplicity (raw rows, never collapsed into Set).
   const receiptCount = new Map<string, number>();
   for (const r of obs.durableReceiptRows) receiptCount.set(r.effect_id, (receiptCount.get(r.effect_id) ?? 0) + 1);
   for (const [eid, n] of receiptCount) assert.equal(n, 1, `duplicate durable idempotency_receipts row for ${eid} (count=${n})`);
-
   for (const [id, u] of committedUnion) {
     assert.equal(byEffect.get(id), u, `missing or mismatched durable entry for ${id}`);
     assert.equal(receiptCount.get(id), 1, `missing durable receipt for ${id}`);
@@ -191,49 +160,20 @@ test("DST v0.5 ack_loss #1: commit-then-ACK-loss + SIGKILL + exact-once replay +
     const settleB = { turn_id: turnId, effect_id: `eff-settle-B-${seed}`, status: "completed", result: { ok: true, seed } };
     const ackedEffects = new Map<string, number>(), lostCommittedEffects = new Map<string, number>();
 
-    // 1. Delivered positive control A = 3.
-    {
-      const cA = await UdsRpcClient.connect(proxySock);
+    const dropViaProxy = async (method: string, params: Record<string, unknown>, rule: FaultRule, expectCommitted: boolean) => {
+      proxy!.setRule(String(params.effect_id), rule);
+      const cl = await UdsRpcClient.connect(proxySock);
       try {
-        const rA = await cA.callOk("budget.spend", spendA);
-        assert.equal(rA.replayed, false);
-        ackedEffects.set(spendA.effect_id, spendA.units);
-      } finally { cA.close(); }
-    }
-
-    // 2. Two committed-but-ACK-lost spends (B1=2, B2=5) + one committed-but-ACK-lost turn.settle.
-    for (const sp of [spendB1, spendB2]) {
-      proxy.setRule(sp.effect_id, "drop_after_commit");
-      const c = await UdsRpcClient.connect(proxySock);
-      try {
-        await assert.rejects(() => c.call("budget.spend", sp, 4000), /UDS socket closed/);
-        assert.equal(proxy.stats.observedCommitted.has(sp.effect_id), true);
-        lostCommittedEffects.set(sp.effect_id, sp.units);
-      } finally { c.close(); }
-    }
-    proxy.setRule(settleB.effect_id, "drop_after_commit");
-    {
-      const cS = await UdsRpcClient.connect(proxySock);
-      try {
-        await assert.rejects(() => cS.call("turn.settle", settleB, 4000), /UDS socket closed/);
-        assert.equal(proxy.stats.observedCommitted.has(settleB.effect_id), true);
-      } finally { cS.close(); }
-    }
-
-    // 3. Control branch C=4 dropped BEFORE forwarding to daemon.
-    proxy.setRule(spendC.effect_id, "drop_before_forward");
-    {
-      const cC = await UdsRpcClient.connect(proxySock);
-      try {
-        await assert.rejects(() => cC.call("budget.spend", spendC, 4000), /UDS socket closed/);
-        assert.equal(proxy.stats.observedCommitted.has(spendC.effect_id), false);
-      } finally { cC.close(); }
-    }
-
-    assert.equal(ackedEffects.size, 1);
-    assert.equal(lostCommittedEffects.size, 2);
-    assert.equal(proxy.stats.commitThenAckLost, 3);
-    assert.equal(proxy.stats.droppedBeforeDaemon, 1);
+        await assert.rejects(() => cl.call(method, params, 4000), /UDS socket closed/);
+        assert.equal(proxy!.stats.observedCommitted.has(String(params.effect_id)), expectCommitted);
+      } finally { cl.close(); }
+    };
+    { const cA = await UdsRpcClient.connect(proxySock); try { assert.equal((await cA.callOk("budget.spend", spendA)).replayed, false); ackedEffects.set(spendA.effect_id, spendA.units); } finally { cA.close(); } }
+    for (const sp of [spendB1, spendB2]) { await dropViaProxy("budget.spend", sp, "drop_after_commit", true); lostCommittedEffects.set(sp.effect_id, sp.units); }
+    await dropViaProxy("turn.settle", settleB, "drop_after_commit", true);
+    await dropViaProxy("budget.spend", spendC, "drop_before_forward", false);
+    assert.equal(ackedEffects.size, 1); assert.equal(lostCommittedEffects.size, 2);
+    assert.equal(proxy.stats.commitThenAckLost, 3); assert.equal(proxy.stats.droppedBeforeDaemon, 1);
 
     // 4. Capture proxy-observed original semantic results, SIGKILL daemon, close proxy.
     const origResults = new Map<string, Record<string, unknown>>();
@@ -277,8 +217,11 @@ test("DST v0.5 ack_loss #1: commit-then-ACK-loss + SIGKILL + exact-once replay +
       const repSettle2 = await c.callOk("turn.settle", settleB);
       assert.equal(repSettle1.replayed, true);
       assert.equal(repSettle2.replayed, true);
+      assert.equal(unwrapObj(repSettle1, "turn").status, "completed");
+      assert.equal(unwrapObj(repSettle2, "turn").status, "completed");
       assert.deepEqual(stripReplayed(repSettle1), stripReplayed(origResults.get(settleB.effect_id)!));
       assert.deepEqual(stripReplayed(repSettle2), stripReplayed(origResults.get(settleB.effect_id)!));
+      withRoDb(dbPath, (db) => assert.equal((db.prepare("SELECT status FROM turns WHERE id = ?").get(turnId) as { status: string }).status, "completed"));
 
       const afterPureReplay = readDurableSnapshot(dbPath, goalId);
       assert.equal(afterPureReplay.maxSeq, preRetry.maxSeq, "pure replay must not append ledger events");
@@ -334,7 +277,9 @@ test("DST v0.5 ack_loss #2: multi-cycle concurrent burst SIGKILL + verified WAL 
   const seed = resolveDstSeed(), rng = createDstRng(seed ^ 0x51a11), tmpDir = shortTmpDir("ldst-v5-burst-");
   const daemonSock = path.join(tmpDir, "d.sock"), dbPath = path.join(tmpDir, "loopd.sqlite"), history: unknown[] = [];
   const allSpends = new Map<string, { params: Record<string, unknown>; units: number }>();
-  const allSettles = new Map<string, Record<string, unknown>>();
+  const allSettles = new Map<string, { params: Record<string, unknown>; turnId: string }>();
+  const committedSpends = new Map<string, { units: number; origResult: Record<string, unknown> }>();
+  const committedSettles = new Map<string, { turnId: string; origResult: Record<string, unknown> }>();
   let checkpointPhasesHit = 0, totalAckedPreKill = 0, totalInterruptedPreKill = 0;
   let daemon: DaemonHandle | null = null;
   const clients: UdsRpcClient[] = [];
@@ -361,17 +306,24 @@ test("DST v0.5 ack_loss #2: multi-cycle concurrent burst SIGKILL + verified WAL 
         turnIds.push(tid);
       }
 
-      const cycleAckedSpends = new Map<string, number>();
-      const cycleAckedSettles = new Set<string>();
+      if (cycle % 2 === 0) {
+        const cpDb = new DatabaseSync(dbPath);
+        try {
+          cpDb.exec("PRAGMA busy_timeout = 200;");
+          const rows = cpDb.prepare("PRAGMA wal_checkpoint(PASSIVE)").all() as Array<{ busy?: number; log?: number; checkpointed?: number }>;
+          if (rows.length === 1 && Number(rows[0]!.busy) === 0 && Number(rows[0]!.log) > 0 && Number(rows[0]!.checkpointed) > 0) checkpointPhasesHit += 1;
+        } finally { cpDb.close(); }
+      }
+
       const cycleOutcomes = new Map<string, "acked" | "interrupted">();
-      const trackCall = async (effectId: string, kind: "spend" | "settle", units: number, p: Promise<RpcResponse>): Promise<void> => {
+      const trackCall = async (effectId: string, kind: "spend" | "settle", units: number, turnId: string, p: Promise<RpcResponse>): Promise<void> => {
         try {
           const res = await p;
           if (!res.ok) throw new Error(`unexpected business RPC error for ${effectId}: ${JSON.stringify(res.error)}`);
           cycleOutcomes.set(effectId, "acked");
           totalAckedPreKill += 1;
-          if (kind === "spend") cycleAckedSpends.set(effectId, units);
-          else cycleAckedSettles.add(effectId);
+          if (kind === "spend") committedSpends.set(effectId, { units, origResult: res.result ?? {} });
+          else committedSettles.set(effectId, { turnId, origResult: res.result ?? {} });
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           if (/UDS socket closed|RPC timeout|EPIPE|ECONNRESET/.test(msg)) {
@@ -389,35 +341,25 @@ test("DST v0.5 ack_loss #2: multi-cycle concurrent burst SIGKILL + verified WAL 
         const effectId = `eff-burst-c${cycle}-s${i}`, units = rng.int(1, 6);
         const params = { goal_id: goalId, effect_id: effectId, units };
         allSpends.set(effectId, { params, units });
-        inflight.push(trackCall(effectId, "spend", units, c.call("budget.spend", params, 4000)));
+        inflight.push(trackCall(effectId, "spend", units, "", c.call("budget.spend", params, 4000)));
       }
       for (let i = 0; i < turnIds.length; i += 1) {
         const c = batchClients[i % batchClients.length]!;
-        const effectId = `eff-burst-settle-c${cycle}-${i}`;
-        const params = { turn_id: turnIds[i]!, effect_id: effectId, status: "completed", result: { cycle, i } };
-        allSettles.set(effectId, params);
-        inflight.push(trackCall(effectId, "settle", 0, c.call("turn.settle", params, 4000)));
-      }
-
-      if (cycle % 2 === 0) {
-        const cpDb = new DatabaseSync(dbPath);
-        try {
-          cpDb.exec("PRAGMA busy_timeout = 200;");
-          const rows = cpDb.prepare("PRAGMA wal_checkpoint(PASSIVE)").all() as Array<{ busy?: number }>;
-          if (rows.length === 1 && Number(rows[0]!.busy ?? 1) === 0) checkpointPhasesHit += 1;
-        } finally { cpDb.close(); }
+        const effectId = `eff-burst-settle-c${cycle}-${i}`, turnId = turnIds[i]!;
+        const params = { turn_id: turnId, effect_id: effectId, status: "completed", result: { cycle, i } };
+        allSettles.set(effectId, { params, turnId });
+        inflight.push(trackCall(effectId, "settle", 0, turnId, c.call("turn.settle", params, 4000)));
       }
 
       await sleep(rng.int(1, 5));
       killProcessStrict(daemon.pid, "SIGKILL");
       assert.equal((await waitForExitBounded(daemon.exitPromise, 5000, `burst cycle ${cycle}`)).signal, "SIGKILL");
-      // Every inflight call must settle cleanly as acked or expected transport interruption (ZERO swallowed unexpected errors!).
       await Promise.all(inflight);
       assert.equal(cycleOutcomes.size, 16 + turnIds.length, `unresolved inflight calls in cycle ${cycle}`);
       closeClients();
       assert.ok(existsSync(daemonSock));
 
-      // Reconcile EVERY acknowledged effect against pre-retry durable SQLite rows BEFORE retrying!
+      // Reconcile EVERY cumulatively committed effect against durable SQLite BEFORE retrying!
       const preSnap = readDurableSnapshot(dbPath, goalId);
       const preEntryMap = new Map<string, number>();
       for (const e of preSnap.entries) {
@@ -427,29 +369,47 @@ test("DST v0.5 ack_loss #2: multi-cycle concurrent burst SIGKILL + verified WAL 
       assert.equal(preSnap.spent, preSnap.entries.reduce((a, b) => a + b.units, 0), `cycle=${cycle}: torn spent vs entries`);
       const preReceiptSet = new Set(preSnap.receiptRows.map((r) => r.effect_id));
       assert.equal(preReceiptSet.size, preSnap.receiptRows.length, `cycle=${cycle}: duplicate pre-retry receipt`);
-      for (const [eid, u] of cycleAckedSpends) {
-        assert.equal(preEntryMap.get(eid), u, `cycle=${cycle}: ACKed spend ${eid} vanished after SIGKILL!`);
-        assert.equal(preReceiptSet.has(eid), true, `cycle=${cycle}: ACKed spend receipt ${eid} vanished!`);
+      for (const [eid, rec] of committedSpends) {
+        assert.equal(preEntryMap.get(eid), rec.units, `cycle=${cycle}: cumulative committed spend ${eid} vanished!`);
+        assert.equal(preReceiptSet.has(eid), true, `cycle=${cycle}: cumulative spend receipt ${eid} vanished!`);
       }
-      for (const eid of cycleAckedSettles) {
-        assert.equal(preReceiptSet.has(eid), true, `cycle=${cycle}: ACKed settle receipt ${eid} vanished!`);
-      }
+      withRoDb(dbPath, (db) => {
+        for (const [eid, rec] of committedSettles) {
+          assert.equal(preReceiptSet.has(eid), true, `cycle=${cycle}: cumulative settle receipt ${eid} vanished!`);
+          assert.equal((db.prepare("SELECT status FROM turns WHERE id = ?").get(rec.turnId) as { status: string }).status, "completed", `cycle=${cycle}: settled turn ${rec.turnId} regressed!`);
+        }
+      });
 
-      // Restart and replay all effects to closure.
+      // Restart and replay: already-committed effects MUST return replayed=true + original semantic result on FIRST retry!
       daemon = await spawnDaemon(daemonSock, dbPath, ["--sweep-interval-ms", "0"]);
       const vc = await UdsRpcClient.connect(daemonSock);
       clients.push(vc);
-      for (const [, sp] of allSpends) {
+      for (const [eid, sp] of allSpends) {
+        const known = committedSpends.get(eid);
         const r1 = await vc.callOk("budget.spend", sp.params);
+        if (known) {
+          assert.equal(r1.replayed, true, `cycle=${cycle}: previously committed spend ${eid} was not replayed on first retry`);
+          assert.deepEqual(stripReplayed(r1), stripReplayed(known.origResult), `cycle=${cycle}: spend ${eid} replay mismatch`);
+        } else {
+          committedSpends.set(eid, { units: sp.units, origResult: r1 });
+        }
         const r2 = await vc.callOk("budget.spend", sp.params);
         assert.equal(r2.replayed, true);
-        assert.deepEqual(stripReplayed(r2), stripReplayed(r1));
+        assert.deepEqual(stripReplayed(r2), stripReplayed(committedSpends.get(eid)!.origResult));
       }
-      for (const [, st] of allSettles) {
-        const r1 = await vc.callOk("turn.settle", st);
-        const r2 = await vc.callOk("turn.settle", st);
+      for (const [eid, st] of allSettles) {
+        const known = committedSettles.get(eid);
+        const r1 = await vc.callOk("turn.settle", st.params);
+        if (known) {
+          assert.equal(r1.replayed, true, `cycle=${cycle}: previously committed settle ${eid} was not replayed on first retry`);
+          assert.deepEqual(stripReplayed(r1), stripReplayed(known.origResult), `cycle=${cycle}: settle ${eid} replay mismatch`);
+        } else {
+          committedSettles.set(eid, { turnId: st.turnId, origResult: r1 });
+        }
+        const r2 = await vc.callOk("turn.settle", st.params);
         assert.equal(r2.replayed, true);
-        assert.deepEqual(stripReplayed(r2), stripReplayed(r1));
+        assert.equal(unwrapObj(r2, "turn").status, "completed");
+        assert.deepEqual(stripReplayed(r2), stripReplayed(committedSettles.get(eid)!.origResult));
       }
 
       const postSnap = readDurableSnapshot(dbPath, goalId);
@@ -457,11 +417,14 @@ test("DST v0.5 ack_loss #2: multi-cycle concurrent burst SIGKILL + verified WAL 
       assert.equal(postSnap.spent, expectedTotal);
       assert.equal(postSnap.entries.length, allSpends.size);
       assert.equal(postSnap.reservationCount, 0);
-      history.push({ cycle, expectedTotal, spends: allSpends.size, acked: cycleAckedSpends.size, checkpointPhasesHit });
+      const pubBudget = unwrapObj(await vc.callOk("budget.status", { goal_id: goalId }), "budget");
+      assert.equal(Number(pubBudget.spent_units), expectedTotal);
+      assert.equal(Number(pubBudget.reserved_units), 0);
+      history.push({ cycle, expectedTotal, spends: allSpends.size, committed: committedSpends.size, checkpointPhasesHit });
       closeClients();
     }
 
-    assert.ok(checkpointPhasesHit >= 2, `expected >= 2 verified successful WAL checkpoints, got ${checkpointPhasesHit}`);
+    assert.ok(checkpointPhasesHit >= 2, `expected >= 2 verified WAL checkpoints with log>0 & checkpointed>0, got ${checkpointPhasesHit}`);
     assert.ok(totalAckedPreKill + totalInterruptedPreKill > 0);
   } catch (cause) {
     failCounterexample({ suite: "v05_burst_sigkill_reconcile", seed, trace: 1, totalTraces: 1, traceSeed: seed, history, cause });
