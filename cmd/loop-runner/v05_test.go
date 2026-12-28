@@ -19,9 +19,9 @@ import (
 )
 
 type mockCapture struct {
-	mu                           sync.Mutex
+	mu                             sync.Mutex
 	settle, fail, verify, complete M
-	calls                        []rpcRecord
+	calls                          []rpcRecord
 }
 
 func mkTask(id, goal, cmd string) M {
@@ -753,7 +753,9 @@ func TestGate1AuditRegressions(t *testing.T) {
 			}
 			return nil, nil, false
 		})
-		r, _ := mkRunner(ms.sock, "g-pto", "b-pto", func(c *Config) { c.Repo, c.ArtifactDir, c.ReserveUnits, c.PreserveTimeout = repo, t.TempDir(), 5, time.Nanosecond })
+		r, _ := mkRunner(ms.sock, "g-pto", "b-pto", func(c *Config) {
+			c.Repo, c.ArtifactDir, c.ReserveUnits, c.PreserveTimeout = repo, t.TempDir(), 5, time.Nanosecond
+		})
 		if err := r.Run(context.Background()); !isRecoveryError(err) || !strings.Contains(err.Error(), "preserve_failed") {
 			t.Fatalf("expected RecoveryError(preserve_failed), got %v", err)
 		}
@@ -1095,6 +1097,129 @@ func TestGate1AuditRegressions(t *testing.T) {
 		t.Cleanup(func() { _ = os.Chmod(wsRO.RunDir, 0o755); cleanupRetainedWT(repo, wsRO.Dir) })
 		if err := wsRO.AllowCleanup(); err == nil || wsRO.CleanupAllowed {
 			t.Fatalf("failed AllowCleanup must error and keep CleanupAllowed=false: err=%v allowed=%t", err, wsRO.CleanupAllowed)
+		}
+	})
+
+	t.Run("Round 3 P1-01F/P1-03A/P1-03B regressions", func(t *testing.T) {
+		repo, baseSHA := initTestGitRepo(t)
+		artDir := t.TempDir()
+		digest, _, _, err := publishArtifactBundle(context.Background(), repo, repo, artDir, baseSHA, baseSHA, "local/ex", "v1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cand := &CandidateManifest{RepoID: "local/ex", BaseSHA: baseSHA, CandidateSHA: baseSHA, ArtifactDigest: digest, VerifierVersion: "v1"}
+
+		// P1-01F: markerErr preserved when ForbidCleanup fails on turn.settle/task.complete rejection and retry succeeds inside abortRecovery.
+		for _, rejM := range []string{"turn.settle", "task.complete"} {
+			var runDir string
+			ms, _ := startSingleTaskMock(t, "g-m1", mkTask("t-m1", "g-m1", "echo ok > ok.txt && pwd"), func(m string, p M) (any, *RPCError, bool) {
+				if m == rejM {
+					if res, _ := p["result"].(M); res != nil {
+						runDir = filepath.Dir(strings.TrimSpace(fmt.Sprint(res["stdout"])))
+						_ = os.Chmod(runDir, 0o555)
+					}
+					return nil, &RPCError{Code: "INVALID_ARGUMENT", Message: "rej"}, true
+				}
+				if m == "task.fail" {
+					if runDir != "" {
+						_ = os.Chmod(runDir, 0o755)
+					}
+					return nil, &RPCError{Code: "UNAVAILABLE", Message: "unk"}, true
+				}
+				return nil, nil, false
+			})
+			r, _ := mkRunner(ms.sock, "g-m1", "b", func(c *Config) { c.Repo, c.ArtifactDir = repo, artDir })
+			var re *RecoveryError
+			err := r.Run(context.Background())
+			if runDir != "" {
+				_ = os.Chmod(runDir, 0o755)
+			}
+			if !errors.As(err, &re) || re.FailureClass != "rpc_outcome_unknown" || !strings.Contains(re.Error(), "forbid cleanup marker") {
+				t.Fatalf("P1-01F(%s): want RecoveryError(rpc_outcome_unknown) preserving markerErr, got %v", rejM, err)
+			}
+			if re.WorktreePath != "" {
+				wt := re.WorktreePath
+				t.Cleanup(func() { cleanupRetainedWT(repo, wt) })
+			}
+		}
+
+		// P1-03A: full verify.gate_registered page without advancing next_seq -> subject_unresolved (retryable), vs empty -> verification_rejected.
+		fullEvs := make([]M, 500)
+		for i := range fullEvs {
+			fullEvs[i] = M{"seq": 1, "kind": "verify.gate_registered", "payload": M{"gate_id": "other"}}
+		}
+		for _, tc := range []struct {
+			evs  []M
+			want string
+			auto bool
+		}{{fullEvs, "subject_unresolved", true}, {[]M{}, "verification_rejected", false}} {
+			tk := M{"id": "t-r3a", "goal_id": "g-r3a", "title": "R3A", "depends_on": []string{"t-b1"}, "status": "pending", "payload": M{"gate_id": "gt-1", "cmd": `printf '{"passed":true}'`}}
+			ms, cap := startReviewMock(t, "g-r3a", "gt-1", "t-b1", M{"id": "t-b1", "goal_id": "g-r3a", "status": "completed", "candidate": cand}, tk, func(m string, p M) (any, *RPCError, bool) {
+				if m == "turn.ledger" && p["kind"] == "verify.gate_registered" {
+					return M{"events": tc.evs, "next_seq": 0}, nil, true
+				}
+				return nil, nil, false
+			})
+			r, _ := mkRunner(ms.sock, "g-r3a", "rev", func(c *Config) { c.Mode, c.Repo, c.RepoID, c.ArtifactDir = "reviewer", repo, "local/ex", artDir })
+			if err := r.Run(context.Background()); err == nil || cap.fail["failure_class"] != tc.want || cap.fail["auto_requeue"] != tc.auto {
+				t.Fatalf("P1-03A(%s): got fail=%#v err=%v", tc.want, cap.fail, err)
+			}
+		}
+
+		// P1-03B(a): pre-canceled initCtx dispatches 0 positive RPCs; late cancel at turn.record_event/turn.settle rebuilds cleanup.
+		var sawPre atomic.Int32
+		msPre := startMockUDS(t, func(m string, p M) (any, *RPCError) { sawPre.Add(1); return M{"ok": true}, nil })
+		cPre, canPre := context.WithCancel(context.Background())
+		canPre()
+		rPre, _ := mkRunner(msPre.sock, "g-pre", "rev", nil)
+		if err, unk := rPre.callReconciledSplit(cPre, context.Background(), func() bool { return true }, "task.complete", M{"effect_id": "e1"}, nil); !isPreTransmitError(err) || unk || sawPre.Load() != 0 {
+			t.Fatalf("P1-03B pre-cancel leaked RPC: err=%v unk=%t calls=%d", err, unk, sawPre.Load())
+		}
+		for _, canAt := range []string{"turn.record_event", "turn.settle"} {
+			cCtx, cCan := context.WithCancel(context.Background())
+			tk := M{"id": "t-r3b", "goal_id": "g-r3b", "title": "R3B", "depends_on": []string{"t-b1"}, "status": "pending", "payload": M{"gate_id": "gt-1", "cmd": `printf '{"passed":true,"summary":"ok","issues":[]}'`}}
+			ms, cap := startReviewMock(t, "g-r3b", "gt-1", "t-b1", M{"id": "t-b1", "goal_id": "g-r3b", "status": "completed", "candidate": cand}, tk, func(m string, p M) (any, *RPCError, bool) {
+				if m == canAt {
+					cCan()
+					return M{"ok": true}, nil, true
+				}
+				return nil, nil, false
+			})
+			r, _ := mkRunner(ms.sock, "g-r3b", "rev", func(c *Config) { c.Mode, c.Repo, c.RepoID, c.ArtifactDir = "reviewer", repo, "local/ex", artDir })
+			_ = r.Run(cCtx)
+			cCan()
+			if cap.complete != nil || cap.fail == nil || cap.fail["failure_class"] != "outcome_unknown" {
+				t.Fatalf("P1-03B(%s): must rebuild task.fail(outcome_unknown) without task.complete: complete=%#v fail=%#v", canAt, cap.complete, cap.fail)
+			}
+			if canAt == "turn.record_event" && cap.settle["status"] != "outcome_unknown" {
+				t.Fatalf("P1-03B(turn.record_event): settle must be outcome_unknown, got %#v", cap.settle)
+			}
+		}
+
+		// P1-03B(b): potentially transmitted positive op reconciles on retryCtx with unchanged original effect_id.
+		cMid, canMid := context.WithCancel(context.Background())
+		var mu sync.Mutex
+		var seenEff []string
+		sockMid := startRawUDS(t, func(conn net.Conn, req rawReqFrame) {
+			mu.Lock()
+			seenEff = append(seenEff, fmt.Sprint(req.Params["effect_id"]))
+			n := len(seenEff)
+			mu.Unlock()
+			if n == 1 {
+				canMid()
+				return // drop after full request read -> sentAny==true
+			}
+			b, _ := json.Marshal(M{"id": req.ID, "ok": true, "result": M{"replayed": true}})
+			_, _ = conn.Write(append(b, '\n'))
+		})
+		rMid, _ := mkRunner(sockMid, "g-mid", "rev", nil)
+		errMid, unkMid := rMid.callReconciledSplit(cMid, context.Background(), func() bool { return true }, "task.complete", M{"effect_id": "v05:t1:task.complete"}, nil)
+		canMid()
+		mu.Lock()
+		gotEff := append([]string(nil), seenEff...)
+		mu.Unlock()
+		if errMid != nil || unkMid || len(gotEff) != 2 || gotEff[0] != "v05:t1:task.complete" || gotEff[1] != gotEff[0] {
+			t.Fatalf("P1-03B(b): expected reconciliation with unchanged effect_id, err=%v unk=%t effs=%v", errMid, unkMid, gotEff)
 		}
 	})
 }

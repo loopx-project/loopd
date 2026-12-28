@@ -37,6 +37,7 @@ func isPreTransmitError(err error) bool {
 	var pe *PreTransmitError
 	return errors.As(err, &pe)
 }
+
 type Client struct {
 	Socket    string
 	AuthToken string
@@ -100,6 +101,9 @@ func (c *Client) Call(ctx context.Context, timeout time.Duration, method string,
 	})
 	defer stopCancel()
 
+	if err := cctx.Err(); err != nil {
+		return &PreTransmitError{Err: cmp.Or(ctx.Err(), err)}
+	}
 	sentAny := false
 	for rem := frame; len(rem) > 0; {
 		n, wErr := conn.Write(rem)

@@ -21,10 +21,10 @@ import (
 )
 
 const (
-	defaultTaskTimeout   = 30 * time.Minute
-	reconcileMaxRetries  = 2
-	reconcileMaxWindow   = 5 * time.Second
-	cleanupGraceTimeout  = 5 * time.Second
+	defaultTaskTimeout  = 30 * time.Minute
+	reconcileMaxRetries = 2
+	reconcileMaxWindow  = 5 * time.Second
+	cleanupGraceTimeout = 5 * time.Second
 )
 
 type Config struct {
@@ -74,7 +74,7 @@ type rpcResp struct {
 	Goal, Lease, Turn idSt
 	Task              *Task `json:"task"`
 	Tasks             []Task
-	Events            []M            `json:"events"`
+	Events            []M `json:"events"`
 	Admitted          *bool
 	NextSeq           *int64         `json:"next_seq"`
 	CursorSeq         int64          `json:"cursor_seq"`
@@ -319,13 +319,15 @@ func (r *Runner) addActorField(p M, key string) {
 	}
 }
 
+var errLedgerIncomplete = errors.New("incomplete ledger scan")
+
 // scanLedgerEvents paginates turn.ledger strictly; fails closed if a full page lacks an advancing cursor.
 func (r *Runner) scanLedgerEvents(ctx context.Context, kind string, visit func(ev M)) error {
 	var afterSeq int64
 	for page := 0; page < 200; page++ {
 		lr, err := r.rpc(ctx, 5*time.Second, "turn.ledger", M{"goal_id": r.Cfg.GoalID, "kind": kind, "after_seq": afterSeq, "limit": 500})
 		if err != nil {
-			return fmt.Errorf("turn.ledger(%s): %w", kind, err)
+			return fmt.Errorf("%w: turn.ledger(%s): %w", errLedgerIncomplete, kind, err)
 		}
 		for _, ev := range lr.Events {
 			if ev["kind"] != nil && fmt.Sprint(ev["kind"]) != kind {
@@ -337,11 +339,11 @@ func (r *Runner) scanLedgerEvents(ctx context.Context, kind string, visit func(e
 			return nil
 		}
 		if lr.NextSeq == nil || *lr.NextSeq <= afterSeq {
-			return fmt.Errorf("turn.ledger(%s) full page missing advancing next_seq (after=%d next=%v)", kind, afterSeq, lr.NextSeq)
+			return fmt.Errorf("%w: turn.ledger(%s) full page missing advancing next_seq (after=%d next=%v)", errLedgerIncomplete, kind, afterSeq, lr.NextSeq)
 		}
 		afterSeq = *lr.NextSeq
 	}
-	return fmt.Errorf("turn.ledger(%s) pagination limit exceeded", kind)
+	return fmt.Errorf("%w: turn.ledger(%s) pagination limit exceeded", errLedgerIncomplete, kind)
 }
 
 // fetchCompletedTaskResult retrieves the latest authoritative task.completed payload.result for targetID.
@@ -388,6 +390,13 @@ func (r *Runner) fetchGateBinding(ctx context.Context, gateID string) (string, b
 // On UNKNOWN outcome it replays the exact same method/params (including effect_id) up to
 // 2 additional attempts within a 5-second monotonic window started after the initial attempt fails.
 func (r *Runner) callReconciled(ctx context.Context, isLeaseValid func() bool, method string, params M, out any) (error, bool) {
+	return r.callReconciledSplit(ctx, ctx, isLeaseValid, method, params, out)
+}
+
+// callReconciledSplit uses initCtx for attempt 0 and retryCtx for reconciliation retries (attempts 1..2).
+// When initCtx != retryCtx and attempt 0 fails with PreTransmitError while initCtx is canceled (and lease is valid),
+// it aborts immediately without retrying so unsent positive mutations can be rebuilt as failure cleanup.
+func (r *Runner) callReconciledSplit(initCtx, retryCtx context.Context, isLeaseValid func() bool, method string, params M, out any) (error, bool) {
 	backoffs := []time.Duration{0, 150 * time.Millisecond, 350 * time.Millisecond}
 	var deadline time.Time
 	var lastErr error
@@ -395,20 +404,29 @@ func (r *Runner) callReconciled(ctx context.Context, isLeaseValid func() bool, m
 		if !isLeaseValid() {
 			return cmp.Or(lastErr, ErrLeaseLostDuringPreserve), true
 		}
-		if attempt > 0 {
+		callCtx := retryCtx
+		if attempt == 0 {
+			callCtx = initCtx
+			if initCtx != retryCtx && initCtx.Err() != nil {
+				if !isLeaseValid() {
+					return ErrLeaseLostDuringPreserve, true
+				}
+				return &PreTransmitError{Err: initCtx.Err()}, false
+			}
+		} else {
 			rem := time.Until(deadline)
 			if rem <= 0 {
 				return lastErr, true
 			}
 			timer := time.NewTimer(min(backoffs[attempt], rem))
 			select {
-			case <-ctx.Done():
+			case <-retryCtx.Done():
 				timer.Stop()
 				return lastErr, true
 			case <-timer.C:
 			}
 			if !isLeaseValid() {
-				return lastErr, true
+				return cmp.Or(lastErr, ErrLeaseLostDuringPreserve), true
 			}
 		}
 		callTimeout := 10 * time.Second
@@ -419,11 +437,14 @@ func (r *Runner) callReconciled(ctx context.Context, isLeaseValid func() bool, m
 			}
 			callTimeout = min(callTimeout, rem)
 		}
-		err := r.Client.Call(ctx, callTimeout, method, params, out)
+		err := r.Client.Call(callCtx, callTimeout, method, params, out)
 		if err == nil {
 			return nil, false
 		}
 		lastErr = err
+		if attempt == 0 && initCtx != retryCtx && isPreTransmitError(err) && isLeaseValid() && initCtx.Err() != nil {
+			return err, false
+		}
 		if !isUnknownRPCError(err) {
 			return err, false
 		}
@@ -946,7 +967,11 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 			} else if tg.Task.GoalID != r.Cfg.GoalID {
 				failPreCheck("subject_mismatch", fmt.Sprintf("target task %q goal_id=%q != %q", targetID, tg.Task.GoalID, r.Cfg.GoalID), false)
 			} else if gateTaskID, hasGateTask, gbErr := r.fetchGateBinding(opCtx, gateID); gbErr != nil {
-				failPreCheck("verification_rejected", gbErr.Error(), false)
+				if errors.Is(gbErr, errLedgerIncomplete) {
+					failPreCheck("subject_unresolved", gbErr.Error(), true)
+				} else {
+					failPreCheck("verification_rejected", gbErr.Error(), false)
+				}
 			} else if hasGateTask && gateTaskID != targetID {
 				failPreCheck("subject_mismatch", fmt.Sprintf("gate %q bound to task %q != target %q", gateID, gateTaskID, targetID), false)
 			} else if !hasGateTask && (tg.Task.Candidate == nil || len(tg.Task.Candidate.IntegrationOf) == 0) {
@@ -1213,12 +1238,18 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 		}
 		return leaseCtx, func() {}
 	}
+	markReviewInterrupted := func() {
+		out.Status, out.FailureClass, out.Reason = "outcome_unknown", "outcome_unknown", "runner_interrupted"
+		resObj["reason"] = out.Reason
+		autoRequeueOverride, hasAutoRequeueOverride = false, true
+	}
 	interruptReviewIfCanceled := func() {
 		if r.isReviewer() && ctx.Err() != nil && !preserveFailed && out.Status == "completed" {
-			out.Status, out.FailureClass, out.Reason = "outcome_unknown", "outcome_unknown", "runner_interrupted"
-			resObj["reason"] = out.Reason
-			autoRequeueOverride, hasAutoRequeueOverride = false, true
+			markReviewInterrupted()
 		}
+	}
+	isReviewCanceledUnsent := func(err error) bool {
+		return err != nil && ctx.Err() != nil && isLeaseValid() && isPreTransmitError(err)
 	}
 
 	// 6. budget.spend for known expenditure (Sec 4.2: BEFORE verify.record_result and turn.settle!)
@@ -1262,10 +1293,10 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 		if reviewCtx.Candidate != nil {
 			vp["candidate"] = reviewCtx.Candidate
 		}
-		vCtx, vCancel := nextRPCCtx()
-		vErr, vUnknown := r.callReconciled(vCtx, isLeaseValid, "verify.record_result", vp, nil)
-		vCancel()
-		if vErr != nil {
+		vErr, vUnknown := r.callReconciledSplit(opCtx, leaseCtx, isLeaseValid, "verify.record_result", vp, nil)
+		if isReviewCanceledUnsent(vErr) {
+			markReviewInterrupted()
+		} else if vErr != nil {
 			if needsRecovery(vErr, vUnknown, false) {
 				return abortRecovery(resolveUnknownClass(false, isMutationLeaseLossCode(rpcCode(vErr))), "verify.record_result", vErr)
 			}
@@ -1294,13 +1325,11 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 	if isLeaseValid() && !preserveFailed && ctx.Err() == nil {
 		probe := buildProgressProbe(r.Cfg.Adapter, execArgv, execPrompt, out, ev)
 		var evResp rpcResp
-		pCtx, pCancel := nextRPCCtx()
-		if r.Client.Call(pCtx, 5*time.Second, "turn.record_event", M{
+		if r.Client.Call(opCtx, 5*time.Second, "turn.record_event", M{
 			"goal_id": r.Cfg.GoalID, "turn_id": turnID, "kind": "progress_probe", "payload": probe, "progress_probe": probe,
 		}, &evResp) == nil && evResp.RunawaySignal != nil && evResp.RunawaySignal.Triggered {
 			runawayTriggered = true
 		}
-		pCancel()
 	}
 
 	// P1-03B: Recheck parent cancellation before initiating positive turn.settle!
@@ -1310,17 +1339,32 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 	if !isLeaseValid() {
 		return abortRecovery("lease_lost", "turn.settle", errors.New("ownership lost"))
 	}
-	bs.prog = (out.Status == "completed" || out.Status == "handover") && !runawayTriggered
-	sp := M{"turn_id": turnID, "effect_id": effectID(turnID, "turn.settle"), "status": out.Status, "progress": bs.prog, "fencing_token": tok, "result": resObj}
-	if out.FailureClass != "" {
-		sp["failure_class"] = out.FailureClass
+	buildSettleParams := func() M {
+		bs.prog = (out.Status == "completed" || out.Status == "handover") && !runawayTriggered
+		p := M{"turn_id": turnID, "effect_id": effectID(turnID, "turn.settle"), "status": out.Status, "progress": bs.prog, "fencing_token": tok, "result": resObj}
+		if out.FailureClass != "" {
+			p["failure_class"] = out.FailureClass
+		}
+		if ws != nil && ws.Dir != "" && (preserveFailed || setupRetained || (r.isReviewer() && adapterRan && !ev.PreserveConfirmed)) {
+			p["worktree_path"] = ws.Dir
+		}
+		return p
 	}
-	if ws != nil && ws.Dir != "" && (preserveFailed || setupRetained || (r.isReviewer() && adapterRan && !ev.PreserveConfirmed)) {
-		sp["worktree_path"] = ws.Dir
+	var settleErr error
+	var settleUnknown bool
+	if r.isReviewer() && out.Status == "completed" {
+		settleErr, settleUnknown = r.callReconciledSplit(opCtx, leaseCtx, isLeaseValid, "turn.settle", buildSettleParams(), nil)
+		if isReviewCanceledUnsent(settleErr) {
+			markReviewInterrupted()
+			stCtx, stCancel := nextRPCCtx()
+			settleErr, settleUnknown = r.callReconciled(stCtx, isLeaseValid, "turn.settle", buildSettleParams(), nil)
+			stCancel()
+		}
+	} else {
+		stCtx, stCancel := nextRPCCtx()
+		settleErr, settleUnknown = r.callReconciled(stCtx, isLeaseValid, "turn.settle", buildSettleParams(), nil)
+		stCancel()
 	}
-	stCtx, stCancel := nextRPCCtx()
-	settleErr, settleUnknown := r.callReconciled(stCtx, isLeaseValid, "turn.settle", sp, nil)
-	stCancel()
 	if settleErr != nil {
 		if needsRecovery(settleErr, settleUnknown, false) {
 			return abortRecovery(resolveUnknownClass(preserveFailed, isMutationLeaseLossCode(rpcCode(settleErr))), "turn.settle", settleErr)
@@ -1328,7 +1372,7 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 		forbidWSMarker()
 		fErr, fUnknown := failTaskOnly("settle_rejected", "settle_rejected: "+settleErr.Error(), false)
 		if fErr != nil && needsRecovery(fErr, fUnknown, true) {
-			return abortRecovery(resolveUnknownClass(preserveFailed, isMutationLeaseLossCode(rpcCode(fErr))), "task.fail", fErr)
+			return abortRecovery(resolveUnknownClass(preserveFailed, isMutationLeaseLossCode(rpcCode(fErr))), "task.fail", errors.Join(fErr, markerErr))
 		}
 		if preserveFailed || markerErr != nil {
 			return abortRecovery("preserve_failed", "turn.settle", errors.Join(settleErr, markerErr))
@@ -1341,31 +1385,50 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 	interruptReviewIfCanceled()
 
 	// 9. task.complete / task.requeue / task.fail (atomically releases matching lease in kernel)
-	method, tp := "task.fail", M{"id": task.ID, "fencing_token": tok}
-	r.addActorField(tp, "owner")
-	if out.Status == "completed" {
-		method, tp["effect_id"], tp["result"] = "task.complete", effectID(turnID, "task.complete"), resObj
-		if !r.isReviewer() && ev.Candidate != nil {
-			tp["candidate"] = ev.Candidate
+	buildTerm := func() (string, M) {
+		m, p := "task.fail", M{"id": task.ID, "fencing_token": tok}
+		r.addActorField(p, "owner")
+		if out.Status == "completed" {
+			m, p["effect_id"], p["result"] = "task.complete", effectID(turnID, "task.complete"), resObj
+			if !r.isReviewer() && ev.Candidate != nil {
+				p["candidate"] = ev.Candidate
+			}
+		} else if out.Status == "handover" {
+			m, p["handover"], p["reason"] = "task.requeue", true, "context_handover"
+		} else {
+			autoReq := out.FailureClass == "retryable"
+			if hasAutoRequeueOverride {
+				autoReq = autoRequeueOverride
+			}
+			p["effect_id"], p["failure_class"], p["auto_requeue"] = effectID(turnID, "task.fail"), out.FailureClass, autoReq
+			p["error"], p["reason"] = out.Reason, cmp.Or(out.FailureClass, out.Reason)
+			if out.RetryAfterS > 0 {
+				p["delay_ms"], p["not_before_ms"] = int64(out.RetryAfterS)*1000, time.Now().UnixMilli()+int64(out.RetryAfterS)*1000
+			}
 		}
-	} else if out.Status == "handover" {
-		method, tp["handover"], tp["reason"] = "task.requeue", true, "context_handover"
-	} else {
-		autoReq := out.FailureClass == "retryable"
-		if hasAutoRequeueOverride {
-			autoReq = autoRequeueOverride
-		}
-		tp["effect_id"], tp["failure_class"], tp["auto_requeue"] = effectID(turnID, "task.fail"), out.FailureClass, autoReq
-		tp["error"], tp["reason"] = out.Reason, cmp.Or(out.FailureClass, out.Reason)
-		if out.RetryAfterS > 0 {
-			tp["delay_ms"], tp["not_before_ms"] = int64(out.RetryAfterS)*1000, time.Now().UnixMilli()+int64(out.RetryAfterS)*1000
-		}
+		return m, p
 	}
+	method, tp := buildTerm()
 
 	terminalInFlight.Store(true)
-	tmCtx, tmCancel := nextRPCCtx()
-	termErr, termUnknown := r.callReconciled(tmCtx, isLeaseValid, method, tp, nil)
-	tmCancel()
+	var termErr error
+	var termUnknown bool
+	if r.isReviewer() && method == "task.complete" {
+		termErr, termUnknown = r.callReconciledSplit(opCtx, leaseCtx, isLeaseValid, method, tp, nil)
+		if isReviewCanceledUnsent(termErr) {
+			terminalInFlight.Store(false)
+			markReviewInterrupted()
+			method, tp = buildTerm()
+			terminalInFlight.Store(true)
+			tmCtx, tmCancel := nextRPCCtx()
+			termErr, termUnknown = r.callReconciled(tmCtx, isLeaseValid, method, tp, nil)
+			tmCancel()
+		}
+	} else {
+		tmCtx, tmCancel := nextRPCCtx()
+		termErr, termUnknown = r.callReconciled(tmCtx, isLeaseValid, method, tp, nil)
+		tmCancel()
+	}
 	if termErr != nil {
 		terminalInFlight.Store(false)
 		if needsRecovery(termErr, termUnknown, true) {
@@ -1379,7 +1442,7 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 		if method == "task.complete" {
 			var fUnknown bool
 			if fErr, fUnknown = failTaskOnly("fatal", "task_complete_rejected: "+termErr.Error(), false); fErr != nil && needsRecovery(fErr, fUnknown, true) {
-				return abortRecovery(resolveUnknownClass(preserveFailed, isMutationLeaseLossCode(rpcCode(fErr))), "task.fail", fErr)
+				return abortRecovery(resolveUnknownClass(preserveFailed, isMutationLeaseLossCode(rpcCode(fErr))), "task.fail", errors.Join(fErr, markerErr))
 			}
 		}
 		if preserveFailed || markerErr != nil {

@@ -48,7 +48,9 @@ type TargetRefError struct {
 	Err error
 }
 
-func (e *TargetRefError) Error() string { return fmt.Sprintf("target ref %q unavailable: %v", e.Ref, e.Err) }
+func (e *TargetRefError) Error() string {
+	return fmt.Sprintf("target ref %q unavailable: %v", e.Ref, e.Err)
+}
 func (e *TargetRefError) Unwrap() error { return e.Err }
 
 type IntegrationInput struct {
