@@ -280,11 +280,11 @@ export async function execCompleteTurn(
   const l = unwrapObj(await client.callOk("lease.acquire", { resource_key: `task:${opts.taskId}`, owner: opts.worker, ttl_ms: 30_000 }), "lease");
   const tok = Number(l.fencing_token);
   await client.callOk("task.claim", { id: opts.taskId, owner: opts.worker, fencing_token: tok });
+  await client.callOk("turn.begin", { id: opts.turnId, goal_id: opts.goalId, task_id: opts.taskId, agent_id: opts.worker });
   const resEff = `res-${opts.tag}`;
   if (opts.reserveUnits !== undefined) {
     await client.callOk("budget.admit", { goal_id: opts.goalId, units: opts.reserveUnits, reserve: true, effect_id: resEff, turn_id: opts.turnId });
   }
-  await client.callOk("turn.begin", { id: opts.turnId, goal_id: opts.goalId, task_id: opts.taskId, agent_id: opts.worker });
   const rep = await llm.invoke({ goal_id: opts.goalId, task_id: opts.taskId, turn_id: opts.turnId, worker_id: opts.worker, attempt: 1, fault: opts.fault, tokens_hint: opts.spendUnits ?? 10 });
   await client.callOk("turn.record_event", { goal_id: opts.goalId, turn_id: opts.turnId, kind: "checkpoint", payload: { out: rep.output } });
   if (opts.spendUnits !== undefined) {
@@ -295,7 +295,6 @@ export async function execCompleteTurn(
   }
   await client.callOk("turn.settle", { turn_id: opts.turnId, effect_id: `st-${opts.tag}`, status: "completed", fencing_token: tok, result: { out: rep.output, self_test_passed: rep.self_test_passed } });
   await client.callOk("task.complete", { id: opts.taskId, owner: opts.worker, fencing_token: tok, result: { self_test_passed: rep.self_test_passed } });
-  await client.callOk("lease.release", { resource_key: `task:${opts.taskId}`, owner: opts.worker, fencing_token: tok });
   return rep;
 }
 

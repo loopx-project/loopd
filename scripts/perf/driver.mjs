@@ -170,7 +170,7 @@ async function runLedgerDag(sockPath, cfg, pid) {
   const c = new UdsClient(sockPath);
   await c.connect();
   try {
-    const { goal } = await c.call("goal.create", { title: "dag-seed" });
+    const { goal } = await c.call("goal.create", { title: "dag-seed", status: "active" });
     const nodes = cfg.dagNodes ?? 500, width = cfg.dagWidth ?? 20, ids = [];
     for (let base = 0; base < nodes; base += width) {
       const res = await Promise.all(Array.from({ length: Math.min(width, nodes - base) }, (_, k) => {

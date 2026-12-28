@@ -331,7 +331,7 @@ test("DST INV-4 / INV-5 / INV-6: deep Unicode canonicalization, twin parity, sym
       const perm = deepPermute(payload, rng) as JObj, digests = await Promise.all(locales.map((w, i) => w.digest(i % 2 === 0 ? payload : perm)));
       for (const d of digests) assert.equal(d, digests[0], "4-locale digest drift");
       const gA = `g-edge-${trial}-a`, gB = `g-edge-${trial}-b`;
-      await call("goal.create", { id: gA, title: "A", spec: payload }); await call("goal.create", { id: gB, title: "B", spec: perm });
+      await call("goal.create", { id: gA, title: "A", status: "active", spec: payload }); await call("goal.create", { id: gB, title: "B", status: "active", spec: perm });
       const specs = engine.read((db) => db.prepare("SELECT spec_json FROM goals WHERE id IN (?, ?)").all(gA, gB) as Array<{ spec_json: string }>);
       assert.equal(specs[0]!.spec_json, specs[1]!.spec_json);
       const deps = [`dep-ch-${trial}`, `dep_d_${trial}`, `dep-a-${trial}`, `dep_b_${trial}`];
@@ -350,7 +350,7 @@ test("DST INV-4 / INV-5 / INV-6: deep Unicode canonicalization, twin parity, sym
       assert.equal(Number(unwrapObj(await call("budget.status", { goal_id: gA }), "budget").spent_units), 4);
     }, { isSequence: false });
 
-    await call("goal.create", { id: "g-enum", title: "Enum test" });
+    await call("goal.create", { id: "g-enum", title: "Enum test", status: "active" });
     await call("turn.begin", { id: "turn-enum", goal_id: "g-enum", agent_id: "ag-1" });
     for (const bad of ["", "   ", " ACTIVE ", "Active", "COMPLETED", "done", "PENDING"]) {
       await rejectCode(() => call("goal.create", { id: `gb-${bad}`, title: "x", status: bad }), "INVALID_ARGUMENT");
@@ -392,7 +392,7 @@ test("DST stateful CAS races, task supersede/rewire DAG & turn.recover clock mon
       let goalStatus = String(g.status), goalVer = Number(g.version), seq = 0;
       const tasks = new Map<string, { status: string; owner: string | null; ver: number; deps: Set<string>; token: number | null }>();
       const order: string[] = [], turns = new Map<string, { startedAt: number; settled: boolean }>();
-      const isReady = (id: string): boolean => { const st = tasks.get(id)!; return st.status === "pending" && [...st.deps].every((d) => tasks.get(d)?.status === "completed"); };
+      const isReady = (id: string): boolean => { const st = tasks.get(id)!; return goalStatus === "active" && st.status === "pending" && [...st.deps].every((d) => tasks.get(d)?.status === "completed"); };
 
       for (const cmd of cmds) {
         clock.advance(rng.int(5, 25));
@@ -408,7 +408,7 @@ test("DST stateful CAS races, task supersede/rewire DAG & turn.recover clock mon
           for (const s of settled) if (s.status === "rejected") assert.equal(errorCode(s.reason), "CONFLICT");
           const wg = unwrapObj(wins[0]!.value, "goal"); goalStatus = String(wg.status); goalVer = Number(wg.version);
         } else if (cmd.kind === "add" || order.length === 0) {
-          const id = `t-${tid}-${++seq}`, deps = order.filter(() => rng.bool(0.35));
+          const id = `t-${tid}-${++seq}`, deps = order.filter((d) => tasks.get(d)!.status !== "superseded" && rng.bool(0.35));
           const created = unwrapObj(await call("task.add", { id, goal_id: goalId, title: id, depends_on: deps }), "task");
           tasks.set(id, { status: "pending", owner: null, ver: Number(created.version), deps: new Set(deps), token: null }); order.push(id);
         } else if (cmd.kind === "claim") {
@@ -441,14 +441,15 @@ test("DST stateful CAS races, task supersede/rewire DAG & turn.recover clock mon
         } else if (cmd.kind === "stale_cas") {
           const id = order[cmd.idx % order.length]!;
           await rejectCode(() => call("task.claim", { id, owner: "ag-stale", expected_version: tasks.get(id)!.ver + 99 }), "CONFLICT");
-        } else if (cmd.kind === "takeover") {
+        } else if (cmd.kind === "takeover" && goalStatus === "active") {
           const leased = order.filter((id) => tasks.get(id)!.status === "claimed" && tasks.get(id)!.token !== null);
           if (leased.length > 0) {
             const id = leased[cmd.idx % leased.length]!, st = tasks.get(id)!, oldTok = st.token!;
             clock.advance(60);
-            const newTok = Number(unwrapObj(await call("lease.acquire", { resource_key: `task:${id}`, owner: "ag-b", ttl_ms: 80 }), "lease").fencing_token);
+            const newTok = Number(unwrapObj(await call("lease.acquire", { resource_key: `task:${id}`, owner: "ag-b", ttl_ms: 12000 }), "lease").fencing_token);
             assert.ok(newTok > oldTok);
             await rejectCode(() => call("task.complete", { id, owner: "ag-a", fencing_token: oldTok }), "LEASE_EXPIRED");
+            clock.advance(6000);
             await call("task.claim", { id, owner: "ag-b", fencing_token: newTok });
             const done = unwrapObj(await call("task.complete", { id, owner: "ag-b", fencing_token: newTok }), "task");
             st.status = "completed"; st.owner = "ag-b"; st.ver = Number(done.version); st.token = newTok;
@@ -458,9 +459,11 @@ test("DST stateful CAS races, task supersede/rewire DAG & turn.recover clock mon
           if (cmd.settle && active.length > 0) {
             await call("turn.settle", { turn_id: active[0]!, effect_id: `es-${active[0]!}`, status: "completed", result: { ok: true } });
             turns.get(active[0]!)!.settled = true;
-          } else {
+          } else if (goalStatus === "active") {
             const tId = `turn-${tid}-${++seq}`;
             turns.set(tId, { startedAt: Number(unwrapObj(await call("turn.begin", { id: tId, goal_id: goalId, agent_id: "ag-a" }), "turn").started_at_ms), settled: false });
+          } else {
+            await rejectCode(() => call("turn.begin", { id: `turn-blk-${tid}-${++seq}`, goal_id: goalId, agent_id: "ag-a" }), "CONFLICT");
           }
         }
       }

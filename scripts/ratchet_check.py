@@ -8,6 +8,7 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -25,14 +26,16 @@ LOCALE_COMPARE_RE = re.compile(r"(?:\?\.|\.)\s*localeCompare\b")
 HARD_KERNEL_CAP_LOC = 12000
 HARD_TOTAL_CAP_LOC = 45000
 HARD_TOTAL_CAP_BYTES = 2306867
+EVAL_SUITE_PREFIXES = ("tests/long_horizon/", "benchmarks/")
+HARD_EVAL_SUITE_CAP_LOC = 5000
+HARD_EVAL_SUITE_CAP_BYTES = 262144
 MILESTONE_HARD_CAPS = {
     "max_loopd_core_loc": ("HARD_KERNEL_CAP_LOC", HARD_KERNEL_CAP_LOC),
     "max_total_loc": ("HARD_TOTAL_CAP_LOC", HARD_TOTAL_CAP_LOC),
     "max_total_bytes": ("HARD_TOTAL_CAP_BYTES", HARD_TOTAL_CAP_BYTES),
+    "max_eval_suite_loc": ("HARD_EVAL_SUITE_CAP_LOC", HARD_EVAL_SUITE_CAP_LOC),
+    "max_eval_suite_bytes": ("HARD_EVAL_SUITE_CAP_BYTES", HARD_EVAL_SUITE_CAP_BYTES),
 }
-EVAL_SUITE_PREFIXES = ("tests/long_horizon/", "benchmarks/")
-HARD_EVAL_SUITE_CAP_LOC = 5000
-HARD_EVAL_SUITE_CAP_BYTES = 262144
 EVAL_SUITE_HARD_CAPS = {
     "max_eval_suite_loc": HARD_EVAL_SUITE_CAP_LOC,
     "max_eval_suite_bytes": HARD_EVAL_SUITE_CAP_BYTES,
@@ -69,6 +72,34 @@ MONOTONIC_KEYS = (
     "max_total_loc", "max_total_bytes", "max_loopd_core_loc",
     "max_eval_suite_loc", "max_eval_suite_bytes", "max_svg_files", "max_svg_bytes_each",
 )
+FORBIDDEN_SET_KEYS: tuple[str, ...] = (
+    "forbidden_dirs",
+    "forbidden_files",
+    "forbidden_binary_extensions",
+    "forbidden_tag_patterns",
+)
+
+
+def parse_nonneg_int(cfg: dict[str, Any], key: str) -> tuple[int | None, str | None]:
+    if key not in cfg:
+        return None, f"missing required ceiling key '{key}'"
+    val = cfg[key]
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        return None, f"invalid ceiling key '{key}': expected non-negative integer, got {val!r}"
+    return val, None
+
+
+def parse_forbidden_set(cfg: dict[str, Any], key: str) -> set[str] | None:
+    raw = cfg.get(key)
+    if not isinstance(raw, list) or not all(isinstance(x, str) and len(x) > 0 for x in raw):
+        return None
+    return set(raw)
+
+
+def is_valid_milestone_step(base_ver: tuple[int, int], head_ver: tuple[int, int]) -> bool:
+    if head_ver == base_ver:
+        return True
+    return head_ver == (base_ver[0], base_ver[1] + 1) or head_ver == (base_ver[0] + 1, 0)
 
 
 def parse_kernel_milestone(cfg: dict[str, Any]) -> tuple[str, tuple[int, int] | None]:
@@ -107,10 +138,10 @@ def check_doc_budget(
     nbytes, nlines = len(raw), count_lines(raw)
     violations: list[dict[str, Any]] = []
     for key, actual, unit in ((bytes_key, nbytes, " B"), (lines_key, nlines, "")):
-        if key not in cfg:
-            violations.append({"check": "config_key", "key": key, "message": f"missing required ceiling key '{key}'"})
+        lim, err = parse_nonneg_int(cfg, key)
+        if err is not None or lim is None:
+            violations.append({"check": "config_key", "key": key, "message": err or f"invalid '{key}'"})
             continue
-        lim = int(cfg[key])
         if hard_caps and (lim <= 0 or lim > hard_caps[key]):
             violations.append({"check": f"{tag}_hard_cap", "key": key, "ceiling": lim, "hard_cap": hard_caps[key],
                                "message": f"{key} ({lim}) outside 1..{hard_caps[key]}"})
@@ -297,10 +328,10 @@ def scan_repo(repo: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[dic
         ("max_loopd_core_loc", loopd_loc, HARD_KERNEL_CAP_LOC),
         ("max_eval_suite_loc", eval_suite_loc, HARD_EVAL_SUITE_CAP_LOC),
     ):
-        if key not in cfg:
-            violations.append({"check": "config_key", "key": key, "message": f"missing required ceiling key '{key}'"})
+        ceiling, err = parse_nonneg_int(cfg, key)
+        if err is not None or ceiling is None:
+            violations.append({"check": "config_key", "key": key, "message": err or f"invalid '{key}'"})
             continue
-        ceiling = int(cfg[key])
         if hard_cap is not None and ceiling > hard_cap:
             chk = "kernel_hard_cap" if key == "max_loopd_core_loc" else ("total_hard_cap" if key == "max_total_loc" else "eval_suite_hard_cap")
             violations.append({"check": chk, "key": key, "ceiling": ceiling, "hard_cap": hard_cap,
@@ -312,11 +343,10 @@ def scan_repo(repo: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[dic
         ("max_total_bytes", total_bytes, HARD_TOTAL_CAP_BYTES),
         ("max_eval_suite_bytes", eval_suite_bytes, HARD_EVAL_SUITE_CAP_BYTES),
     ):
-        if key not in cfg:
-            violations.append({"check": "config_key", "key": key,
-                               "message": f"missing required ceiling key '{key}'"})
+        max_bytes, err = parse_nonneg_int(cfg, key)
+        if err is not None or max_bytes is None:
+            violations.append({"check": "config_key", "key": key, "message": err or f"invalid '{key}'"})
             continue
-        max_bytes = int(cfg[key])
         if hard_cap is not None and max_bytes > hard_cap:
             chk = "total_hard_cap" if key == "max_total_bytes" else "eval_suite_hard_cap"
             violations.append({"check": chk, "key": key, "ceiling": max_bytes, "hard_cap": hard_cap,
@@ -341,46 +371,128 @@ def scan_repo(repo: Path, cfg: dict[str, Any]) -> tuple[dict[str, Any], list[dic
     return metrics, violations
 
 
-def check_base_ref(repo: Path, cfg_rel: str, cfg: dict[str, Any], base_ref: str, keys: tuple[str, ...]) -> list[dict[str, Any]]:
+def check_base_ref(
+    repo: Path,
+    cfg_rel: str,
+    cfg: dict[str, Any],
+    base_ref: str,
+    keys: tuple[str, ...],
+    check_forbidden_sets: bool = True,
+) -> list[dict[str, Any]]:
     proc = subprocess.run(["git", "-C", str(repo), "show", f"{base_ref}:{cfg_rel}"], capture_output=True, check=False)
     if proc.returncode != 0:
-        return []
-    base_cfg = json.loads(proc.stdout.decode("utf-8"))
+        stderr = proc.stderr.decode("utf-8", "replace").strip()
+        return [{
+            "check": "base_ref_unavailable",
+            "base_ref": base_ref,
+            "config": cfg_rel,
+            "message": f"failed to read base ratchet config '{base_ref}:{cfg_rel}': {stderr or f'git show exited {proc.returncode}'}",
+        }]
+    try:
+        base_cfg = json.loads(proc.stdout.decode("utf-8"))
+    except Exception as exc:
+        return [{
+            "check": "base_ref_invalid",
+            "base_ref": base_ref,
+            "config": cfg_rel,
+            "message": f"invalid JSON in base ratchet config '{base_ref}:{cfg_rel}': {exc}",
+        }]
+    if not isinstance(base_cfg, dict):
+        return [{
+            "check": "base_ref_invalid",
+            "base_ref": base_ref,
+            "config": cfg_rel,
+            "message": f"base ratchet config '{base_ref}:{cfg_rel}' must be a JSON object",
+        }]
     base_ms_str, base_ms_ver = parse_kernel_milestone(base_cfg)
     head_ms_str, head_ms_ver = parse_kernel_milestone(cfg)
     violations: list[dict[str, Any]] = []
     if head_ms_ver is None:
         violations.append({"check": "kernel_milestone", "value": head_ms_str,
                            "message": f"invalid kernel_milestone '{head_ms_str}': expected 'v<major>.<minor>'"})
-    elif base_ms_ver is not None and head_ms_ver < base_ms_ver:
+    elif base_ms_ver is None:
+        violations.append({"check": "base_ref_invalid", "value": base_ms_str,
+                           "message": f"invalid base kernel_milestone '{base_ms_str}': expected 'v<major>.<minor>'"})
+    elif head_ms_ver < base_ms_ver:
         violations.append({"check": "ratchet_milestone_regression", "base": base_ms_str, "current": head_ms_str,
                            "message": f"refusing kernel_milestone regression: {base_ms_str} -> {head_ms_str}"})
-    milestone_advanced = base_ms_ver is not None and head_ms_ver is not None and head_ms_ver > base_ms_ver
+    elif not is_valid_milestone_step(base_ms_ver, head_ms_ver):
+        violations.append({"check": "ratchet_milestone_skip", "base": base_ms_str, "current": head_ms_str,
+                           "message": f"refusing multi-step kernel_milestone jump: {base_ms_str} -> {head_ms_str}"})
+    milestone_advanced = (
+        base_ms_ver is not None
+        and head_ms_ver is not None
+        and head_ms_ver > base_ms_ver
+        and is_valid_milestone_step(base_ms_ver, head_ms_ver)
+    )
+    if check_forbidden_sets:
+        for fk in FORBIDDEN_SET_KEYS:
+            if fk not in base_cfg:
+                continue
+            base_set = parse_forbidden_set(base_cfg, fk)
+            if base_set is None:
+                violations.append({
+                    "check": "base_ref_invalid",
+                    "key": fk,
+                    "message": f"base ratchet forbidden set '{fk}' must be an array of non-empty strings",
+                })
+                continue
+            head_set = parse_forbidden_set(cfg, fk)
+            if head_set is None:
+                violations.append({
+                    "check": "ratchet_forbidden_set_monotonicity",
+                    "key": fk,
+                    "removed": sorted(base_set),
+                    "message": f"refusing removal or invalid type of forbidden set '{fk}'",
+                })
+                continue
+            removed = sorted(base_set - head_set)
+            if removed:
+                violations.append({
+                    "check": "ratchet_forbidden_set_monotonicity",
+                    "key": fk,
+                    "removed": removed,
+                    "message": f"refusing removal from '{fk}': {', '.join(removed)}",
+                })
     for k in keys:
         if k not in base_cfg:
             if k in EVAL_SUITE_HARD_CAPS:
-                if k not in cfg:
-                    violations.append({"check": "config_key", "key": k, "message": f"missing required ceiling key '{k}'"})
-                elif int(cfg[k]) > EVAL_SUITE_HARD_CAPS[k]:
-                    violations.append({"check": "eval_suite_hard_cap", "key": k, "current": int(cfg[k]),
+                head_val, err = parse_nonneg_int(cfg, k)
+                if err is not None or head_val is None:
+                    violations.append({"check": "config_key", "key": k, "message": err or f"invalid '{k}'"})
+                elif head_val > EVAL_SUITE_HARD_CAPS[k]:
+                    violations.append({"check": "eval_suite_hard_cap", "key": k, "current": head_val,
                                        "hard_cap": EVAL_SUITE_HARD_CAPS[k],
-                                       "message": f"refusing newly introduced {k}={cfg[k]} exceeding hard cap ({EVAL_SUITE_HARD_CAPS[k]})"})
+                                       "message": f"refusing newly introduced {k}={head_val} exceeding hard cap ({EVAL_SUITE_HARD_CAPS[k]})"})
             elif k in SVG_HARD_CAPS and k in cfg:
-                if int(cfg[k]) > SVG_HARD_CAPS[k]:
-                    violations.append({"check": "svg_hard_cap", "key": k, "current": int(cfg[k]),
+                head_val, err = parse_nonneg_int(cfg, k)
+                if err is not None or head_val is None:
+                    violations.append({"check": "config_key", "key": k, "message": err or f"invalid '{k}'"})
+                elif head_val > SVG_HARD_CAPS[k]:
+                    violations.append({"check": "svg_hard_cap", "key": k, "current": head_val,
                                        "hard_cap": SVG_HARD_CAPS[k],
-                                       "message": f"refusing newly introduced {k}={cfg[k]} exceeding hard cap ({SVG_HARD_CAPS[k]})"})
+                                       "message": f"refusing newly introduced {k}={head_val} exceeding hard cap ({SVG_HARD_CAPS[k]})"})
             elif k in DOC_HARD_CAPS and k in cfg:
                 tag, hard_cap = DOC_HARD_CAPS[k]
-                if int(cfg[k]) <= 0 or int(cfg[k]) > hard_cap:
-                    violations.append({"check": f"{tag}_hard_cap", "key": k, "current": int(cfg[k]), "hard_cap": hard_cap,
-                                       "message": f"refusing newly introduced {k}={cfg[k]} outside 1..{hard_cap}"})
+                head_val, err = parse_nonneg_int(cfg, k)
+                if err is not None or head_val is None:
+                    violations.append({"check": "config_key", "key": k, "message": err or f"invalid '{k}'"})
+                elif head_val <= 0 or head_val > hard_cap:
+                    violations.append({"check": f"{tag}_hard_cap", "key": k, "current": head_val, "hard_cap": hard_cap,
+                                       "message": f"refusing newly introduced {k}={head_val} outside 1..{hard_cap}"})
             continue
-        if k not in cfg:
-            violations.append({"check": "ratchet_monotonicity", "key": k, "base": int(base_cfg[k]), "current": None,
-                               "message": f"refusing removal of ceiling key {k} (base={base_cfg[k]})"})
+        base_val, base_err = parse_nonneg_int(base_cfg, k)
+        if base_err is not None or base_val is None:
+            violations.append({"check": "base_ref_invalid", "key": k, "message": f"base {base_err}"})
             continue
-        base_val, head_val = int(base_cfg[k]), int(cfg[k])
+        head_val, head_err = parse_nonneg_int(cfg, k)
+        if head_err is not None or head_val is None:
+            if k not in cfg:
+                violations.append({"check": "ratchet_monotonicity", "key": k, "base": base_val, "current": None,
+                                   "message": f"refusing removal of ceiling key {k} (base={base_val})"})
+            else:
+                violations.append({"check": "config_key", "key": k, "message": head_err or f"invalid '{k}'"})
+            continue
         if k in MILESTONE_HARD_CAPS and milestone_advanced:
             cap_name, hard_cap = MILESTONE_HARD_CAPS[k]
             if head_val > hard_cap:
@@ -417,6 +529,117 @@ def ratchet_ceilings(cfg_path: Path, cfg: dict[str, Any], metrics: dict[str, Any
     return cfg, changes, errors
 
 
+def run_self_test() -> dict[str, Any]:
+    with tempfile.TemporaryDirectory(prefix="ratchet-selftest-") as td:
+        repo = Path(td)
+        git_out(repo, "init", "-q")
+        git_out(repo, "config", "user.name", "ratchet-selftest")
+        git_out(repo, "config", "user.email", "ratchet-selftest@loopd.local")
+        git_out(repo, "config", "commit.gpgsign", "false")
+        (repo / ".github").mkdir(parents=True, exist_ok=True)
+        (repo / "README.md").write_text("# test\n", encoding="utf-8")
+        base_cfg: dict[str, Any] = {
+            "kernel_milestone": "v0.4",
+            "max_readme_bytes": 10240,
+            "max_readme_lines": 200,
+            "max_readme_zh_bytes": 12288,
+            "max_readme_zh_lines": 200,
+            "max_roadmap_bytes": 16384,
+            "max_roadmap_lines": 260,
+            "max_roadmap_zh_bytes": 18432,
+            "max_roadmap_zh_lines": 260,
+            "max_total_loc": 33400,
+            "max_total_bytes": 1518000,
+            "max_loopd_core_loc": 7275,
+            "max_eval_suite_loc": 1649,
+            "max_eval_suite_bytes": 114478,
+            "allowed_svg_prefix": "assets/",
+            "max_svg_files": 3,
+            "max_svg_bytes_each": 32768,
+            "forbidden_dirs": ["loopx", "docs"],
+            "forbidden_files": ["pyproject.toml", "setup.py"],
+            "forbidden_binary_extensions": [".png", ".exe"],
+            "forbidden_tag_patterns": ["runtime-main-*", "desktop-main-*"],
+        }
+        cfg_rel = ".github/ratchet.json"
+        (repo / cfg_rel).write_text(json.dumps(base_cfg, indent=2) + "\n", encoding="utf-8")
+        git_out(repo, "add", "README.md", cfg_rel)
+        git_out(repo, "commit", "-q", "-m", "base")
+        base_sha = git_out(repo, "rev-parse", "HEAD").decode("utf-8").strip()
+
+        # Commit a malformed base JSON on a separate branch to test fail-closed parse failure.
+        git_out(repo, "checkout", "-q", "-b", "bad-json-base")
+        (repo / cfg_rel).write_text("{not-valid-json\n", encoding="utf-8")
+        git_out(repo, "commit", "-q", "-am", "bad json")
+        bad_json_sha = git_out(repo, "rev-parse", "HEAD").decode("utf-8").strip()
+        git_out(repo, "checkout", "-q", base_sha)
+
+        checks = 0
+        # 1. Valid same-milestone and valid v0.4 -> v0.5 advance within all 5 hard caps pass cleanly.
+        assert check_base_ref(repo, cfg_rel, base_cfg, base_sha, MONOTONIC_KEYS) == []
+        ms_ok = dict(
+            base_cfg,
+            kernel_milestone="v0.5",
+            max_loopd_core_loc=8750,
+            max_total_loc=42000,
+            max_total_bytes=1950000,
+            max_eval_suite_loc=2200,
+            max_eval_suite_bytes=163840,
+        )
+        assert check_base_ref(repo, cfg_rel, ms_ok, base_sha, MONOTONIC_KEYS) == []
+        checks += 2
+
+        # 2. Missing and malformed base_ref MUST fail CLOSED.
+        v_missing = check_base_ref(repo, cfg_rel, base_cfg, "refs/heads/does-not-exist-999", MONOTONIC_KEYS)
+        assert any(v["check"] == "base_ref_unavailable" for v in v_missing), f"expected base_ref_unavailable, got {v_missing}"
+        v_badjson = check_base_ref(repo, cfg_rel, base_cfg, bad_json_sha, MONOTONIC_KEYS)
+        assert any(v["check"] == "base_ref_invalid" for v in v_badjson), f"expected base_ref_invalid, got {v_badjson}"
+        checks += 2
+
+        # 3. Same-milestone increases for EACH of the 5 milestone caps MUST fail.
+        for key in MILESTONE_HARD_CAPS:
+            raised = dict(base_cfg, **{key: int(base_cfg[key]) + 1})
+            v = check_base_ref(repo, cfg_rel, raised, base_sha, MONOTONIC_KEYS)
+            assert any(x["check"] == "ratchet_monotonicity" and x["key"] == key for x in v), f"same-ms raise missed {key}: {v}"
+            checks += 1
+
+        # 4. Hard-cap violations for EACH of the 5 caps (even on valid v0.4 -> v0.5 advance) MUST fail.
+        for key, (_, hard_cap) in MILESTONE_HARD_CAPS.items():
+            over = dict(base_cfg, kernel_milestone="v0.5", **{key: hard_cap + 1})
+            v = check_base_ref(repo, cfg_rel, over, base_sha, MONOTONIC_KEYS)
+            assert any(x["check"] == "ratchet_monotonicity" and x["key"] == key for x in v), f"hard-cap breach missed {key}: {v}"
+            checks += 1
+
+        # 5. Bounded doc cap increases MUST fail even across milestone advance.
+        for doc_key in ("max_readme_bytes", "max_readme_lines", "max_roadmap_bytes", "max_roadmap_zh_bytes"):
+            doc_up = dict(base_cfg, kernel_milestone="v0.5", **{doc_key: int(base_cfg[doc_key]) + 1})
+            v = check_base_ref(repo, cfg_rel, doc_up, base_sha, MONOTONIC_KEYS)
+            assert any(x["check"] == "ratchet_monotonicity" and x["key"] == doc_key for x in v), f"doc raise missed {doc_key}: {v}"
+            checks += 1
+
+        # 6. Invalid, regressed, or multi-step skipped milestones MUST fail; bool-as-int MUST fail.
+        for bad_ms, expected_chk in (("v0.3", "ratchet_milestone_regression"), ("v0.6", "ratchet_milestone_skip"), ("v0.5.0", "kernel_milestone")):
+            v = check_base_ref(repo, cfg_rel, dict(base_cfg, kernel_milestone=bad_ms), base_sha, MONOTONIC_KEYS)
+            assert any(x["check"] == expected_chk for x in v), f"milestone {bad_ms} missed {expected_chk}: {v}"
+            checks += 1
+        v_bool = check_base_ref(repo, cfg_rel, dict(base_cfg, max_total_loc=True), base_sha, MONOTONIC_KEYS)
+        assert any(x["check"] == "config_key" and x["key"] == "max_total_loc" for x in v_bool), f"bool ceiling not rejected: {v_bool}"
+        checks += 1
+
+        # 7. Removing 1 member (or deleting key) from EACH forbidden set MUST fail even on milestone advance.
+        for fk in FORBIDDEN_SET_KEYS:
+            weakened = dict(base_cfg, kernel_milestone="v0.5", **{fk: list(base_cfg[fk][1:])})
+            v_rm = check_base_ref(repo, cfg_rel, weakened, base_sha, MONOTONIC_KEYS)
+            assert any(v["check"] == "ratchet_forbidden_set_monotonicity" and v["key"] == fk for v in v_rm), f"missed {fk} removal: {v_rm}"
+            dropped = dict(base_cfg)
+            del dropped[fk]
+            v_drop = check_base_ref(repo, cfg_rel, dropped, base_sha, MONOTONIC_KEYS)
+            assert any(v["check"] == "ratchet_forbidden_set_monotonicity" and v["key"] == fk for v in v_drop), f"missed {fk} deletion: {v_drop}"
+            checks += 2
+
+    return {"self_test": "PASS", "checks_verified": checks}
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Hard blocking anti-entropy ratchet gate for loopd.")
     ap.add_argument("--config", default=".github/ratchet.json")
@@ -425,7 +648,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--base-ref", default="", help="Git ref whose ratchet ceilings cannot be raised")
     ap.add_argument("--dry-run", action="store_true", help="Report findings without modifying config or failing exit")
     ap.add_argument("--json", action="store_true", help="Emit JSON only")
+    ap.add_argument("--self-test", action="store_true", help="Run ratchet gate negative-control self-tests")
     args = ap.parse_args(argv)
+
+    if args.self_test:
+        res = run_self_test()
+        print(json.dumps(res, indent=2))
+        return 0
 
     repo = Path(git_out(Path.cwd(), "rev-parse", "--show-toplevel").decode("utf-8").strip())
     cfg_path = (repo / args.config).resolve()
@@ -435,7 +664,9 @@ def main(argv: list[str] | None = None) -> int:
     ceiling_updates: dict[str, dict[str, int]] = {}
     if args.check_readme:
         if args.base_ref:
-            violations.extend(check_base_ref(repo, cfg_rel, cfg, args.base_ref, ("max_readme_bytes", "max_readme_lines")))
+            violations.extend(
+                check_base_ref(repo, cfg_rel, cfg, args.base_ref, ("max_readme_bytes", "max_readme_lines"), check_forbidden_sets=False)
+            )
     else:
         doc_metrics, doc_violations = check_bounded_docs(repo, cfg)
         metrics.update(doc_metrics)
@@ -444,7 +675,7 @@ def main(argv: list[str] | None = None) -> int:
         metrics.update(repo_metrics)
         violations.extend(repo_violations)
         if args.base_ref:
-            violations.extend(check_base_ref(repo, cfg_rel, cfg, args.base_ref, MONOTONIC_KEYS))
+            violations.extend(check_base_ref(repo, cfg_rel, cfg, args.base_ref, MONOTONIC_KEYS, check_forbidden_sets=True))
         if args.update_ceilings:
             cfg, ceiling_updates, upd_errors = ratchet_ceilings(cfg_path, cfg, metrics, args.dry_run)
             violations.extend(upd_errors)

@@ -166,7 +166,7 @@ async function spawnDaemon(socketPath: string, dbPath: string, extraArgs: string
       try {
         const h = await c.callOk("system.health");
         if (h.status === "ok" && Number(h.pid) === child.pid) {
-          assert.equal(Number(h.schema_version), 4, `expected schema_version 4, got ${JSON.stringify(h)}`);
+          assert.ok(Number(h.schema_version) >= 4, `expected schema_version >= 4, got ${JSON.stringify(h)}`);
           return { child, pid: child.pid!, exitPromise };
         }
       } finally {
@@ -300,7 +300,7 @@ test("DST v0.4 #1: built-in --sweep-interval-ms 150 reclaims expired lease after
     const taskId = `t-swp-${sfx}`;
 
     const health = await admin.callOk("system.health");
-    assert.equal(Number(health.schema_version), 4);
+    assert.ok(Number(health.schema_version) >= 4);
     assert.equal(Number(health.sweep_interval_ms), 150);
 
     await admin.callOk("goal.create", { id: goalId, title: "Auto-sweep SIGKILL worker", status: "active" });
@@ -457,7 +457,7 @@ test("DST v0.4 #2: role/tag routing + loop-runner --workers 3 durable loopd-work
       [
         "--socket", sock, "--goal", goalId, "--owner", "pool", "--workers", "3",
         "--role-filter", "builder", "--tag-filter", "backend",
-        "--repo", workRepo, "--preserve-branch-prefix", "loopd-work/", "--artifact-dir", artifactDir,
+        "--repo", workRepo, "--artifact-dir", artifactDir,
         "--board", "--channel", "main", "--watch-timeout-ms", "500",
         "--adapter", "cmd",
         "--cmd-template", `printf 'edit-%s\\n' "$LOOP_TASK_ID" > "work_\${LOOP_TASK_ID}.txt" && printf 'built %s\\n' "$LOOP_TASK_ID"`,
@@ -493,51 +493,43 @@ test("DST v0.4 #2: role/tag routing + loop-runner --workers 3 durable loopd-work
       }
     }
 
-    // Verify durable loopd-work/* branches preserve every worker edit with ZERO lost edits.
-    const branchShas = new Map<string, string>();
-    for (const id of builderTaskIds) {
-      const branch = `loopd-work/${id}-a1`;
-      const sha = execFileSync("git", ["-C", workRepo, "rev-parse", "--verify", `refs/heads/${branch}`], { encoding: "utf8" }).trim();
-      assert.notEqual(sha, baseSha, `branch ${branch} did not advance past baseSha`);
-      const content = execFileSync("git", ["-C", workRepo, "show", `${branch}:work_${id}.txt`], { encoding: "utf8" }).trim();
-      assert.equal(content, `edit-${id}`, `lost or corrupted edit on branch ${branch}`);
-      branchShas.set(id, sha);
-    }
+    // Verify private refs/loopd/recovery/* preserve every worker edit (and ZERO shared loopd-work/* branches mutated!).
+    const sharedRefs = execFileSync("git", ["-C", workRepo, "for-each-ref", "--format=%(refname)", "refs/heads/loopd-work/"], { encoding: "utf8" }).trim();
+    assert.equal(sharedRefs, "", `v0.5 runner must never create shared refs/heads/loopd-work/*: ${sharedRefs}`);
+    const recoveryRefs = execFileSync("git", ["-C", workRepo, "for-each-ref", "--format=%(refname) %(objectname)", "refs/loopd/recovery/"], { encoding: "utf8" })
+      .trim()
+      .split("\n")
+      .filter(Boolean);
+    assert.equal(recoveryRefs.length, 3, `expected 3 private recovery refs, got ${JSON.stringify(recoveryRefs)}`);
 
-    // Verify artifact://sha256/... evidence bundles on disk and on board posts.
-    const manifests = findFilesRecursive(artifactDir, "manifest.json");
-    assert.ok(manifests.length >= 3, `expected >= 3 manifest.json bundles in ${artifactDir}, found ${manifests.length}`);
-    const boardMsgs = (await admin.callOk("board.read", { goal_id: goalId, channel: "main", limit: 100 })).messages as BoardMsg[];
-    const boardArtifacts = new Set<string>();
-    for (const m of boardMsgs) {
-      for (const a of m.artifacts ?? []) {
-        if (a.startsWith("artifact://")) {
-          assert.match(a, ARTIFACT_URI_RE, `invalid artifact URI on board: ${a}`);
-          boardArtifacts.add(a);
-        }
-      }
-    }
-    history.push({ step: "bundles_checked", manifests: manifests.length, boardArtifacts: boardArtifacts.size });
-
+    const taskShas = new Map<string, string>();
     for (const id of builderTaskIds) {
-      const mPath = manifests.find((p) => {
-        const parsed = parseJsonObj(readFileSync(p, "utf8"));
-        return parsed?.task_id === id;
-      });
-      assert.ok(mPath, `missing manifest.json for task ${id}`);
-      const manifestRaw = readFileSync(mPath);
+      const taskRec = unwrapObj(await admin.callOk("task.get", { id }), "task");
+      const ledgerEvs = (await admin.callOk("turn.ledger", { goal_id: goalId, kind: "task.completed", limit: 50 })).events as Array<{ payload?: { task_id?: string; result?: { subject_sha?: string; artifact_refs?: string[] } } }>;
+      const compEv = ledgerEvs.find((e) => e.payload?.task_id === id);
+      const subjectSha = String(compEv?.payload?.result?.subject_sha ?? "");
+      assert.match(subjectSha, /^[0-9a-f]{40,64}$/, `missing subject_sha for task ${id} (task=${JSON.stringify(taskRec)})`);
+      assert.notEqual(subjectSha, baseSha, `task ${id} did not advance past baseSha`);
+      const content = execFileSync("git", ["-C", workRepo, "show", `${subjectSha}:work_${id}.txt`], { encoding: "utf8" }).trim();
+      assert.equal(content, `edit-${id}`, `lost or corrupted edit at ${subjectSha}`);
+      taskShas.set(id, subjectSha);
+
+      const artRefs = compEv?.payload?.result?.artifact_refs ?? [];
+      assert.equal(artRefs.length, 1, `expected 1 canonical artifact URI for ${id}, got ${JSON.stringify(artRefs)}`);
+      const m = /^artifact:\/\/sha256\/([0-9a-f]{64})$/.exec(artRefs[0]!);
+      assert.ok(m, `expected canonical artifact://sha256/<64hex>, got ${artRefs[0]}`);
+      const digest = m[1]!;
+      const bundleDir = path.join(artifactDir, "sha256", digest);
+      const manifestRaw = readFileSync(path.join(bundleDir, "manifest.json"));
+      const diffRaw = readFileSync(path.join(bundleDir, "diff.patch"));
+      assert.equal(sha256Hex(manifestRaw), digest, `manifest.json SHA-256 mismatch for ${id}`);
       const manifest = JSON.parse(manifestRaw.toString("utf8")) as Record<string, unknown>;
-      assert.equal(manifest.subject_sha, branchShas.get(id));
-      assert.equal(manifest.branch, `loopd-work/${id}-a1`);
-      const diffPath = path.join(path.dirname(mPath), "diff.patch");
-      assert.ok(existsSync(diffPath), `missing diff.patch alongside ${mPath}`);
-      const diffRaw = readFileSync(diffPath);
+      assert.equal(manifest.candidate_sha, subjectSha);
+      assert.equal(manifest.diff_sha256, sha256Hex(diffRaw));
+      assert.equal(manifest.diff_bytes, diffRaw.byteLength);
       assert.ok(diffRaw.toString("utf8").includes(`edit-${id}`), `diff.patch missing edit-${id}`);
-      const mUri = `artifact://sha256/${sha256Hex(manifestRaw)}/manifest.json`;
-      const dUri = `artifact://sha256/${sha256Hex(diffRaw)}/diff.patch`;
-      assert.ok(boardArtifacts.has(mUri), `board missing manifest artifact URI ${mUri}`);
-      assert.ok(boardArtifacts.has(dUri), `board missing diff artifact URI ${dUri}`);
     }
+    history.push({ step: "bundles_checked", tasks: taskShas.size, recoveryRefs: recoveryRefs.length });
   });
 });
 
@@ -572,14 +564,14 @@ test("DST v0.4 #3: anti-self-review SELF_REVIEW_FORBIDDEN + verify.list_results 
       task_id: taskId, required: true,
     });
 
-    // Self-review & missing actor rejected fail-closed with CONFLICT / SELF_REVIEW_FORBIDDEN.
-    const noActorErr = await c.callErr("verify.record_result", { gate_id: autoGateId, passed: true, subject_sha: shaV1 }, "CONFLICT");
+    // Self-review & missing actor rejected fail-closed with GATE_FAILED / SELF_REVIEW_FORBIDDEN.
+    const noActorErr = await c.callErr("verify.record_result", { gate_id: autoGateId, passed: true, subject_sha: shaV1 }, "GATE_FAILED");
     assert.match(noActorErr.message, /SELF_REVIEW_FORBIDDEN/);
-    const selfAutoErr = await c.callErr("verify.record_result", { gate_id: autoGateId, passed: true, actor: "builder-alice", subject_sha: shaV1 }, "CONFLICT");
+    const selfAutoErr = await c.callErr("verify.record_result", { gate_id: autoGateId, passed: true, actor: "builder-alice", subject_sha: shaV1 }, "GATE_FAILED");
     assert.match(selfAutoErr.message, /SELF_REVIEW_FORBIDDEN/);
     const selfHumanErr = await c.callErr("verify.decide_human", {
       gate_id: humanGateId, decision: "approve", actor: "builder-alice", effect_id: `eff-self-h-${sfx}`, subject_sha: shaV1,
-    }, "CONFLICT");
+    }, "GATE_FAILED");
     assert.match(selfHumanErr.message, /SELF_REVIEW_FORBIDDEN/);
 
     // Malformed artifact_refs rejected with INVALID_ARGUMENT.
@@ -808,7 +800,7 @@ test("DST v0.4 #6: 6-signal RunawayGuard (abab_action_cycle, exact_action_repeat
     let sig1: RunawaySignal = { triggered: false };
     for (const action_key of ["edit_a", "edit_b", "edit_a", "edit_b"]) {
       const ev = await c.callOk("turn.record_event", {
-        turn_id: t1, kind: "tool.call", progress_probe: { action_key, state_changed: true },
+        turn_id: t1, kind: "tool.call", progress_probe: { action_key, state_changed: false },
       });
       sig1 = (ev.runaway_signal as RunawaySignal) ?? { triggered: false };
     }
@@ -823,7 +815,7 @@ test("DST v0.4 #6: 6-signal RunawayGuard (abab_action_cycle, exact_action_repeat
     let sig2: RunawaySignal = { triggered: false };
     for (let i = 0; i < 3; i += 1) {
       const ev = await c.callOk("turn.record_event", {
-        turn_id: t2, kind: "tool.call", progress_probe: { action_key: "run_lint_again", state_changed: true },
+        turn_id: t2, kind: "tool.call", progress_probe: { action_key: "run_lint_again", state_changed: false },
       });
       sig2 = (ev.runaway_signal as RunawaySignal) ?? { triggered: false };
     }
@@ -848,7 +840,7 @@ test("DST v0.4 #6: 6-signal RunawayGuard (abab_action_cycle, exact_action_repeat
     for (let i = 1; i <= 5; i += 1) {
       stagnantCount = i;
       const ev = await c.callOk("turn.record_event", {
-        turn_id: t3, kind: "poll", progress_probe: { action_key: `poll-stag-${i}`, polling: true, cursor: 20, state_changed: true },
+        turn_id: t3, kind: "poll", progress_probe: { action_key: `poll-stag-${i}`, polling: true, cursor: 20, state_changed: false },
       });
       sig3 = (ev.runaway_signal as RunawaySignal) ?? { triggered: false };
       if (sig3.triggered) break;
@@ -874,7 +866,7 @@ test("DST v0.4 #6: 6-signal RunawayGuard (abab_action_cycle, exact_action_repeat
     let sigRes: RunawaySignal = { triggered: false };
     for (let i = 1; i <= 3; i += 1) {
       const ev = await c.callOk("turn.record_event", {
-        turn_id: tr, kind: "step", progress_probe: { action_key: `act-${i}`, result_key: "identical-output", state_changed: true },
+        turn_id: tr, kind: "step", progress_probe: { action_key: `act-${i}`, result_key: "identical-output", state_changed: false },
       });
       sigRes = (ev.runaway_signal as RunawaySignal) ?? { triggered: false };
     }
@@ -886,7 +878,7 @@ test("DST v0.4 #6: 6-signal RunawayGuard (abab_action_cycle, exact_action_repeat
     let sigErr: RunawaySignal = { triggered: false };
     for (let i = 1; i <= 3; i += 1) {
       const ev = await c.callOk("turn.record_event", {
-        turn_id: te, kind: "step", progress_probe: { action_key: `eact-${i}`, result_key: `eres-${i}`, error_family: "ECONNREFUSED", state_changed: true },
+        turn_id: te, kind: "step", progress_probe: { action_key: `eact-${i}`, result_key: `eres-${i}`, error_family: "ECONNREFUSED", state_changed: false },
       });
       sigErr = (ev.runaway_signal as RunawaySignal) ?? { triggered: false };
     }

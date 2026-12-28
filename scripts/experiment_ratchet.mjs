@@ -29,6 +29,8 @@ import { pathToFileURL } from "node:url";
 const MAX_FRONTIER_BYTES = 1023; // Strictly < 1 KB (< 1024 bytes)
 const DEFAULT_ROUNDS = 3;
 const DEFAULT_SAMPLES = 3;
+const DEFAULT_ABBA_BLOCKS = 3;
+const MIN_ABBA_BLOCKS = 3;
 const DEFAULT_TOP_K = 3;
 const DEFAULT_CHANNEL = "main";
 const DEFAULT_SENDER = "exp-ratchet";
@@ -336,23 +338,89 @@ async function runBenchSamples(benchCmd, cwd, samples, env, timeoutMs) {
   return { median: median(values), samples: values, higher_is_better: higherIsBetter };
 }
 
-async function runAbbaCheck(repo, bestSha, candWtDir, benchCmd, higherIsBetter, minDelta, env, timeoutMs, tmpRoot) {
+async function runAbbaCheck(
+  repo,
+  bestSha,
+  candWtDir,
+  benchCmd,
+  higherIsBetter,
+  minDelta,
+  env,
+  timeoutMs,
+  tmpRoot,
+  abbaBlocks = DEFAULT_ABBA_BLOCKS,
+) {
+  if (!Number.isInteger(abbaBlocks) || abbaBlocks < MIN_ABBA_BLOCKS) {
+    throw new Error(`ABBA requires at least ${MIN_ABBA_BLOCKS} complete matched blocks; got ${abbaBlocks}`);
+  }
   const bestWtDir = path.join(tmpRoot, `abba-best-${randomUUID().slice(0, 8)}`);
   gitSync(repo, ["worktree", "add", "--detach", bestWtDir, bestSha]);
   try {
-    // Interleaved A-B-B-A execution reduces thermal/load drift bias.
-    const a1 = await runBenchSamples(benchCmd, bestWtDir, 1, { ...env, EXP_ABBA_SLOT: "A1" }, timeoutMs);
-    const b1 = await runBenchSamples(benchCmd, candWtDir, 1, { ...env, EXP_ABBA_SLOT: "B1" }, timeoutMs);
-    const b2 = await runBenchSamples(benchCmd, candWtDir, 1, { ...env, EXP_ABBA_SLOT: "B2" }, timeoutMs);
-    const a2 = await runBenchSamples(benchCmd, bestWtDir, 1, { ...env, EXP_ABBA_SLOT: "A2" }, timeoutMs);
-    const bestMed = median([a1.median, a2.median]);
-    const candMed = median([b1.median, b2.median]);
-    const cmp = beatsBest(candMed, bestMed, higherIsBetter, minDelta);
+    // At least three complete matched A-B-B-A blocks; require improvement in BOTH
+    // ordering directions (A->B and B->A) and on overall medians, rejecting ties & invalid samples.
+    const abBest = [];
+    const abCand = [];
+    const baCand = [];
+    const baBest = [];
+    const allBest = [];
+    const allCand = [];
+
+    const runSlot = async (wtDir, slot, block) => {
+      const sample = await runBenchSamples(
+        benchCmd,
+        wtDir,
+        1,
+        { ...env, EXP_ABBA_SLOT: slot, EXP_ABBA_BLOCK: String(block) },
+        timeoutMs,
+      );
+      if (sample.higher_is_better !== higherIsBetter) {
+        throw new Error(`ABBA direction mismatch on block ${block} ${slot}`);
+      }
+      if (typeof sample.median !== "number" || !Number.isFinite(sample.median)) {
+        throw new Error(`ABBA invalid non-finite sample on block ${block} ${slot}`);
+      }
+      return sample.median;
+    };
+
+    for (let block = 1; block <= abbaBlocks; block += 1) {
+      const a1 = await runSlot(bestWtDir, "A1", block);
+      const b1 = await runSlot(candWtDir, "B1", block);
+      const b2 = await runSlot(candWtDir, "B2", block);
+      const a2 = await runSlot(bestWtDir, "A2", block);
+      abBest.push(a1);
+      abCand.push(b1);
+      baCand.push(b2);
+      baBest.push(a2);
+      allBest.push(a1, a2);
+      allCand.push(b1, b2);
+    }
+
+    const complete =
+      abBest.length === abbaBlocks &&
+      abCand.length === abbaBlocks &&
+      baCand.length === abbaBlocks &&
+      baBest.length === abbaBlocks;
+    const bestMed = median(allBest);
+    const candMed = median(allCand);
+    const overallCmp = beatsBest(candMed, bestMed, higherIsBetter, minDelta);
+    const abCmp = beatsBest(median(abCand), median(abBest), higherIsBetter, minDelta);
+    const baCmp = beatsBest(median(baCand), median(baBest), higherIsBetter, minDelta);
+    const passed =
+      complete &&
+      overallCmp.beats &&
+      overallCmp.delta > 0 &&
+      abCmp.beats &&
+      abCmp.delta > 0 &&
+      baCmp.beats &&
+      baCmp.delta > 0;
     return {
-      passed: cmp.beats,
-      delta: cmp.delta,
-      best_samples: [a1.median, a2.median],
-      cand_samples: [b1.median, b2.median],
+      passed,
+      blocks_completed: abBest.length,
+      delta: overallCmp.delta,
+      ab_delta: abCmp.delta,
+      ba_delta: baCmp.delta,
+      best_samples: allBest,
+      cand_samples: allCand,
       best_median: bestMed,
       cand_median: candMed,
     };
@@ -376,6 +444,10 @@ export async function runExperimentRatchet(opts) {
     throw new Error("--min-delta must be a non-negative finite number");
   }
   const abba = Boolean(opts.abba);
+  const abbaBlocks = opts.abbaBlocks === undefined ? DEFAULT_ABBA_BLOCKS : opts.abbaBlocks;
+  if (abba && (!Number.isInteger(abbaBlocks) || abbaBlocks < MIN_ABBA_BLOCKS)) {
+    throw new Error(`--abba-blocks must be an integer >= ${MIN_ABBA_BLOCKS}`);
+  }
   const channel = opts.channel || DEFAULT_CHANNEL;
   const sender = opts.sender || DEFAULT_SENDER;
   const promoteBranch = opts.promoteBranch || DEFAULT_PROMOTE_BRANCH;
@@ -489,7 +561,11 @@ export async function runExperimentRatchet(opts) {
       let verifyPassed = false;
       let candSha = null;
       let candScore = null;
+      let screeningScore = null;
+      let confirmedScore = null;
+      let effectiveScore = null;
       let delta = null;
+      let effectiveDelta = null;
       let sampleValues = [];
       let abbaResult = null;
       let detail = "";
@@ -553,6 +629,7 @@ export async function runExperimentRatchet(opts) {
                       { ...roundEnv, EXP_CAND_SHA: candSha },
                       cmdTimeoutMs,
                       tmpRoot,
+                      abbaBlocks,
                     );
                     if (abbaResult.passed) {
                       decision = "KEEP";
@@ -573,18 +650,31 @@ export async function runExperimentRatchet(opts) {
           }
         }
 
-        if (decision === "KEEP" && candSha !== null && candScore !== null) {
+        screeningScore = candScore;
+        confirmedScore = abbaResult ? abbaResult.cand_median : null;
+        effectiveScore = abbaResult?.passed ? abbaResult.cand_median : candScore;
+        effectiveDelta = abbaResult?.passed ? abbaResult.delta : delta;
+
+        if (decision === "KEEP" && candSha !== null && effectiveScore !== null) {
           gitSync(repo, ["branch", "-f", promoteBranch, candSha]);
           state.best_sha = candSha;
-          state.best_score = candScore;
-          state.kept.push({ round: r, sha: candSha, score: candScore, delta });
+          state.best_score = effectiveScore;
+          state.kept.push({
+            round: r,
+            sha: candSha,
+            score: effectiveScore,
+            screening_score: screeningScore,
+            ...(confirmedScore !== null ? { confirmed_score: confirmedScore } : {}),
+            delta: effectiveDelta,
+          });
         } else {
           state.dead_ends.push({
             round: r,
             sha: candSha ? candSha.slice(0, 8) : null,
             reason,
-            score: candScore,
-            delta,
+            score: effectiveScore,
+            ...(screeningScore !== null && screeningScore !== effectiveScore ? { screening_score: screeningScore } : {}),
+            delta: effectiveDelta,
             ...(detail ? { detail } : {}),
           });
         }
@@ -604,9 +694,12 @@ export async function runExperimentRatchet(opts) {
         reason,
         verify_passed: verifyPassed,
         subject_sha: candSha,
-        metric: candScore,
+        metric: effectiveScore,
+        screening_metric: screeningScore,
+        confirmed_metric: confirmedScore,
         samples: sampleValues,
-        delta,
+        delta: effectiveDelta,
+        screening_delta: delta,
         abba: abbaResult,
         best_sha: state.best_sha,
         best_score: state.best_score,
@@ -627,8 +720,11 @@ export async function runExperimentRatchet(opts) {
               decision,
               reason,
               verify_passed: verifyPassed,
-              metric: candScore,
-              delta,
+              metric: effectiveScore,
+              screening_metric: screeningScore,
+              ...(confirmedScore !== null ? { confirmed_metric: confirmedScore } : {}),
+              delta: effectiveDelta,
+              screening_delta: delta,
               best_sha: state.best_sha,
               best_score: state.best_score,
               baseline_score: state.baseline_score,
@@ -892,10 +988,96 @@ export async function runSelfTest() {
     assert.ok(!dLimZeroSummary.includes("old_dead_end_1"), "dLim=0 leaked old_dead_end_1");
     assert.ok(!dLimZeroSummary.includes("old_dead_end_2"), "dLim=0 leaked old_dead_end_2");
 
+    // 5. Regression test (P2-7): ABBA-confirmed median must replace noisy initial screening score in Best-So-Far.
+    const abbaRepo = path.join(tmpDir, "abba-confirm-repo");
+    execFileSync("git", ["init", "-q", abbaRepo]);
+    execFileSync("git", ["-C", abbaRepo, "config", "user.name", "selftest"]);
+    execFileSync("git", ["-C", abbaRepo, "config", "user.email", "selftest@loopd.local"]);
+    execFileSync("git", ["-C", abbaRepo, "config", "commit.gpgsign", "false"]);
+    writeFileSync(path.join(abbaRepo, "score.json"), JSON.stringify({ screen: 100, abba: 100 }) + "\n");
+    execFileSync("git", ["-C", abbaRepo, "add", "score.json"]);
+    execFileSync("git", ["-C", abbaRepo, "commit", "-q", "-m", "base"]);
+    const abbaArm = path.join(tmpDir, "abba_arm.mjs");
+    writeFileSync(
+      abbaArm,
+      [
+        'import { writeFileSync } from "node:fs";',
+        "const r = Number(process.env.EXP_ROUND);",
+        "const cfg = r === 1 ? { screen: 200, abba: 132 } : { screen: 145, abba: 145 };",
+        'writeFileSync("score.json", JSON.stringify(cfg) + "\\n");',
+      ].join("\n"),
+    );
+    const abbaBenchCmd = `${process.execPath} -e 'const d=JSON.parse(require("fs").readFileSync("score.json","utf8")); const slot=process.env.EXP_ABBA_SLOT||""; const m=slot?d.abba:d.screen; console.log(JSON.stringify({metric:m, higher_is_better:true}));'`;
+    const abbaRes = await runExperimentRatchet({
+      repo: abbaRepo,
+      baselineRef: "HEAD",
+      verifyCmd: `${process.execPath} -e 'JSON.parse(require("fs").readFileSync("score.json","utf8"))'`,
+      benchCmd: abbaBenchCmd,
+      candidateCmd: `${process.execPath} ${abbaArm}`,
+      rounds: 2,
+      samples: 3,
+      abba: true,
+      minDelta: 1,
+      promoteBranch: "exp/abba-confirmed",
+    });
+    assert.equal(abbaRes.rounds[0].decision, "KEEP");
+    assert.equal(abbaRes.rounds[0].abba.blocks_completed, 3);
+    assert.equal(abbaRes.rounds[0].abba.best_samples.length, 6);
+    assert.equal(abbaRes.rounds[0].abba.cand_samples.length, 6);
+    assert.equal(abbaRes.rounds[0].screening_metric, 200);
+    assert.equal(abbaRes.rounds[0].confirmed_metric, 132);
+    assert.equal(abbaRes.rounds[0].metric, 132);
+    assert.equal(abbaRes.rounds[0].best_score, 132, "ABBA-confirmed median must be persisted instead of noisy screening score");
+    assert.equal(abbaRes.rounds[1].decision, "KEEP", "round 2 (145) must beat ABBA-confirmed 132 rather than noisy 200");
+    assert.equal(abbaRes.best_score, 145);
+
+    // 6. Regression test (Sec 6.8): single-direction drift and ties MUST be rejected by 3-block ABBA.
+    const driftRepo = path.join(tmpDir, "abba-drift-repo");
+    execFileSync("git", ["init", "-q", driftRepo]);
+    execFileSync("git", ["-C", driftRepo, "config", "user.name", "selftest"]);
+    execFileSync("git", ["-C", driftRepo, "config", "user.email", "selftest@loopd.local"]);
+    execFileSync("git", ["-C", driftRepo, "config", "commit.gpgsign", "false"]);
+    writeFileSync(path.join(driftRepo, "mode.json"), JSON.stringify({ mode: "base" }) + "\n");
+    execFileSync("git", ["-C", driftRepo, "add", "mode.json"]);
+    execFileSync("git", ["-C", driftRepo, "commit", "-q", "-m", "base"]);
+    const driftArm = path.join(tmpDir, "drift_arm.mjs");
+    writeFileSync(
+      driftArm,
+      [
+        'import { writeFileSync } from "node:fs";',
+        "const r = Number(process.env.EXP_ROUND);",
+        'writeFileSync("mode.json", JSON.stringify({ mode: r === 1 ? "one_dir" : "tie" }) + "\\n");',
+      ].join("\n"),
+    );
+    // For "one_dir": A->B shows B1=130 > A1=100, but B->A shows B2=95 < A2=100 -> must reject!
+    // For "tie": screening=120, ABBA A=100 B=100 -> tie must reject even with minDelta=0!
+    const driftBenchCmd = `${process.execPath} -e 'const d=JSON.parse(require("fs").readFileSync("mode.json","utf8")); const s=process.env.EXP_ABBA_SLOT||""; let m=100; if(d.mode==="one_dir"){m=!s?130:(s==="B1"?130:95);} else if(d.mode==="tie"){m=!s?120:100;} console.log(JSON.stringify({metric:m, higher_is_better:true}));'`;
+    const driftRes = await runExperimentRatchet({
+      repo: driftRepo,
+      baselineRef: "HEAD",
+      verifyCmd: `${process.execPath} -e 'JSON.parse(require("fs").readFileSync("mode.json","utf8"))'`,
+      benchCmd: driftBenchCmd,
+      candidateCmd: `${process.execPath} ${driftArm}`,
+      rounds: 2,
+      samples: 1,
+      abba: true,
+      minDelta: 0,
+      promoteBranch: "exp/drift-check",
+    });
+    assert.deepEqual(
+      driftRes.rounds.map((r) => [r.decision, r.reason]),
+      [
+        ["REVERT", "abba_inconclusive"],
+        ["REVERT", "abba_inconclusive"],
+      ],
+    );
+    assert.equal(driftRes.best_score, 100);
+
     return {
       passed: true,
       rounds_checked: result.rounds.length,
       best_score: result.best_score,
+      abba_confirmed_best: abbaRes.best_score,
       frontier_bytes: result.frontier_bytes,
       stress_frontier_bytes: compactBytes,
       dlim_zero_bytes: dLimZeroBytes,
@@ -923,6 +1105,7 @@ function parseCliArgs(argv) {
     samples: DEFAULT_SAMPLES,
     minDelta: 0,
     abba: false,
+    abbaBlocks: DEFAULT_ABBA_BLOCKS,
     channel: DEFAULT_CHANNEL,
     sender: DEFAULT_SENDER,
     promoteBranch: DEFAULT_PROMOTE_BRANCH,
@@ -946,6 +1129,12 @@ function parseCliArgs(argv) {
     if (arg === "-h" || arg === "--help") { opts.help = true; continue; }
     if (arg === "--self-test") { opts.selfTest = true; continue; }
     if (arg === "--abba") { opts.abba = true; continue; }
+    if (arg === "--abba-blocks" || arg.startsWith("--abba-blocks=")) {
+      const [v, ni] = take(arg, i);
+      opts.abbaBlocks = Number.parseInt(v, 10);
+      i = ni;
+      continue;
+    }
     if (arg === "--json") { opts.json = true; continue; }
     if (arg === "--socket" || arg.startsWith("--socket=")) { [opts.socket, i] = take(arg, i); continue; }
     if (arg === "--goal" || arg.startsWith("--goal=")) { [opts.goal, i] = take(arg, i); continue; }

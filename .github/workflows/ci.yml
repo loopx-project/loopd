@@ -31,6 +31,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          python3 scripts/ratchet_check.py --self-test
           BASE_REF="${BASE_REF#refs/heads/}"
           if [[ "${EVENT_NAME}" == "pull_request" || "${EVENT_NAME}" == "merge_group" ]] && [[ -n "${BASE_REF}" ]]; then
             git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
@@ -47,7 +48,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@v6
         with:
-          node-version: "24"
+          node-version: "24.19.0"
           cache: npm
       - uses: actions/setup-go@v5
         with:
@@ -88,9 +89,10 @@ jobs:
           node benchmarks/live_pareto/observer_proxy.mjs --self-test
           node benchmarks/live_pareto/report.mjs --self-test
           node benchmarks/live_pareto/run_pareto.mjs --mock-upstream --cases 2 --arms plain,loopd-runner --out /tmp/pareto-ci
-      - name: Run ABBA perf report & experiment ratchet self-tests
+      - name: Run ABBA perf report, bench gate & experiment ratchet self-tests
         run: |
           node scripts/perf/report.mjs --self-test
+          node --no-warnings scripts/bench_loopd.mjs --self-test
           node --no-warnings scripts/experiment_ratchet.mjs --self-test
 
   loopctl-go:
@@ -131,7 +133,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@v6
         with:
-          node-version: "24"
+          node-version: "24.19.0"
           cache: npm
       - uses: actions/setup-go@v5
         with:

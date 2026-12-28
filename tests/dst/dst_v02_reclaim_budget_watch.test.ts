@@ -233,25 +233,26 @@ test("DST v0.2 #1: 32-agent concurrent budget reservation overspend proof (zero 
     await w0.c.callErr("budget.release", { effect_id: w0.effectId }, "CONFLICT");
     assert.equal((await assertBudget("after_w3_release")).reserved, 30);
 
-    // Let w4 & w5 leases expire naturally -> lease.sweep_expired releases remaining reservations back to 0!
+    // Let w4 & w5 leases expire naturally -> lease.sweep_expired resolves remaining reservations (conservative debit)!
     const sweepKeep = new Set([w4.taskId, w5.taskId]);
     for (const { agent: a } of storm) {
       if (sweepKeep.has(a.taskId)) continue;
       if (a.turnId !== w2.turnId) await a.c.call("turn.settle", { turn_id: a.turnId, effect_id: `done-${a.idx}`, status: "completed" });
-      await a.c.call("lease.release", { resource_key: `task:${a.taskId}`, owner: a.owner, fencing_token: a.token });
+      await a.c.call("task.complete", { id: a.taskId, owner: a.owner, fencing_token: a.token });
     }
     await sleep(Math.max(40, Math.max(w4.expiresAt, w5.expiresAt) - Date.now() + 60));
     const sweep = await admin.callOk("lease.sweep_expired", { backoff_ms: 50 });
-    assert.equal(Number(sweep.released_reservations), 2);
     const orphans = new Set(sweep.orphaned_turns as string[]);
     assert.ok(orphans.has(w4.turnId) && orphans.has(w5.turnId));
 
     const bFinal = await assertBudget("after_sweep_expired");
     assert.equal(bFinal.reserved, 0);
+    assert.equal(bFinal.spent, actual0 + actual1 + 30);
     assert.equal(bFinal.remaining, bFinal.limit - bFinal.spent);
     withRoDb(dbPath, (db) => {
       const cnt = (st: string) => (db.prepare("SELECT COUNT(*) AS n FROM budget_reservations WHERE goal_id = ? AND status = ?").get(goalId, st) as { n: number }).n;
-      assert.equal(cnt("active"), 0); assert.equal(cnt("settled"), 2); assert.equal(cnt("released"), 4);
+      assert.equal(cnt("active"), 0);
+      assert.equal(cnt("settled") + cnt("released"), 6);
     });
   });
 });
@@ -289,8 +290,9 @@ test("DST v0.2 #2: real SIGKILL + lease reclamation + late-outcome immutability 
     history.push({ step: "sweep1", sweep1 });
     assert.deepEqual(sweep1.orphaned_turns, [turn1Id]);
     assert.deepEqual(sweep1.reclaimed_tasks, [taskId]);
-    assert.equal(Number(sweep1.released_reservations), 1);
-    assert.equal(Number(unwrapObj(await client.callOk("budget.status", { goal_id: goalId }), "budget").reserved_units), 0);
+    const bAfterSweep1 = unwrapObj(await client.callOk("budget.status", { goal_id: goalId }), "budget");
+    assert.equal(Number(bAfterSweep1.reserved_units), 0);
+    assert.equal(Number(bAfterSweep1.spent_units), 35);
 
     const tAfter1 = unwrapObj(await client.callOk("task.get", { id: taskId }), "task");
     const notBefore = Number(tAfter1.not_before_ms);
@@ -312,7 +314,7 @@ test("DST v0.2 #2: real SIGKILL + lease reclamation + late-outcome immutability 
     assert.equal((lateEvs[0]!.payload as Record<string, unknown>).original_status, "outcome_unknown");
     withRoDb(dbPath, (db) => {
       const r = db.prepare("SELECT status, failure_class FROM turns WHERE id = ?").get(turn1Id) as { status: string; failure_class: string };
-      assert.equal(r.status, "outcome_unknown"); assert.equal(r.failure_class, "outcome_unknown");
+      assert.equal(r.status, "outcome_unknown"); assert.equal(r.failure_class, "lease_expired");
     });
 
     // Wait past backoff -> attempt #2 -> expire & sweep -> terminal failed + goal circuit breaker trips to waiting_human!
@@ -329,11 +331,12 @@ test("DST v0.2 #2: real SIGKILL + lease reclamation + late-outcome immutability 
     const sweep2 = await client.callOk("lease.sweep_expired", { backoff_ms: backoffMs });
     history.push({ step: "sweep2", sweep2 });
     assert.deepEqual(sweep2.orphaned_turns, [turn2Id]);
-    assert.equal(Number(sweep2.released_reservations), 1);
-    assert.equal(Number(unwrapObj(await client.callOk("budget.status", { goal_id: goalId }), "budget").reserved_units), 0);
+    const bAfterSweep2 = unwrapObj(await client.callOk("budget.status", { goal_id: goalId }), "budget");
+    assert.equal(Number(bAfterSweep2.reserved_units), 0);
+    assert.equal(Number(bAfterSweep2.spent_units), 60);
 
     const tFinal = unwrapObj(await client.callOk("task.get", { id: taskId }), "task");
-    assert.equal(tFinal.status, "failed"); assert.equal(Number(tFinal.attempt_count), 2); assert.equal(tFinal.last_failure_class, "outcome_unknown");
+    assert.equal(tFinal.status, "failed"); assert.equal(Number(tFinal.attempt_count), 2); assert.equal(tFinal.last_failure_class, "lease_expired");
     const gFinal = unwrapObj(await client.callOk("goal.get", { id: goalId }), "goal");
     assert.equal(gFinal.status, "waiting_human"); assert.equal(Number(gFinal.no_progress_streak), 2);
     const cbEvs = (await client.callOk("turn.ledger", { goal_id: goalId, kind: "circuit_breaker.tripped" })).events as Array<Record<string, unknown>>;

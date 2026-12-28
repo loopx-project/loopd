@@ -139,7 +139,7 @@ test("DST real SIGKILL crash-injection: 5 crash-restart cycles over UDS + SQLite
     {
       const setup = await UdsRpcClient.connect(socketPath);
       openClients.push(setup);
-      await setup.callOk("goal.create", { id: goalId, title: "SIGKILL durability target", spec: { seed } });
+      await setup.callOk("goal.create", { id: goalId, title: "SIGKILL durability target", status: "active", spec: { seed } });
       ackedGoals.add(goalId);
       await setup.callOk("budget.configure", { goal_id: goalId, limit_units: 100_000 });
       closeClients();

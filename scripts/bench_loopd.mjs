@@ -1161,40 +1161,118 @@ async function runBenchmark2(cfg, tracker) {
 // CI Latency & Reliability Gate Evaluation
 // ---------------------------------------------------------------------------
 
+const REQUIRED_LOOPCTL_COMMANDS = Object.freeze(["health", "goal_create", "task_add", "lease_acquire"]);
+const REQUIRED_WARM_METHODS = Object.freeze(["goal.get", "task.add", "lease.acquire"]);
+const isFiniteMetric = (v) => typeof v === "number" && Number.isFinite(v) && v >= 0;
+
 export function evaluateCiGate(report, p95LimitMs = 15.0) {
   const failures = [];
+  if (typeof p95LimitMs !== "number" || !Number.isFinite(p95LimitMs) || p95LimitMs <= 0) {
+    failures.push(`Invalid non-finite CI gate p95LimitMs: ${String(p95LimitMs)}`);
+  }
   const b1 = report.benchmark_1_cold_start;
   const b2 = report.benchmark_2_contention;
 
   const loopctl = b1?.loopctl_go;
+  const commandP95 = {};
   if (!loopctl || loopctl.status === "skipped") {
     failures.push(`loopctl benchmark did not run: ${loopctl?.reason ?? "missing"}`);
   } else {
-    const healthP95 = loopctl.commands?.health?.stats?.p95_ms;
     const aggP95 = loopctl.aggregate?.p95_ms;
+    const aggCount = loopctl.aggregate?.count ?? 0;
     const aggErrors = loopctl.aggregate?.errors ?? 0;
     if (loopctl.status !== "ok" || aggErrors > 0) failures.push(`loopctl had ${aggErrors} failed command(s) (status=${loopctl.status})`);
-    if (healthP95 === null || healthP95 === undefined) failures.push("loopctl health P95 missing");
-    else if (healthP95 >= p95LimitMs) failures.push(`loopctl health UDS P95 ${healthP95} ms >= ${p95LimitMs} ms gate`);
-    if (aggP95 === null || aggP95 === undefined) failures.push("loopctl aggregate UDS P95 missing");
+    if (aggCount <= 0) failures.push("loopctl executed 0 cold-start command samples");
+    if (!isFiniteMetric(aggP95)) failures.push(`loopctl aggregate UDS P95 missing or non-finite (${String(aggP95)})`);
     else if (aggP95 >= p95LimitMs) failures.push(`loopctl aggregate UDS P95 ${aggP95} ms >= ${p95LimitMs} ms gate`);
+
+    const commands = loopctl.commands ?? {};
+    for (const cmdKey of REQUIRED_LOOPCTL_COMMANDS) {
+      const entry = commands[cmdKey];
+      if (!entry || entry.status === "skipped") {
+        failures.push(`loopctl required command '${cmdKey}' did not run: ${entry?.reason ?? "missing"}`);
+        commandP95[cmdKey] = null;
+        continue;
+      }
+      const cmdCount = entry.stats?.count ?? 0;
+      const cmdErrors = entry.stats?.errors ?? 0;
+      const cmdP95 = entry.stats?.p95_ms;
+      commandP95[cmdKey] = isFiniteMetric(cmdP95) ? cmdP95 : null;
+      if (entry.status !== "ok" || cmdErrors > 0) {
+        failures.push(`loopctl '${cmdKey}' had ${cmdErrors} error(s) (status=${entry.status})`);
+      }
+      if (cmdCount <= 0) {
+        failures.push(`loopctl '${cmdKey}' executed 0 samples`);
+      }
+      if (!isFiniteMetric(cmdP95)) {
+        failures.push(`loopctl '${cmdKey}' P95 missing or non-finite (${String(cmdP95)})`);
+      } else if (cmdP95 >= p95LimitMs) {
+        failures.push(`loopctl '${cmdKey}' UDS P95 ${cmdP95} ms >= ${p95LimitMs} ms gate`);
+      }
+    }
   }
 
-  if (b1?.warm_uds && b1.warm_uds.status !== "skipped") {
-    const warmErrs = b1.warm_uds.combined?.errors ?? 0;
-    if (warmErrs > 0) failures.push(`warm UDS benchmark had ${warmErrs} RPC error(s)`);
+  const warmUds = b1?.warm_uds;
+  if (!warmUds || warmUds.status === "skipped") {
+    failures.push(`warm UDS benchmark did not run: ${warmUds?.reason ?? "missing"}`);
+  } else {
+    const warmCount = warmUds.combined?.count ?? 0;
+    const warmErrs = warmUds.combined?.errors ?? 0;
+    const warmP95 = warmUds.combined?.p95_ms;
+    if (warmUds.status !== "ok" || warmErrs > 0) {
+      failures.push(`warm UDS benchmark had ${warmErrs} RPC error(s) (status=${warmUds.status})`);
+    }
+    if (warmCount <= 0) {
+      failures.push("warm UDS benchmark executed 0 RPCs");
+    } else if (typeof warmUds.ops === "number" && warmUds.ops > 0 && warmCount < warmUds.ops) {
+      failures.push(`warm UDS benchmark completed ${warmCount}/${warmUds.ops} RPCs`);
+    }
+    if (!isFiniteMetric(warmP95)) {
+      failures.push(`warm UDS combined P95 missing or non-finite (${String(warmP95)})`);
+    } else if (warmP95 >= p95LimitMs) {
+      failures.push(`warm UDS combined P95 ${warmP95} ms >= ${p95LimitMs} ms gate`);
+    }
+    if (typeof warmUds.ops !== "number" || warmUds.ops >= REQUIRED_WARM_METHODS.length) {
+      for (const method of REQUIRED_WARM_METHODS) {
+        const ms = warmUds.by_method?.[method];
+        if (!ms || (ms.count ?? 0) <= 0) {
+          failures.push(`warm UDS method '${method}' executed 0 RPCs`);
+        } else if (!isFiniteMetric(ms.p95_ms)) {
+          failures.push(`warm UDS method '${method}' P95 missing or non-finite (${String(ms.p95_ms)})`);
+        } else if (ms.p95_ms >= p95LimitMs) {
+          failures.push(`warm UDS method '${method}' P95 ${ms.p95_ms} ms >= ${p95LimitMs} ms gate`);
+        }
+      }
+    }
   }
 
-  let totalBusyErrors = (b1?.daemon_stats?.busy_errors ?? 0) + (b1?.warm_uds?.busy_errors ?? 0);
-  for (const tier of b2?.tiers ?? []) {
+  let totalBusyErrors = (b1?.daemon_stats?.busy_errors ?? 0) + (warmUds?.busy_errors ?? 0);
+  const tiers = Array.isArray(b2?.tiers) ? b2.tiers : [];
+  if (tiers.length === 0) {
+    failures.push("loopd contention benchmark executed 0 concurrency tiers");
+  }
+  const expectedAgents = Array.isArray(report.config?.agents) ? report.config.agents : [];
+  const seenAgents = new Set();
+  for (const tier of tiers) {
+    seenAgents.add(tier.agents);
     const ld = tier.loopd_wal_group_commit;
     if (!ld || ld.status === "skipped") {
       failures.push(`loopd contention tier (${tier.agents} agents) did not run: ${ld?.reason ?? "missing"}`);
     } else {
       totalBusyErrors += ld.busy_errors ?? 0;
-      if ((ld.failed_ops ?? 0) > 0 || ld.completed_ops !== ld.planned_ops) {
+      if (ld.status !== "ok") {
+        failures.push(`loopd ${tier.agents}-agent tier status=${ld.status}`);
+      }
+      if ((ld.planned_ops ?? 0) <= 0 || (ld.completed_ops ?? 0) <= 0) {
+        failures.push(`loopd ${tier.agents}-agent tier executed 0 ops`);
+      } else if ((ld.failed_ops ?? 0) > 0 || ld.completed_ops !== ld.planned_ops) {
         failures.push(`loopd ${tier.agents}-agent tier completed ${ld.completed_ops}/${ld.planned_ops} (${ld.failed_ops} failed)`);
       }
+    }
+  }
+  for (const expected of expectedAgents) {
+    if (!seenAgents.has(expected)) {
+      failures.push(`loopd required contention tier (${expected} agents) missing from benchmark report`);
     }
   }
   if (totalBusyErrors > 0) failures.push(`Observed ${totalBusyErrors} SQLITE_BUSY error(s) (limit: 0)`);
@@ -1203,7 +1281,10 @@ export function evaluateCiGate(report, p95LimitMs = 15.0) {
     passed: failures.length === 0,
     p95_limit_ms: p95LimitMs,
     loopctl_health_p95_ms: loopctl?.commands?.health?.stats?.p95_ms ?? null,
+    loopctl_command_p95_ms: commandP95,
     loopctl_aggregate_p95_ms: loopctl?.aggregate?.p95_ms ?? null,
+    warm_uds_p95_ms: warmUds?.combined?.p95_ms ?? null,
+    executed_contention_tiers: tiers.map((t) => t.agents),
     total_busy_errors: totalBusyErrors,
     failures,
   };
@@ -1458,6 +1539,84 @@ async function runSelfTest(tracker) {
     );
     if (badGate.passed || badGate.failures.length < 2) throw new Error(`Expected CI gate to fail on high P95 + busyErrors: ${JSON.stringify(badGate)}`);
 
+    // P2-5 negative controls: per-command P95 dilution, skipped warm_uds, missing/empty concurrency tiers.
+    const dilutedCmdGate = evaluateCiGate(
+      {
+        ...syntheticReport,
+        benchmark_1_cold_start: {
+          ...syntheticReport.benchmark_1_cold_start,
+          loopctl_go: {
+            status: "ok",
+            commands: {
+              ...syntheticReport.benchmark_1_cold_start.loopctl_go.commands,
+              task_add: { status: "ok", stats: summarizeLatencies([4.0, 4.1, 4.2, 4.3, 4.4, 4.5, 4.6, 4.7, 4.8, 18.5]) },
+            },
+            aggregate: summarizeLatencies([3.1, 3.5, 4.0, 4.1, 4.2, 4.3, 4.4, 4.5, 4.6, 4.7, 4.8, 5.0, 5.2, 5.8, 4.9, 5.3, 6.0, 6.1, 6.2, 18.5]),
+          },
+        },
+      },
+      15.0,
+    );
+    if (dilutedCmdGate.passed || !dilutedCmdGate.failures.some((f) => f.includes("task_add"))) {
+      throw new Error(`Expected CI gate to reject single-command P95 breach despite passing aggregate: ${JSON.stringify(dilutedCmdGate)}`);
+    }
+
+    const skippedWarmGate = evaluateCiGate(
+      {
+        ...syntheticReport,
+        benchmark_1_cold_start: {
+          ...syntheticReport.benchmark_1_cold_start,
+          warm_uds: { status: "skipped", reason: "simulated skip" },
+        },
+      },
+      15.0,
+    );
+    if (skippedWarmGate.passed || !skippedWarmGate.failures.some((f) => f.includes("warm UDS"))) {
+      throw new Error(`Expected CI gate to fail on skipped warm_uds: ${JSON.stringify(skippedWarmGate)}`);
+    }
+
+    const emptyTiersGate = evaluateCiGate(
+      {
+        ...syntheticReport,
+        benchmark_2_contention: { ...syntheticReport.benchmark_2_contention, tiers: [] },
+      },
+      15.0,
+    );
+    if (emptyTiersGate.passed || !emptyTiersGate.failures.some((f) => f.includes("0 concurrency tiers"))) {
+      throw new Error(`Expected CI gate to fail on empty contention tiers: ${JSON.stringify(emptyTiersGate)}`);
+    }
+
+    const missingTierGate = evaluateCiGate(
+      {
+        ...syntheticReport,
+        config: { agents: [16, 32] },
+      },
+      15.0,
+    );
+    if (missingTierGate.passed || !missingTierGate.failures.some((f) => f.includes("32 agents"))) {
+      throw new Error(`Expected CI gate to fail on missing configured tier 32: ${JSON.stringify(missingTierGate)}`);
+    }
+
+    const nonFiniteGate = evaluateCiGate(
+      {
+        ...syntheticReport,
+        benchmark_1_cold_start: {
+          ...syntheticReport.benchmark_1_cold_start,
+          loopctl_go: {
+            ...syntheticReport.benchmark_1_cold_start.loopctl_go,
+            commands: {
+              ...syntheticReport.benchmark_1_cold_start.loopctl_go.commands,
+              goal_create: { status: "ok", stats: { count: 3, errors: 0, p95_ms: Number.NaN } },
+            },
+          },
+        },
+      },
+      15.0,
+    );
+    if (nonFiniteGate.passed || !nonFiniteGate.failures.some((f) => f.includes("non-finite"))) {
+      throw new Error(`Expected CI gate to fail on non-finite P95: ${JSON.stringify(nonFiniteGate)}`);
+    }
+
     const md = formatMarkdown(syntheticReport);
     if (!md.includes("Benchmark 1") || !md.includes("Benchmark 2") || !md.includes("loopx@09706894") || !md.includes("PASS")) {
       throw new Error("Markdown renderer missing expected sections");
@@ -1469,6 +1628,7 @@ async function runSelfTest(tracker) {
       mock_uds_warm_60_ops: warm.combined,
       ci_gate_pass_check: syntheticReport.ci_gate.passed,
       ci_gate_fail_catch_count: badGate.failures.length,
+      negative_controls_passed: 5,
       markdown_bytes: Buffer.byteLength(md, "utf8"),
     };
   } finally {
