@@ -4,10 +4,8 @@ import (
 	"cmp"
 	"context"
 	"errors"
-	"fmt"
-	"os"
 	"os/exec"
-	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -24,6 +22,7 @@ type ProcOpts struct {
 	Env        []string
 	OutputCap  int
 	KillGrace  time.Duration
+	WaitDelay  time.Duration
 }
 type ProcResult struct {
 	ExitCode          int
@@ -38,24 +37,54 @@ func (b *cappedBuf) Write(p []byte) (int, error) {
 	}
 	return len(p), nil
 }
+
 func RunProcess(ctx context.Context, argv []string, opts ProcOpts) ProcResult {
 	if len(argv) == 0 {
 		return ProcResult{ExitCode: -1, Err: errors.New("empty command")}
 	}
-	capB, grace := cmp.Or(opts.OutputCap, 64<<10), cmp.Or(opts.KillGrace, 5*time.Second)
+	if err := ctx.Err(); err != nil {
+		return ProcResult{ExitCode: -1, Killed: true, Err: err}
+	}
+	capB := cmp.Or(opts.OutputCap, 64<<10)
+	grace := cmp.Or(opts.KillGrace, 2*time.Second)
+	waitDelay := cmp.Or(opts.WaitDelay, 100*time.Millisecond)
 	outBuf, errBuf := &cappedBuf{cap: capB}, &cappedBuf{cap: capB}
 	cmd := exec.Command(argv[0], argv[1:]...)
-	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr, cmd.WaitDelay = opts.Dir, opts.Env, outBuf, errBuf, 100*time.Millisecond
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	env := opts.Env
+	if env == nil {
+		env = sanitizedSubprocessEnv()
+	} else {
+		env = filterCredentialEnv(env)
+	}
+	cmd.Dir, cmd.Env, cmd.Stdout, cmd.Stderr, cmd.WaitDelay = opts.Dir, env, outBuf, errBuf, waitDelay
+	applySysProcAttr(cmd)
 	if opts.Stdin != "" {
 		cmd.Stdin = strings.NewReader(opts.Stdin)
 	}
-	if err := cmd.Start(); err != nil {
+
+	// Lock the spawning OS thread until Wait completes so Linux Pdeathsig only fires if runner dies.
+	startCh := make(chan error, 1)
+	waitCh := make(chan error, 1)
+	var reaped atomic.Bool
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		if err := cmd.Start(); err != nil {
+			startCh <- err
+			return
+		}
+		startCh <- nil
+		e := cmd.Wait()
+		reaped.Store(true)
+		waitCh <- e
+	}()
+	if err := <-startCh; err != nil {
 		return ProcResult{ExitCode: -1, Err: err}
 	}
-	pgid, waitCh, reaped := cmd.Process.Pid, make(chan error, 1), atomic.Bool{}
-	go func() { e := cmd.Wait(); reaped.Store(true); waitCh <- e }()
-	err, killed := error(nil), false
+
+	pgid := cmd.Process.Pid
+	var err error
+	killed := false
 	select {
 	case err = <-waitCh:
 		if !errors.Is(syscall.Kill(-pgid, 0), syscall.ESRCH) {
@@ -66,14 +95,26 @@ func RunProcess(ctx context.Context, argv []string, opts ProcOpts) ProcResult {
 		killGroup(pgid, grace, &reaped)
 		<-waitCh
 	}
-	res := ProcResult{Stdout: string(outBuf.buf), Stderr: string(errBuf.buf), Truncated: outBuf.truncated || errBuf.truncated, Killed: killed, Err: err}
+
+	res := ProcResult{
+		Stdout:    string(outBuf.buf),
+		Stderr:    string(errBuf.buf),
+		Truncated: outBuf.truncated || errBuf.truncated,
+		Killed:    killed,
+		Err:       err,
+	}
 	if !killed && cmd.ProcessState != nil {
-		res.ExitCode, res.Err = cmd.ProcessState.ExitCode(), nil
+		res.ExitCode = cmd.ProcessState.ExitCode()
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && !errors.Is(err, exec.ErrWaitDelay) {
+			res.Err = nil
+		}
 	} else if err != nil {
 		res.ExitCode = -1
 	}
 	return res
 }
+
 func killGroup(pgid int, grace time.Duration, reaped *atomic.Bool) {
 	for i, sig := range [2]syscall.Signal{syscall.SIGTERM, syscall.SIGKILL} {
 		_ = syscall.Kill(-pgid, sig)
@@ -83,22 +124,4 @@ func killGroup(pgid int, grace time.Duration, reaped *atomic.Bool) {
 			}
 		}
 	}
-}
-func PrepareWorkdir(ctx context.Context, repo, workdir string, noWorktree bool, _ string) (string, func(), error) {
-	if repo == "" || noWorktree {
-		return cmp.Or(workdir, repo, "."), func() {}, nil
-	}
-	base, err := os.MkdirTemp("", "loop-runner-wt-*")
-	if err != nil {
-		return "", nil, err
-	}
-	wt := filepath.Join(base, "wt")
-	if out, err := exec.CommandContext(ctx, "git", "-C", repo, "worktree", "add", "--detach", wt, "HEAD").CombinedOutput(); err != nil {
-		os.RemoveAll(base)
-		return "", nil, fmt.Errorf("git worktree add: %v: %s", err, strings.TrimSpace(string(out)))
-	}
-	return wt, func() {
-		_ = exec.Command("git", "-C", repo, "worktree", "remove", "--force", wt).Run()
-		_ = os.RemoveAll(base)
-	}, nil
 }
