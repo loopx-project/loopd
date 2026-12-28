@@ -216,25 +216,35 @@ describe(`Long-Horizon Time-Compressed Chaos Suite (DST_SEED=${SEED})`, () => {
 
       const { integrity } = loopd.verifySqliteIntegrity();
       const db = loopd.openDbReadOnly();
-      let zombies = 0, doubleDebits = 0, clobbered = 0, leakedRes = 0, lateEv = 0, receipts = 0;
+      let zombies = 0, clobbered = 0, leakedRes = 0, settledRes = 0, releasedRes = 0, lateEv = 0, receipts = 0;
       try {
         assert.equal((db.prepare("SELECT status FROM goals WHERE id = ?").get(goalId) as { status: string }).status, "completed");
         zombies = Number((db.prepare("SELECT COUNT(*) AS c FROM tasks WHERE goal_id = ? AND status != 'completed'").get(goalId) as { c: number }).c);
         const b = db.prepare("SELECT spent_units, reserved_units FROM budgets WHERE goal_id = ?").get(goalId) as { spent_units: number; reserved_units: number };
         const e = db.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(units), 0) AS s FROM budget_entries WHERE goal_id = ? AND voided = 0").get(goalId) as { n: number; s: number };
-        leakedRes = Number((db.prepare("SELECT COUNT(*) AS c FROM budget_reservations WHERE goal_id = ? AND status = 'active'").get(goalId) as { c: number }).c);
+        const resByStatus = new Map(
+          (db.prepare("SELECT status, COUNT(*) AS c FROM budget_reservations WHERE goal_id = ? GROUP BY status").all(goalId) as Array<{ status: string; c: number }>)
+            .map((r) => [r.status, Number(r.c)]),
+        );
+        leakedRes = resByStatus.get("active") ?? 0;
+        settledRes = resByStatus.get("settled") ?? 0;
+        releasedRes = resByStatus.get("released") ?? 0;
         receipts = Number((db.prepare("SELECT COUNT(*) AS c FROM idempotency_receipts").get() as { c: number }).c);
         const expectedEntries = TOTAL + unknownFaults;
-        if (b.spent_units !== expectedSpent || e.s !== expectedSpent || e.n !== expectedEntries || b.reserved_units !== 0) {
-          doubleDebits = Math.abs(b.spent_units - expectedSpent) + Math.abs(e.n - expectedEntries);
-        }
+        assert.equal(b.spent_units, expectedSpent, `budgets.spent_units ${b.spent_units} != expected ${expectedSpent}`);
+        assert.equal(e.s, expectedSpent, `SUM(budget_entries) ${e.s} != expected ${expectedSpent}`);
+        assert.equal(e.n, expectedEntries, `COUNT(budget_entries) ${e.n} != expected ${expectedEntries}`);
+        assert.equal(b.reserved_units, 0, `budgets.reserved_units ${b.reserved_units} != 0`);
+        assert.equal(leakedRes, 0, `active budget_reservations ${leakedRes} != 0`);
+        assert.equal(settledRes, TOTAL + unknownFaults, `settled reservations ${settledRes} != ${TOTAL + unknownFaults}`);
+        assert.equal(releasedRes, retryFaults, `released reservations ${releasedRes} != ${retryFaults}`);
         for (const tid of orphanedTurns) {
           if ((db.prepare("SELECT status FROM turns WHERE id = ?").get(tid) as { status: string }).status !== "outcome_unknown") clobbered += 1;
         }
         lateEv = Number((db.prepare("SELECT COUNT(*) AS c FROM ledger_events WHERE goal_id = ? AND kind = 'turn.late_outcome'").get(goalId) as { c: number }).c);
       } finally { db.close(); }
 
-      assert.deepEqual([sigkills, retryFaults, unknownFaults, zombies, doubleDebits, leakedRes, clobbered, lateEv], [15, 5, 3, 0, 0, 0, 0, 3]);
+      assert.deepEqual([sigkills, retryFaults, unknownFaults, zombies, leakedRes, clobbered, lateEv], [15, 5, 3, 0, 0, 0, 3]);
       assert.equal(integrity, "ok");
 
       REPORTS.record({

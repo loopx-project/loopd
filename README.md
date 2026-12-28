@@ -32,7 +32,7 @@ npm ci && make build
 # 1. Start the daemon (default --auth-mode trusted_local, --sync normal; use --sync full for power-loss safety)
 node loopd/dist/server/daemon.js --socket /tmp/loopd.sock --db /tmp/loopd.sqlite --sweep-interval-ms 5000 &
 
-# 2. Seed a goal, two builder tasks, and an independent automated verifier gate via static Go loopctl
+# 2. Seed a goal, builder tasks, and an independent verifier gate (verify.register_gate)
 export LOOPD_SOCKET=/tmp/loopd.sock
 ./bin/loopctl health
 ./bin/loopctl goal create --id g-demo --title "harden-wal-engine" --status active
@@ -40,9 +40,10 @@ export LOOPD_SOCKET=/tmp/loopd.sock
 ./bin/loopctl task add --id t-2 --goal g-demo --title "add-regression" --role builder --tags backend
 ./bin/loopctl verify register-gate --id gate-rev --goal g-demo --task-id t-1 --name "review-t1" --require-independent-reviewer
 
-# 3. Run parallel worktree builders + an independent reviewer bound to gate-rev
+# 3. Run parallel builders, independent reviewer, and close the goal
 ./bin/loop-runner --goal g-demo --workers 2 --role-filter builder --repo .
 ./bin/loop-runner --goal g-demo --mode reviewer --gate-id gate-rev --owner reviewer-1 --repo .
+./bin/loopctl goal transition g-demo verifying && ./bin/loopctl goal transition g-demo completed
 
 # 4. Run unit tests, deterministic simulation (DST), latency gate, ratchet & ABBA self-tests
 ./bin/loopctl shutdown

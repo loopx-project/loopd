@@ -33,7 +33,7 @@ npm ci && make build
 node loopd/dist/server/daemon.js \
   --socket /tmp/loopd.sock --db /tmp/loopd.sqlite --sweep-interval-ms 5000 &
 
-# 2. 通过静态 Go 工具 loopctl 创建目标、两个构建任务及独立评审门禁
+# 2. 通过 loopctl 创建目标、构建任务及独立评审门禁（verify.register_gate）
 export LOOPD_SOCKET=/tmp/loopd.sock
 ./bin/loopctl health
 ./bin/loopctl goal create --id g-demo --title "harden-wal-engine" --status active
@@ -41,9 +41,10 @@ export LOOPD_SOCKET=/tmp/loopd.sock
 ./bin/loopctl task add --id t-2 --goal g-demo --title "add-regression" --role builder --tags backend
 ./bin/loopctl verify register-gate --id gate-rev --goal g-demo --task-id t-1 --name "review-t1" --require-independent-reviewer
 
-# 3. 启动并行隔离 worktree 构建工作器 + 绑定 gate-rev 的独立评审工作器
+# 3. 启动并行隔离 worktree 构建工作器、独立评审工作器，并完成目标终态迁移
 ./bin/loop-runner --goal g-demo --workers 2 --role-filter builder --repo .
 ./bin/loop-runner --goal g-demo --mode reviewer --gate-id gate-rev --owner reviewer-1 --repo .
+./bin/loopctl goal transition g-demo verifying && ./bin/loopctl goal transition g-demo completed
 
 # 4. 运行单元测试、确定性故障仿真（DST）、性能门禁、棘轮与 ABBA 自测
 ./bin/loopctl shutdown

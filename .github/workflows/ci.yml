@@ -27,18 +27,24 @@ jobs:
       - name: Enforce hard anti-entropy ratchet invariants
         env:
           EVENT_NAME: ${{ github.event_name }}
-          BASE_REF: ${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
         shell: bash
         run: |
           set -euo pipefail
           python3 scripts/ratchet_check.py --self-test
-          BASE_REF="${BASE_REF#refs/heads/}"
-          if [[ "${EVENT_NAME}" == "pull_request" || "${EVENT_NAME}" == "merge_group" ]] && [[ -n "${BASE_REF}" ]]; then
-            git fetch --no-tags origin "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
-            python3 scripts/ratchet_check.py --base-ref "refs/remotes/origin/${BASE_REF}"
-          else
-            python3 scripts/ratchet_check.py
+          python3 -O scripts/ratchet_check.py --self-test
+          ZERO_SHA="0000000000000000000000000000000000000000"
+          if [[ "${EVENT_NAME}" == "pull_request" || "${EVENT_NAME}" == "merge_group" ]]; then
+            if [[ ! "${BASE_SHA}" =~ ^[0-9a-f]{40}$ ]] || [[ "${BASE_SHA}" == "${ZERO_SHA}" ]]; then
+              echo "::error::Missing or invalid immutable base SHA for ${EVENT_NAME}: '${BASE_SHA}'" >&2
+              exit 1
+            fi
+          elif [[ ! "${BASE_SHA}" =~ ^[0-9a-f]{40}$ ]] || [[ "${BASE_SHA}" == "${ZERO_SHA}" ]]; then
+            BASE_SHA=$(git rev-parse --verify -q HEAD~1 || git rev-parse --verify HEAD)
           fi
+          git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "${BASE_SHA}"
+          git cat-file -e "${BASE_SHA}^{commit}"
+          python3 scripts/ratchet_check.py --base-ref "${BASE_SHA}"
 
   loopd-build-and-dst:
     name: loopd Build & DST

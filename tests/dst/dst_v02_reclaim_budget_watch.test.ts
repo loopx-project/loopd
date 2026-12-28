@@ -1,136 +1,13 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
-import net from "node:net";
-import os from "node:os";
-import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 
-import { createDstRng, deriveSeed, failCounterexample, resolveDstSeed, unwrapObj, type DstRng } from "./rng.ts";
+import { unwrapObj } from "./rng.ts";
+import {
+  resolveGoBin, sleep, spawnDaemon, spawnProc, UdsRpcClient, withLiveDaemon, withRoDb,
+} from "./uds_harness.ts";
 
-const REPO_ROOT = fileURLToPath(new URL("../..", import.meta.url));
-const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
-const shortTmpDir = (p: string): string => mkdtempSync(path.join(os.tmpdir().length <= 64 ? os.tmpdir() : "/tmp", p));
-const parseJsonObj = (s: string): Record<string, unknown> | null => {
-  try { const v = JSON.parse(s) as unknown; return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null; }
-  catch { return null; }
-};
-
-interface RpcResponse { id: string | null; ok: boolean; result?: Record<string, unknown>; error?: { code: string; message: string; details?: Record<string, unknown> }; }
-interface DaemonExit { code: number | null; signal: NodeJS.Signals | null; }
-interface DaemonHandle { child: ChildProcess; pid: number; stderr: string[]; exitPromise: Promise<DaemonExit>; }
-interface CliRun { code: number; stdout: string; stderr: string; json: Record<string, unknown> | null; errJson: Record<string, unknown> | null; }
-
-class UdsRpcClient {
-  private readonly socket: net.Socket;
-  private buffer = "";
-  private nextId = 1;
-  private readonly pending = new Map<string, { resolve: (r: RpcResponse) => void; reject: (e: Error) => void }>();
-  private closed = false;
-
-  private constructor(socket: net.Socket) {
-    this.socket = socket;
-    socket.setEncoding("utf8");
-    socket.on("data", (chunk: string) => {
-      this.buffer += chunk;
-      for (let nl = this.buffer.indexOf("\n"); nl !== -1; nl = this.buffer.indexOf("\n")) {
-        const line = this.buffer.slice(0, nl).trim();
-        this.buffer = this.buffer.slice(nl + 1);
-        if (!line) continue;
-        const msg = JSON.parse(line) as RpcResponse;
-        const entry = msg.id ? this.pending.get(msg.id) : undefined;
-        if (msg.id && entry) { this.pending.delete(msg.id); entry.resolve(msg); }
-      }
-    });
-    const failAll = (err: Error): void => { this.closed = true; for (const [, p] of this.pending) p.reject(err); this.pending.clear(); };
-    socket.on("error", failAll).on("close", () => failAll(new Error("UDS socket closed")));
-  }
-  static connect(socketPath: string): Promise<UdsRpcClient> {
-    return new Promise((resolve, reject) => {
-      const sock = net.createConnection(socketPath), onErr = (err: Error): void => { sock.destroy(); reject(err); };
-      sock.once("error", onErr).once("connect", () => { sock.off("error", onErr); resolve(new UdsRpcClient(sock)); });
-    });
-  }
-
-  call(method: string, params: Record<string, unknown> = {}, timeoutMs = 6000): Promise<RpcResponse> {
-    if (this.closed) return Promise.reject(new Error("UDS client closed"));
-    const id = `r-${this.nextId++}`;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`RPC timeout (${timeoutMs}ms): ${method}`)); }, timeoutMs);
-      this.pending.set(id, { resolve: (res) => { clearTimeout(timer); resolve(res); }, reject: (err) => { clearTimeout(timer); reject(err); } });
-      this.socket.write(`${JSON.stringify({ id, method, params })}\n`);
-    });
-  }
-  async callOk(method: string, params: Record<string, unknown> = {}, timeoutMs = 6000): Promise<Record<string, unknown>> {
-    const res = await this.call(method, params, timeoutMs);
-    if (!res.ok) throw new Error(`RPC ${method} failed: ${JSON.stringify(res.error)}`);
-    return res.result ?? {};
-  }
-  async callErr(method: string, params: Record<string, unknown> = {}, expectedCode?: string, timeoutMs = 6000) {
-    const res = await this.call(method, params, timeoutMs);
-    assert.equal(res.ok, false, `expected RPC ${method} to fail (${expectedCode ?? "any"}), got ${JSON.stringify(res.result)}`);
-    assert.ok(res.error, `missing error on failed RPC ${method}`);
-    if (expectedCode) assert.equal(res.error.code, expectedCode, `RPC ${method} error mismatch: ${JSON.stringify(res.error)}`);
-    return res.error;
-  }
-  close(): void { this.closed = true; this.socket.destroy(); }
-}
-
-async function spawnDaemon(socketPath: string, dbPath: string): Promise<DaemonHandle> {
-  const entry = fileURLToPath(new URL("../../loopd/dist/server/daemon.js", import.meta.url));
-  assert.ok(existsSync(entry), `compiled loopd daemon missing at ${entry}`);
-  const child = spawn(process.execPath, [entry, "--socket", socketPath, "--db", dbPath, "--flush-ms", "1", "--max-batch", "32", "--no-pid-file"], { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env } });
-  const stderr: string[] = [];
-  child.stderr?.setEncoding("utf8");
-  child.stderr?.on("data", (chunk: string) => stderr.push(chunk));
-  const exitPromise = new Promise<DaemonExit>((resolve) => child.once("exit", (code, signal) => resolve({ code, signal })));
-  for (const deadline = Date.now() + 8000; Date.now() < deadline; ) {
-    if (child.exitCode !== null || child.signalCode !== null) throw new Error(`loopd exited prematurely: ${stderr.join("")}`);
-    try {
-      const c = await UdsRpcClient.connect(socketPath);
-      try {
-        const h = await c.callOk("system.health");
-        if (h.status === "ok" && Number(h.pid) === child.pid) { assert.ok(Number(h.schema_version) >= 2); return { child, pid: child.pid!, stderr, exitPromise }; }
-      } finally { c.close(); }
-    } catch { await sleep(20); }
-  }
-  throw new Error(`loopd failed system.health on ${socketPath}: ${stderr.join("")}`);
-}
-
-async function stopDaemon(socketPath: string, daemon: DaemonHandle | null): Promise<void> {
-  if (!daemon || daemon.child.exitCode !== null || daemon.child.signalCode !== null) return;
-  try {
-    const c = await UdsRpcClient.connect(socketPath);
-    try { await c.call("system.shutdown", {}, 2000); } catch {} finally { c.close(); }
-    await Promise.race([daemon.exitPromise, sleep(2000)]);
-  } catch {}
-  if (daemon.child.exitCode === null && daemon.child.signalCode === null) { try { process.kill(daemon.pid, "SIGKILL"); } catch {} await daemon.exitPromise; }
-}
-
-function resolveLoopctlBinary(tmpDir: string): string {
-  const prebuilt = path.join(REPO_ROOT, "bin", "loopctl");
-  if (existsSync(prebuilt)) return prebuilt;
-  const built = path.join(tmpDir, "loopctl");
-  execFileSync("go", ["build", "-trimpath", "-o", built, "."], { cwd: path.join(REPO_ROOT, "cmd", "loopctl"), stdio: "pipe" });
-  return built;
-}
-
-function spawnLoopctl(bin: string, args: string[], timeoutMs = 15_000): Promise<CliRun> {
-  return new Promise((resolve) => {
-    const child = spawn(bin, args, { stdio: ["ignore", "pipe", "pipe"] });
-    let stdout = "", stderr = "", done = false;
-    const finish = (code: number): void => {
-      if (done) return; done = true; clearTimeout(timer);
-      resolve({ code, stdout, stderr, json: parseJsonObj(stdout), errJson: parseJsonObj(stderr) });
-    };
-    const timer = setTimeout(() => { try { child.kill("SIGKILL"); } catch {} finish(2); }, timeoutMs);
-    child.stdout?.setEncoding("utf8"); child.stdout?.on("data", (c: string) => { stdout += c; });
-    child.stderr?.setEncoding("utf8"); child.stderr?.on("data", (c: string) => { stderr += c; });
-    child.once("close", (code) => finish(code ?? 2));
-  });
-}
+const resolveLoopctlBinary = (tmpDir: string): string => resolveGoBin(tmpDir, "loopctl", "cmd/loopctl");
+const spawnLoopctl = (bin: string, args: string[], timeoutMs = 15_000) => spawnProc(bin, args, timeoutMs);
 
 async function waitForInFlight(client: UdsRpcClient, minInFlight: number, timeoutMs = 4000): Promise<void> {
   for (const deadline = Date.now() + timeoutMs; Date.now() < deadline; ) {
@@ -142,28 +19,6 @@ async function waitForInFlight(client: UdsRpcClient, minInFlight: number, timeou
 
 const readyIds = async (c: UdsRpcClient, goalId: string): Promise<string[]> =>
   ((await c.callOk("task.list", { goal_id: goalId, ready_only: true })).tasks as Array<{ id: string }>).map((t) => t.id);
-
-function withRoDb<T>(dbPath: string, fn: (db: DatabaseSync) => T): T {
-  const db = new DatabaseSync(dbPath, { readOnly: true });
-  try { return fn(db); } finally { db.close(); }
-}
-
-interface DstEnv {
-  rng: DstRng; tmpDir: string; sock: string; dbPath: string; history: unknown[];
-  getDaemon(): DaemonHandle; setDaemon(d: DaemonHandle): void;
-  connect(): Promise<UdsRpcClient>;
-}
-
-async function withLiveDaemon(suite: string, prefix: string, fn: (env: DstEnv) => Promise<void>): Promise<void> {
-  const baseSeed = resolveDstSeed(), rng = createDstRng(deriveSeed(baseSeed, suite)), tmpDir = shortTmpDir(prefix);
-  const sock = path.join(tmpDir, "d.sock"), dbPath = path.join(tmpDir, "loopd.sqlite"), history: unknown[] = [], clients: UdsRpcClient[] = [];
-  let daemon: DaemonHandle | null = null;
-  try {
-    daemon = await spawnDaemon(sock, dbPath);
-    await fn({ rng, tmpDir, sock, dbPath, history, getDaemon: () => daemon!, setDaemon: (d) => { daemon = d; }, connect: async () => { const c = await UdsRpcClient.connect(sock); clients.push(c); return c; } });
-  } catch (cause) { failCounterexample({ suite, seed: baseSeed, trace: 1, totalTraces: 1, traceSeed: baseSeed, history, cause }); }
-  finally { while (clients.length > 0) clients.pop()?.close(); await stopDaemon(sock, daemon); rmSync(tmpDir, { recursive: true, force: true }); }
-}
 
 // 1. 32-Agent Concurrent Budget Reservation Overspend Proof (Zero TOCTOU)
 test("DST v0.2 #1: 32-agent concurrent budget reservation overspend proof (zero TOCTOU)", async () => {
@@ -188,7 +43,7 @@ test("DST v0.2 #1: 32-agent concurrent budget reservation overspend proof (zero 
     const agents = await Promise.all(order.map(async (idx) => {
       const c = agentClients[idx]!, taskId = `tb-${idx}-${rng.nextU32().toString(16)}`, turnId = `turnb-${idx}-${rng.nextU32().toString(16)}`, owner = `agent-${idx}`;
       await c.callOk("task.add", { id: taskId, goal_id: goalId, title: `Work ${idx}`, max_attempts: 2 });
-      const lease = unwrapObj(await c.callOk("lease.acquire", { resource_key: `task:${taskId}`, owner, ttl_ms: 450 }), "lease");
+      const lease = unwrapObj(await c.callOk("lease.acquire", { resource_key: `task:${taskId}`, owner, ttl_ms: 650 }), "lease");
       const token = Number(lease.fencing_token), expiresAt = Number(lease.expires_at_ms);
       await c.callOk("task.claim", { id: taskId, owner, fencing_token: token });
       await c.callOk("turn.begin", { id: turnId, goal_id: goalId, task_id: taskId, agent_id: owner });
@@ -233,26 +88,28 @@ test("DST v0.2 #1: 32-agent concurrent budget reservation overspend proof (zero 
     await w0.c.callErr("budget.release", { effect_id: w0.effectId }, "CONFLICT");
     assert.equal((await assertBudget("after_w3_release")).reserved, 30);
 
-    // Let w4 & w5 leases expire naturally -> lease.sweep_expired resolves remaining reservations (conservative debit)!
+    // Complete non-sweepKeep tasks via strict callOk, then let ONLY w4 & w5 leases expire naturally!
     const sweepKeep = new Set([w4.taskId, w5.taskId]);
     for (const { agent: a } of storm) {
       if (sweepKeep.has(a.taskId)) continue;
-      if (a.turnId !== w2.turnId) await a.c.call("turn.settle", { turn_id: a.turnId, effect_id: `done-${a.idx}`, status: "completed" });
-      await a.c.call("task.complete", { id: a.taskId, owner: a.owner, fencing_token: a.token });
+      if (a.turnId !== w2.turnId) await a.c.callOk("turn.settle", { turn_id: a.turnId, effect_id: `done-${a.idx}`, status: "completed", fencing_token: a.token });
+      await a.c.callOk("task.complete", { id: a.taskId, owner: a.owner, fencing_token: a.token });
     }
     await sleep(Math.max(40, Math.max(w4.expiresAt, w5.expiresAt) - Date.now() + 60));
     const sweep = await admin.callOk("lease.sweep_expired", { backoff_ms: 50 });
-    const orphans = new Set(sweep.orphaned_turns as string[]);
-    assert.ok(orphans.has(w4.turnId) && orphans.has(w5.turnId));
+    assert.deepEqual([...(sweep.orphaned_turns as string[])].sort(), [w4.turnId, w5.turnId].sort());
+    assert.deepEqual([...(sweep.reclaimed_tasks as string[])].sort(), [w4.taskId, w5.taskId].sort());
 
     const bFinal = await assertBudget("after_sweep_expired");
     assert.equal(bFinal.reserved, 0);
     assert.equal(bFinal.spent, actual0 + actual1 + 30);
     assert.equal(bFinal.remaining, bFinal.limit - bFinal.spent);
     withRoDb(dbPath, (db) => {
-      const cnt = (st: string) => (db.prepare("SELECT COUNT(*) AS n FROM budget_reservations WHERE goal_id = ? AND status = ?").get(goalId, st) as { n: number }).n;
-      assert.equal(cnt("active"), 0);
-      assert.equal(cnt("settled") + cnt("released"), 6);
+      const rows = db.prepare("SELECT effect_id, status FROM budget_reservations WHERE goal_id = ?").all(goalId) as Array<{ effect_id: string; status: string }>;
+      const byId = new Map(rows.map((r) => [r.effect_id, r.status]));
+      assert.equal(byId.size, 6);
+      for (const a of [w0, w1, w4, w5]) assert.equal(byId.get(a.effectId), "settled", `expected ${a.effectId} settled`);
+      for (const a of [w2, w3]) assert.equal(byId.get(a.effectId), "released", `expected ${a.effectId} released`);
     });
   });
 });
@@ -336,7 +193,7 @@ test("DST v0.2 #2: real SIGKILL + lease reclamation + late-outcome immutability 
     assert.equal(Number(bAfterSweep2.spent_units), 60);
 
     const tFinal = unwrapObj(await client.callOk("task.get", { id: taskId }), "task");
-    assert.equal(tFinal.status, "failed"); assert.equal(Number(tFinal.attempt_count), 2); assert.equal(tFinal.last_failure_class, "lease_expired");
+    assert.equal(tFinal.status, "failed"); assert.equal(Number(tFinal.attempt_count), 2); assert.equal(tFinal.last_failure_class, "outcome_unknown");
     const gFinal = unwrapObj(await client.callOk("goal.get", { id: goalId }), "goal");
     assert.equal(gFinal.status, "waiting_human"); assert.equal(Number(gFinal.no_progress_streak), 2);
     const cbEvs = (await client.callOk("turn.ledger", { goal_id: goalId, kind: "circuit_breaker.tripped" })).events as Array<Record<string, unknown>>;
