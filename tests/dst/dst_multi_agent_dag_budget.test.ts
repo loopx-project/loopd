@@ -19,7 +19,7 @@ test("DST multi-agent DAG + budget + verifier gates: 160 randomized interleaving
       clock.advance(5);
       const goalId = `goal-t${ctx.trace}`;
       const limitUnits = ctx.rng.int(10, 60);
-      await call("goal.create", { id: goalId, title: `Trace ${ctx.trace} goal` });
+      await call("goal.create", { id: goalId, title: `Trace ${ctx.trace} goal`, status: "active" });
       await call("budget.configure", { goal_id: goalId, limit_units: limitUnits });
 
       // Random acyclic DAG of 4..7 tasks with guaranteed dependency chain (n0 -> ... -> nk).

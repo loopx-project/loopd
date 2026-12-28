@@ -26,9 +26,10 @@ var requestSeq atomic.Uint64
 
 // Request is a single NDJSON RPC request frame sent over UDS.
 type Request struct {
-	ID     string          `json:"id"`
-	Method string          `json:"method"`
-	Params json.RawMessage `json:"params"`
+	ID        string          `json:"id"`
+	Method    string          `json:"method"`
+	AuthToken string          `json:"auth_token,omitempty"`
+	Params    json.RawMessage `json:"params"`
 }
 
 // RPCError represents a structured ok:false error returned by loopd.
@@ -105,7 +106,16 @@ func (e *UsageError) Error() string { return e.Msg }
 // Client speaks NDJSON-over-UDS directly to loopd with zero external dependencies.
 type Client struct {
 	SocketPath string
+	AuthToken  string
 	Timeout    time.Duration
+}
+
+// ResolveAuthToken returns --auth-token, else $LOOPD_AUTH_TOKEN (never reads LOOPD_ADMIN_TOKEN).
+func ResolveAuthToken(flagVal string) string {
+	if v := strings.TrimSpace(flagVal); v != "" {
+		return v
+	}
+	return strings.TrimSpace(os.Getenv("LOOPD_AUTH_TOKEN"))
 }
 
 // NewClient constructs a UDS client with sensible defaults.
@@ -179,9 +189,10 @@ func (c *Client) CallRaw(ctx context.Context, method string, rawParams json.RawM
 
 	reqID := fmt.Sprintf("ctl-%d-%d", os.Getpid(), requestSeq.Add(1))
 	frame, err := json.Marshal(Request{
-		ID:     reqID,
-		Method: method,
-		Params: trimmed,
+		ID:        reqID,
+		Method:    method,
+		AuthToken: strings.TrimSpace(c.AuthToken),
+		Params:    trimmed,
 	})
 	if err != nil {
 		return nil, &UsageError{Msg: fmt.Sprintf("encode request: %v", err)}
@@ -195,14 +206,16 @@ func (c *Client) CallRaw(ctx context.Context, method string, rawParams json.RawM
 	if timeout <= 0 {
 		timeout = DefaultTimeout
 	}
-	deadline := time.Now().Add(timeout)
-	if ctxDeadline, ok := ctx.Deadline(); ok && ctxDeadline.Before(deadline) {
-		deadline = ctxDeadline
-	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	deadline, _ := cctx.Deadline()
 
-	dialer := &net.Dialer{Timeout: time.Until(deadline)}
-	conn, err := dialer.DialContext(ctx, "unix", c.SocketPath)
+	dialer := &net.Dialer{}
+	conn, err := dialer.DialContext(cctx, "unix", c.SocketPath)
 	if err != nil {
+		if ctxErr := cctx.Err(); ctxErr != nil {
+			err = ctxErr
+		}
 		return nil, &TransportError{Op: fmt.Sprintf("connect %s", c.SocketPath), Err: err}
 	}
 	defer conn.Close()
@@ -210,25 +223,36 @@ func (c *Client) CallRaw(ctx context.Context, method string, rawParams json.RawM
 	if err := conn.SetDeadline(deadline); err != nil {
 		return nil, &TransportError{Op: "set deadline", Err: err}
 	}
+	stopCancel := context.AfterFunc(cctx, func() {
+		_ = conn.SetDeadline(time.Now())
+		_ = conn.Close()
+	})
+	defer stopCancel()
 
 	if err := writeAll(conn, frame); err != nil {
+		if ctxErr := cctx.Err(); ctxErr != nil {
+			err = ctxErr
+		}
 		return nil, &TransportError{Op: "write request", Err: err}
 	}
 
 	limited := io.LimitReader(conn, MaxResponseBytes+1)
 	reader := bufio.NewReaderSize(limited, 4096)
 	line, err := reader.ReadBytes('\n')
-	if err != nil {
-		if errors.Is(err, io.EOF) && len(bytes.TrimSpace(line)) > 0 {
-			// Accept a clean JSON response immediately followed by EOF.
-		} else if errors.Is(err, io.EOF) {
-			return nil, &TransportError{Op: "read response", Err: io.ErrUnexpectedEOF}
-		} else {
-			return nil, &TransportError{Op: "read response", Err: err}
-		}
-	}
 	if len(line) > MaxResponseBytes {
 		return nil, &TransportError{Op: "read response", Err: fmt.Errorf("response exceeds %d bytes", MaxResponseBytes)}
+	}
+	if err != nil {
+		if ctxErr := cctx.Err(); ctxErr != nil {
+			return nil, &TransportError{Op: "read response", Err: ctxErr}
+		}
+		if errors.Is(err, io.EOF) {
+			return nil, &TransportError{Op: "read response", Err: io.ErrUnexpectedEOF}
+		}
+		return nil, &TransportError{Op: "read response", Err: err}
+	}
+	if len(line) == 0 || line[len(line)-1] != '\n' {
+		return nil, &TransportError{Op: "read response", Err: io.ErrUnexpectedEOF}
 	}
 
 	rawLine := bytes.TrimSpace(line)
@@ -238,34 +262,40 @@ func (c *Client) CallRaw(ctx context.Context, method string, rawParams json.RawM
 
 	var wire struct {
 		ID     string          `json:"id"`
-		OK     bool            `json:"ok"`
+		OK     *bool           `json:"ok"`
 		Result json.RawMessage `json:"result"`
 		Error  json.RawMessage `json:"error"`
 	}
 	if err := json.Unmarshal(rawLine, &wire); err != nil {
 		return nil, &TransportError{Op: "decode response", Err: err}
 	}
-	if wire.ID != "" && wire.ID != reqID {
+	if wire.ID != reqID {
 		return nil, &TransportError{
 			Op:  "verify response id",
 			Err: fmt.Errorf("expected %q, got %q", reqID, wire.ID),
 		}
 	}
+	if wire.OK == nil {
+		return nil, &TransportError{Op: "decode response", Err: errors.New("missing ok field")}
+	}
 
 	resp := &Response{
 		ID:     wire.ID,
-		OK:     wire.OK,
+		OK:     *wire.OK,
 		Result: bytes.TrimSpace(wire.Result),
 		Raw:    append([]byte(nil), rawLine...),
 	}
 
-	if !wire.OK {
-		rpcErr := &RPCError{Code: "RPC_ERROR", Message: "request failed"}
+	if !*wire.OK {
 		rawErr := bytes.TrimSpace(wire.Error)
-		if len(rawErr) > 0 && !bytes.Equal(rawErr, []byte("null")) {
-			_ = json.Unmarshal(rawErr, rpcErr)
-			rpcErr.Raw = append([]byte(nil), rawErr...)
+		if len(rawErr) == 0 || bytes.Equal(rawErr, []byte("null")) {
+			return nil, &TransportError{Op: "decode response", Err: errors.New("missing error object")}
 		}
+		rpcErr := &RPCError{}
+		if err := json.Unmarshal(rawErr, rpcErr); err != nil || strings.TrimSpace(rpcErr.Code) == "" {
+			return nil, &TransportError{Op: "decode response", Err: errors.New("malformed error object")}
+		}
+		rpcErr.Raw = append([]byte(nil), rawErr...)
 		resp.Error = rpcErr
 		return resp, rpcErr
 	}

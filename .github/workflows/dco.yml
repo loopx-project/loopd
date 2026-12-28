@@ -25,29 +25,43 @@ jobs:
 
       - name: Require DCO trailers on contribution commits
         env:
-          BASE_REF: ${{ github.event.pull_request.base.ref || github.event.merge_group.base_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.merge_group.head_sha }}
           GH_TOKEN: ${{ github.token }}
         shell: bash
         run: |
           set -euo pipefail
-          # merge_group reports the base as a full ref (refs/heads/main).
-          BASE_REF="${BASE_REF#refs/heads/}"
-          test -n "${BASE_REF}" && test -n "${HEAD_SHA}"
-
-          # The event's base SHA can predate upstream commits already in the PR.
-          # Refresh the exact target branch before selecting PR-only commits.
-          git fetch --no-tags origin \
-            "+refs/heads/${BASE_REF}:refs/remotes/origin/${BASE_REF}"
+          ZERO_SHA="0000000000000000000000000000000000000000"
+          if [[ ! "${BASE_SHA}" =~ ^[0-9a-f]{40}$ ]] || [[ "${BASE_SHA}" == "${ZERO_SHA}" ]] || [[ ! "${HEAD_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Missing or invalid immutable BASE_SHA ('${BASE_SHA}') or HEAD_SHA ('${HEAD_SHA}')" >&2
+            exit 1
+          fi
+          git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "${BASE_SHA}"
+          git cat-file -e "${HEAD_SHA}^{commit}" 2>/dev/null || git fetch --no-tags origin "${HEAD_SHA}"
+          git cat-file -e "${BASE_SHA}^{commit}"
+          git cat-file -e "${HEAD_SHA}^{commit}"
           # Keep this outside process substitution so a failed range lookup
           # cannot silently turn into a successful check of zero commits.
-          commits=$(git rev-list --reverse "refs/remotes/origin/${BASE_REF}..${HEAD_SHA}")
+          commits=$(git rev-list --reverse "${BASE_SHA}..${HEAD_SHA}")
 
           missing=0
           while IFS= read -r commit; do
             [[ -z "${commit}" ]] && continue
-            if git show -s --format=%B "${commit}" |
-              grep -Eq '^Signed-off-by: [^<]+ <[^<>[:space:]]+@[^<>[:space:]]+>$'; then
+            author_name=$(git show -s --format=%an "${commit}")
+            author_email=$(git show -s --format=%ae "${commit}" | tr '[:upper:]' '[:lower:]')
+            has_valid_signoff=0
+            while IFS= read -r trailer; do
+              if [[ "${trailer}" =~ ^Signed-off-by:[[:space:]]*([^<]+)[[:space:]]\<([^<>[:space:]]+@[^<>[:space:]]+)\>$ ]]; then
+                t_name="${BASH_REMATCH[1]}"
+                t_name="${t_name%"${t_name##*[![:space:]]}"}"
+                t_email=$(printf '%s' "${BASH_REMATCH[2]}" | tr '[:upper:]' '[:lower:]')
+                if [[ "${t_name}" == "${author_name}" && "${t_email}" == "${author_email}" ]]; then
+                  has_valid_signoff=1
+                  break
+                fi
+              fi
+            done < <(git show -s --format=%B "${commit}" | git interpret-trailers --parse)
+            if [[ "${has_valid_signoff}" -eq 1 ]]; then
               continue
             fi
 

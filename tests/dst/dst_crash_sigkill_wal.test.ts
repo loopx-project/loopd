@@ -1,126 +1,16 @@
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
-import net from "node:net";
-import os from "node:os";
+import { existsSync, statSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
 
 import { createDstRng, failCounterexample, resolveDstSeed, unwrapObj } from "./rng.ts";
-
-interface RpcResponse {
-  id: string | null;
-  ok: boolean;
-  result?: Record<string, unknown>;
-  error?: { code: string; message: string; details?: Record<string, unknown> };
-}
-interface DaemonExit { code: number | null; signal: NodeJS.Signals | null; }
-interface DaemonHandle { child: ChildProcess; pid: number; stderr: string[]; exitPromise: Promise<DaemonExit>; }
-
-class UdsRpcClient {
-  private readonly socket: net.Socket;
-  private buffer = "";
-  private nextId = 1;
-  private readonly pending = new Map<string, { resolve: (r: RpcResponse) => void; reject: (e: Error) => void }>();
-  private closed = false;
-
-  private constructor(socket: net.Socket) {
-    this.socket = socket;
-    socket.setEncoding("utf8");
-    socket.on("data", (chunk: string) => {
-      this.buffer += chunk;
-      for (let nl = this.buffer.indexOf("\n"); nl !== -1; nl = this.buffer.indexOf("\n")) {
-        const line = this.buffer.slice(0, nl).trim();
-        this.buffer = this.buffer.slice(nl + 1);
-        if (!line) continue;
-        const msg = JSON.parse(line) as RpcResponse;
-        if (msg.id && this.pending.has(msg.id)) {
-          const entry = this.pending.get(msg.id)!;
-          this.pending.delete(msg.id);
-          entry.resolve(msg);
-        }
-      }
-    });
-    const failAll = (err: Error): void => {
-      this.closed = true;
-      for (const [, p] of this.pending) p.reject(err);
-      this.pending.clear();
-    };
-    socket.on("error", failAll);
-    socket.on("close", () => failAll(new Error("UDS socket closed")));
-  }
-
-  static connect(socketPath: string): Promise<UdsRpcClient> {
-    return new Promise((resolve, reject) => {
-      const sock = net.createConnection(socketPath);
-      const onErr = (err: Error): void => { sock.destroy(); reject(err); };
-      sock.once("error", onErr);
-      sock.once("connect", () => { sock.off("error", onErr); resolve(new UdsRpcClient(sock)); });
-    });
-  }
-
-  call(method: string, params: Record<string, unknown> = {}, timeoutMs = 4000): Promise<RpcResponse> {
-    if (this.closed) return Promise.reject(new Error("UDS client closed"));
-    const id = `req-${this.nextId++}`;
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`RPC timeout (${timeoutMs}ms): ${method}`)); }, timeoutMs);
-      this.pending.set(id, {
-        resolve: (res) => { clearTimeout(timer); resolve(res); },
-        reject: (err) => { clearTimeout(timer); reject(err); },
-      });
-      this.socket.write(`${JSON.stringify({ id, method, params })}\n`);
-    });
-  }
-
-  async callOk(method: string, params: Record<string, unknown> = {}): Promise<Record<string, unknown>> {
-    const res = await this.call(method, params);
-    if (!res.ok) throw new Error(`RPC ${method} failed: ${JSON.stringify(res.error)}`);
-    return res.result ?? {};
-  }
-
-  close(): void { this.closed = true; this.socket.destroy(); }
-}
-
-const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
-
-async function spawnDaemon(socketPath: string, dbPath: string): Promise<DaemonHandle> {
-  const entry = fileURLToPath(new URL("../../loopd/dist/server/daemon.js", import.meta.url));
-  assert.ok(existsSync(entry), `compiled loopd daemon missing at ${entry}`);
-  const child = spawn(
-    process.execPath,
-    [entry, "--socket", socketPath, "--db", dbPath, "--flush-ms", "1", "--max-batch", "32", "--no-pid-file"],
-    { stdio: ["ignore", "pipe", "pipe"], env: { ...process.env } },
-  );
-  const stderr: string[] = [];
-  child.stderr?.setEncoding("utf8");
-  child.stderr?.on("data", (chunk: string) => stderr.push(chunk));
-  const exitPromise = new Promise<DaemonExit>((resolve) => { child.once("exit", (code, signal) => resolve({ code, signal })); });
-
-  const deadline = Date.now() + 8000;
-  let ready = false;
-  while (Date.now() < deadline) {
-    if (child.exitCode !== null || child.signalCode !== null) {
-      throw new Error(`loopd exited prematurely (${child.exitCode}/${child.signalCode}): ${stderr.join("")}`);
-    }
-    try {
-      const client = await UdsRpcClient.connect(socketPath);
-      try {
-        const health = await client.callOk("system.health");
-        if (health.status === "ok" && Number(health.pid) === child.pid) { ready = true; break; }
-      } finally { client.close(); }
-    } catch { await sleep(25); }
-  }
-  assert.ok(ready, `loopd failed system.health on ${socketPath}: ${stderr.join("")}`);
-  return { child, pid: child.pid!, stderr, exitPromise };
-}
+import { killProcessStrict, safeRmDir, shortTmpDir, sleep, spawnDaemon, UdsRpcClient, waitForExitBounded, type DaemonExit, type DaemonHandle } from "./uds_harness.ts";
 
 test("DST real SIGKILL crash-injection: 5 crash-restart cycles over UDS + SQLite WAL", async () => {
   const seed = resolveDstSeed();
   const rng = createDstRng(seed);
-  const tmpBase = os.tmpdir().length <= 64 ? os.tmpdir() : "/tmp";
-  const tmpDir = mkdtempSync(path.join(tmpBase, "ldst-kill-"));
+  const tmpDir = shortTmpDir("ldst-kill-");
   const socketPath = path.join(tmpDir, "d.sock");
   const dbPath = path.join(tmpDir, "loopd.sqlite");
 
@@ -139,7 +29,7 @@ test("DST real SIGKILL crash-injection: 5 crash-restart cycles over UDS + SQLite
     {
       const setup = await UdsRpcClient.connect(socketPath);
       openClients.push(setup);
-      await setup.callOk("goal.create", { id: goalId, title: "SIGKILL durability target", spec: { seed } });
+      await setup.callOk("goal.create", { id: goalId, title: "SIGKILL durability target", status: "active", spec: { seed } });
       ackedGoals.add(goalId);
       await setup.callOk("budget.configure", { goal_id: goalId, limit_units: 100_000 });
       closeClients();
@@ -240,9 +130,9 @@ test("DST real SIGKILL crash-injection: 5 crash-restart cycles over UDS + SQLite
   } finally {
     closeClients();
     if (daemon && daemon.child.exitCode === null && daemon.child.signalCode === null) {
-      try { process.kill(daemon.pid, "SIGKILL"); } catch {}
-      await daemon.exitPromise;
+      killProcessStrict(daemon.pid, "SIGKILL");
+      await waitForExitBounded(daemon.exitPromise, 5000, "sigkill-wal daemon");
     }
-    rmSync(tmpDir, { recursive: true, force: true });
+    safeRmDir(tmpDir);
   }
 });

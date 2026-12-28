@@ -19,6 +19,7 @@ export interface UdsRpcCallOptions {
   socketPath?: string;
   method: string;
   params?: Record<string, unknown>;
+  authToken?: string;
   id?: RpcId;
   timeoutMs?: number;
   maxLineBytes?: number;
@@ -90,13 +91,10 @@ export async function callUdsRpc(options: UdsRpcCallOptions): Promise<RpcRespons
     };
 
     socket.once("connect", () => {
-      socket.write(
-        encodeMessage({
-          id,
-          method: options.method,
-          params,
-        }),
-      );
+      const envMsg = options.authToken !== undefined
+        ? { id, method: options.method, auth_token: options.authToken, params }
+        : { id, method: options.method, params };
+      socket.write(encodeMessage(envMsg));
     });
 
     socket.on("data", (chunk: Buffer) => {
@@ -137,13 +135,15 @@ export class UdsClient {
   private readonly socket: net.Socket;
   private readonly parser: NdjsonLineParser;
   private readonly pending = new Map<string, PendingCall>();
+  private readonly defaultAuthToken: string | undefined;
   private nextSeq = 1;
   private closed = false;
 
-  private constructor(socketPath: string, socket: net.Socket, maxLineBytes: number) {
+  private constructor(socketPath: string, socket: net.Socket, maxLineBytes: number, authToken?: string) {
     this.socketPath = socketPath;
     this.socket = socket;
     this.parser = new NdjsonLineParser(maxLineBytes);
+    this.defaultAuthToken = authToken;
 
     const handleItems = (items: ReturnType<NdjsonLineParser["push"]>): void => {
       for (const item of items) {
@@ -187,6 +187,7 @@ export class UdsClient {
     socketPath: string = defaultSocketPath(),
     timeoutMs: number = 5000,
     maxLineBytes: number = MAX_LINE_BYTES,
+    authToken?: string,
   ): Promise<UdsClient> {
     const resolved = path.resolve(socketPath);
     const socket = await new Promise<net.Socket>((resolve, reject) => {
@@ -215,13 +216,14 @@ export class UdsClient {
       });
     });
 
-    return new UdsClient(resolved, socket, maxLineBytes);
+    return new UdsClient(resolved, socket, maxLineBytes, authToken);
   }
 
   call(
     method: string,
     params: Record<string, unknown> = {},
     timeoutMs: number = 5000,
+    authToken?: string,
   ): Promise<RpcResponse> {
     if (this.closed || this.socket.destroyed) {
       return Promise.reject(new ProtocolError("UNAVAILABLE", "UDS client is closed"));
@@ -229,6 +231,7 @@ export class UdsClient {
 
     const id = `r${this.nextSeq}`;
     this.nextSeq += 1;
+    const effectiveToken = authToken !== undefined ? authToken : this.defaultAuthToken;
 
     return new Promise<RpcResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -239,7 +242,10 @@ export class UdsClient {
 
       this.pending.set(id, { resolve, reject, timer });
       try {
-        this.socket.write(encodeMessage({ id, method, params }));
+        const msg = effectiveToken !== undefined
+          ? { id, method, auth_token: effectiveToken, params }
+          : { id, method, params };
+        this.socket.write(encodeMessage(msg));
       } catch (err) {
         this.pending.delete(id);
         clearTimeout(timer);
@@ -290,6 +296,7 @@ export async function runCliFallback(
   let socketPath = defaultSocketPath(env);
   let timeoutMs = 5000;
   let rawOutput = false;
+  let authToken: string | undefined = env["LOOPD_AUTH_TOKEN"] || undefined;
   const positional: string[] = [];
 
   for (let i = 0; i < argv.length; i += 1) {
@@ -300,6 +307,25 @@ export async function runCliFallback(
     }
     if (arg === "--raw") {
       rawOutput = true;
+      continue;
+    }
+    if (arg === "--auth-token") {
+      const next = argv[i + 1];
+      if (!next) {
+        stderr("error: --auth-token requires a value\n");
+        return 2;
+      }
+      authToken = next;
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("--auth-token=")) {
+      const val = arg.slice("--auth-token=".length);
+      if (!val) {
+        stderr("error: --auth-token requires a value\n");
+        return 2;
+      }
+      authToken = val;
       continue;
     }
     if (arg === "--socket") {
@@ -377,6 +403,7 @@ export async function runCliFallback(
       socketPath,
       method,
       params,
+      ...(authToken !== undefined ? { authToken } : {}),
       timeoutMs,
     });
     if (rawOutput) {

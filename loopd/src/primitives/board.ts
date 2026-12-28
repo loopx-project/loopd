@@ -1,15 +1,17 @@
 import type { DatabaseSync } from "node:sqlite";
+import { BOOTSTRAP_PRINCIPAL, resolveBoundPrincipal } from "./auth.ts";
 import {
   LoopdError, optionalBoolean, optionalEnum, optionalNonNegativeInt, optionalPositiveInt,
   optionalString, requireNonEmptyString, requirePositiveInt, validateArtifactRefs,
 } from "./errors.ts";
-import { parseStoredWaitSpec } from "./tx_helpers.ts";
+import { isGoalRunnable, parseStoredWaitSpec } from "./tx_helpers.ts";
 import {
   BOARD_MEMBER_STATES, BOARD_MESSAGE_KINDS, BOARD_VISIBILITIES, BOARD_VISIBILITY_FILTERS,
-  canonicalJson, checkIdempotencyReceipt, codePointCompare, prepareCached as stmt, requireGoalExists, sha256Hex, storeIdempotencyReceipt,
+  TRUSTED_LOCAL_CTX, canonicalJson, checkIdempotencyReceipt, codePointCompare, prepareCached as stmt,
+  receiptBindingFromCtx, requireGoalExists, sha256Hex, storeIdempotencyReceipt,
   type BoardCommitNotice, type BoardMemberRecord, type BoardMemberState, type BoardMessageKind,
-  type BoardMessageRecord, type BoardVisibility, type BoardVisibilityFilter, type Clock, type GoalStatus, type StorageBackend,
-  type TaskStatus, type WaitSpec, type WatchHub,
+  type BoardMessageRecord, type BoardVisibility, type BoardVisibilityFilter, type Clock, type GoalStatus,
+  type RpcExecContext, type StorageBackend, type TaskStatus, type WaitSpec, type WatchHub,
 } from "./types.ts";
 import { LedgerWatchHub, bindWatchHubToStorage, matchesBoardTarget } from "./watch.ts";
 
@@ -34,6 +36,11 @@ const SQL_UPSERT_MEMBER = "INSERT INTO board_members (goal_id, agent_id, role, s
 const requireName = (v: unknown, f: string, wc = false): string => {
   const s = requireNonEmptyString(v, f);
   if (wc && s === "*") return s;
+  if (!NAME_RE.test(s)) throw new LoopdError("INVALID_ARGUMENT", `${f} must match ^[a-zA-Z0-9._-]{1,64}$`, { field: f, value: s });
+  return s;
+};
+const validateBoundActor = (s: string, f: string, ctx: RpcExecContext): string => {
+  if (ctx.authMode === "enforce" && s === BOOTSTRAP_PRINCIPAL) return s;
   if (!NAME_RE.test(s)) throw new LoopdError("INVALID_ARGUMENT", `${f} must match ^[a-zA-Z0-9._-]{1,64}$`, { field: f, value: s });
   return s;
 };
@@ -134,12 +141,15 @@ export function createBoardHandlers(storage: StorageBackend, clock: Clock, watch
   let activeWatchHub = watchHub;
   if (!activeWatchHub) { const localHub = new LedgerWatchHub(); bindWatchHubToStorage(storage, localHub); activeWatchHub = localHub; }
   return {
-    "board.register": async (params: Record<string, unknown>): Promise<{ member: BoardMemberRecord }> => {
-      const goalId = requireNonEmptyString(params.goal_id, "goal_id"), agentId = requireName(params.agent_id, "agent_id");
+    "board.register": async (params: Record<string, unknown>, ctx: RpcExecContext = TRUSTED_LOCAL_CTX): Promise<{ member: BoardMemberRecord }> => {
+      const goalId = requireNonEmptyString(params.goal_id, "goal_id");
+      const rawAgentId = optionalString(params.agent_id, "agent_id");
+      const agentId = validateBoundActor(resolveBoundPrincipal(ctx, rawAgentId, "agent_id", true)!, "agent_id", ctx);
       const role = optName(params.role, "role"), state = optionalEnum(params.state, "state", BOARD_MEMBER_STATES);
       const channels = parseUnique(params.channels, "channels", (v, f) => requireName(v, f, true), { nonEmpty: true });
       const mentionsOnly = optBool(params.mentions_only, "mentions_only");
       const member = await storage.enqueueWrite((db) => {
+        ctx.verifyInTx?.(db);
         requireGoalExists(db, goalId);
         const cur = stmt(db, SQL_GET_MEMBER).get(goalId, agentId) as unknown as MemberRow | undefined;
         const nextState: BoardMemberState = state ?? cur?.state ?? "working";
@@ -154,9 +164,10 @@ export function createBoardHandlers(storage: StorageBackend, clock: Clock, watch
       return { member };
     },
 
-    "board.post": async (params: Record<string, unknown>): Promise<{ message: BoardMessageRecord; replayed: boolean }> => {
+    "board.post": async (params: Record<string, unknown>, ctx: RpcExecContext = TRUSTED_LOCAL_CTX): Promise<{ message: BoardMessageRecord; replayed: boolean }> => {
       const goalId = requireNonEmptyString(params.goal_id, "goal_id");
-      const sender = requireName(params.sender, "sender");
+      const rawSender = optionalString(params.sender, "sender");
+      const sender = validateBoundActor(resolveBoundPrincipal(ctx, rawSender, "sender", true)!, "sender", ctx);
       const channel = optName(params.channel, "channel") ?? "main";
       const mentions = parseUnique(params.mentions, "mentions", parseMention) ?? [];
       const kind = optionalEnum(params.kind, "kind", BOARD_MESSAGE_KINDS) ?? "update";
@@ -169,12 +180,18 @@ export function createBoardHandlers(storage: StorageBackend, clock: Clock, watch
       const ifChannelSeq = optionalNonNegativeInt(params.if_channel_seq, "if_channel_seq");
       const effectId = optionalString(params.effect_id, "effect_id");
       const strictMentions = optionalBoolean(params.strict_mentions, "strict_mentions", true);
-      const digest = effectId !== null ? sha256Hex(canonicalJson({ op: "board.post", goal_id: goalId, sender, channel, mentions, kind, refs, artifacts, visibility, body })) : null;
+      const digestInput: Record<string, unknown> = {
+        op: "board.post", goal_id: goalId, channel, mentions, kind, refs, artifacts, visibility, body,
+      };
+      if (rawSender !== null) digestInput.sender = rawSender;
+      const digest = effectId !== null ? sha256Hex(canonicalJson(digestInput)) : null;
+      const binding = receiptBindingFromCtx("board.post", ctx);
 
       let committedNotice: BoardCommitNotice | null = null;
       const result = await storage.enqueueWrite((db) => {
+        ctx.verifyInTx?.(db);
         if (effectId !== null && digest !== null) {
-          const replayed = checkIdempotencyReceipt<{ message: BoardMessageRecord }>(db, effectId, digest);
+          const replayed = checkIdempotencyReceipt<{ message: BoardMessageRecord }>(db, effectId, digest, binding);
           if (replayed) return { message: replayed.message, replayed: true };
         }
         requireGoalExists(db, goalId);
@@ -200,14 +217,14 @@ export function createBoardHandlers(storage: StorageBackend, clock: Clock, watch
         const message: BoardMessageRecord = { seq, goal_id: goalId, channel, sender, mentions, kind, refs, artifacts, visibility, body, effect_id: effectId, created_at_ms: now };
         committedNotice = { type: "board.posted", seq, goal_id: goalId, channel, sender, mentions, visibility };
         storage.recordCommitNotice?.(committedNotice);
-        if (effectId !== null && digest !== null) storeIdempotencyReceipt(db, effectId, digest, { message }, now);
+        if (effectId !== null && digest !== null) storeIdempotencyReceipt(db, effectId, digest, { message }, now, binding);
         return { message, replayed: false };
       });
       if (!result.replayed && committedNotice !== null && typeof storage.recordCommitNotice !== "function") activeWatchHub.notifyBoardCommit([committedNotice]);
       return result;
     },
 
-    "board.read": async (params: Record<string, unknown>) => {
+    "board.read": async (params: Record<string, unknown>, ctx: RpcExecContext = TRUSTED_LOCAL_CTX) => {
       const goalId = requireNonEmptyString(params.goal_id, "goal_id");
       const agentId = optName(params.agent_id, "agent_id");
       const channel = optName(params.channel, "channel", true) ?? "*";
@@ -262,11 +279,15 @@ export function createBoardHandlers(storage: StorageBackend, clock: Clock, watch
         }
         return { messages, head_seq: headSeq, cursor_seq: cursorSeq, has_more: hasMore };
       };
-      return advanceCursor && agentId !== null && !isSeqsMode ? storage.enqueueWrite(execRead) : storage.read(execRead);
+      return advanceCursor && agentId !== null && !isSeqsMode
+        ? storage.enqueueWrite((db) => { ctx.verifyInTx?.(db); return execRead(db); })
+        : storage.read(execRead);
     },
 
-    "board.watch": async (params: Record<string, unknown>) => {
-      const goalId = requireNonEmptyString(params.goal_id, "goal_id"), agentId = requireName(params.agent_id, "agent_id");
+    "board.watch": async (params: Record<string, unknown>, ctx: RpcExecContext = TRUSTED_LOCAL_CTX) => {
+      const goalId = requireNonEmptyString(params.goal_id, "goal_id");
+      const rawAgentId = requireNonEmptyString(params.agent_id, "agent_id");
+      const agentId = validateBoundActor(rawAgentId, "agent_id", ctx);
       const explicitCh = parseUnique(params.channels, "channels", (v, f) => requireName(v, f, true), { nonEmpty: true });
       const explicitAfter = optionalNonNegativeInt(params.after_seq, "after_seq"), explicitMO = optBool(params.mentions_only, "mentions_only");
       const visibilityFilter = optionalEnum(params.visibility_filter, "visibility_filter", BOARD_VISIBILITY_FILTERS) ?? "all";
@@ -277,6 +298,7 @@ export function createBoardHandlers(storage: StorageBackend, clock: Clock, watch
       if (activeWatchHub.activeCount >= activeWatchHub.maxWaiters) throw new LoopdError("UNAVAILABLE", `Maximum concurrent watchers (${activeWatchHub.maxWaiters}) reached`, { max_waiters: activeWatchHub.maxWaiters });
 
       const parked = await storage.enqueueWrite((db) => {
+        ctx.verifyInTx?.(db);
         requireGoalExists(db, goalId);
         const cur = stmt(db, SQL_GET_MEMBER).get(goalId, agentId) as unknown as MemberRow | undefined;
         if (cur?.state === "killed") throw new LoopdError("CONFLICT", `Board member ${agentId} is killed`, { goal_id: goalId, agent_id: agentId });
@@ -329,9 +351,10 @@ export function createBoardHandlers(storage: StorageBackend, clock: Clock, watch
         const waitingHuman: Array<{ id: string; title: string; wait_spec: WaitSpec | null }> = [];
         const waitingExternal: Array<{ id: string; title: string; wait_spec: WaitSpec | null }> = [];
         const claimedByOwner = new Map<string, string[]>();
+        const goalRunnable = isGoalRunnable(g.status);
         for (const t of taskRows) {
           counts[t.status] += 1;
-          if (t.status === "pending" && t.not_before_ms <= now && t.attempt_count < t.max_attempts && !(depsByTask.get(t.id) ?? []).some((d) => statusById.get(d) !== "completed")) readyIds.push(t.id);
+          if (goalRunnable && t.status === "pending" && t.not_before_ms <= now && t.attempt_count < t.max_attempts && !(depsByTask.get(t.id) ?? []).some((d) => statusById.get(d) !== "completed")) readyIds.push(t.id);
           else if (t.status === "claimed") { claimed.push({ id: t.id, title: t.title, owner: t.owner }); if (t.owner) pushMap(claimedByOwner, t.owner, t.id); }
           else if (t.status === "waiting_human") waitingHuman.push({ id: t.id, title: t.title, wait_spec: parseStoredWaitSpec(t.wait_spec_json) });
           else if (t.status === "waiting_external") waitingExternal.push({ id: t.id, title: t.title, wait_spec: parseStoredWaitSpec(t.wait_spec_json) });

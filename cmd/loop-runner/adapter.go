@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"regexp"
 	"strconv"
 	"strings"
@@ -14,10 +15,13 @@ import (
 
 type Task struct {
 	ID, Title, Status, Role string
-	GoalID                  string   `json:"goal_id"`
-	Tags                    []string `json:"tags"`
-	AttemptCount            int      `json:"attempt_count"`
-	Payload                 M
+	GoalID                  string             `json:"goal_id"`
+	Tags                    []string           `json:"tags"`
+	DependsOn               []string           `json:"depends_on"`
+	AttemptCount            int                `json:"attempt_count"`
+	Payload                 M                  `json:"payload"`
+	Result                  M                  `json:"result"`
+	Candidate               *CandidateManifest `json:"candidate"`
 }
 type Outcome struct {
 	Status, FailureClass, Reason, Output, Stderr string
@@ -34,11 +38,29 @@ var (
 		st, fc, rsn string
 	}{
 		{regexp.MustCompile(`(?i)context_length|maximum context length|max_tokens|output_budget_exhausted`), "handover", "retryable", "context_handover"},
-		{regexp.MustCompile(`(?i)\b401\b|invalid_api_key|insufficient_quota|usage_limit_exceeded|unsupported_model|failed to authenticate|oauth.*expired|model.*is not supported`), "failed", "fatal", "fatal_host_error"},
-		{regexp.MustCompile(`(?i)\b429\b|rate[ _]limit|too many requests`), "failed", "retryable", "rate_limited"},
-		{regexp.MustCompile(`(?i)\b50[0-4]\b|-32001|overloaded|at capacity|stream_disconnected|executor_timeout|timed? ?out`), "failed", "retryable", "transient_host_error"},
+		{regexp.MustCompile(`(?i)(?:http(?:/\d(?:\.\d)?)?\s+401\b|status(?:\s+code)?\s*[:=]?\s*401\b|\b401\s+(?:unauthorized|invalid_api_key|authentication))|invalid_api_key|insufficient_quota|usage_limit_exceeded|unsupported_model|failed to authenticate|oauth.*expired|model.*is not supported`), "failed", "fatal", "fatal_host_error"},
+		{regexp.MustCompile(`(?i)(?:http(?:/\d(?:\.\d)?)?\s+429\b|status(?:\s+code)?\s*[:=]?\s*429\b|\b429\s+(?:rate|too many))|rate[ _]limit|too many requests`), "failed", "retryable", "rate_limited"},
+		{regexp.MustCompile(`(?i)(?:http(?:/\d(?:\.\d)?)?\s+50[0-4]\b|status(?:\s+code)?\s*[:=]?\s*50[0-4]\b)|-32001|overloaded|at capacity|stream_disconnected|executor_timeout|timed? ?out`), "failed", "retryable", "transient_host_error"},
 	}
 )
+
+// filterCredentialEnv strips daemon/client credential variables from any env slice.
+func filterCredentialEnv(base []string, extra ...string) []string {
+	env := make([]string, 0, len(base)+len(extra))
+	for _, kv := range base {
+		k, _, _ := strings.Cut(kv, "=")
+		if k == "LOOPD_AUTH_TOKEN" || k == "LOOPD_ADMIN_TOKEN" {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env, extra...)
+}
+
+// sanitizedSubprocessEnv copies os.Environ() while stripping daemon/client credential variables.
+func sanitizedSubprocessEnv(extra ...string) []string {
+	return filterCredentialEnv(os.Environ(), extra...)
+}
 
 func BuildAdapterCmd(adapter, dir, cmdTpl string, task Task) ([]string, string, error) {
 	p, _ := task.Payload["prompt"].(string)
@@ -68,6 +90,7 @@ func BuildAdapterCmd(adapter, dir, cmdTpl string, task Task) ([]string, string, 
 	}
 	return nil, "", fmt.Errorf("unsupported adapter %q (want codex|claude|cmd)", adapter)
 }
+
 func ParseRetryAfterS(text string) int {
 	if m := reRetryAfter.FindStringSubmatch(text); len(m) == 2 {
 		n, _ := strconv.Atoi(m[1])
@@ -82,15 +105,109 @@ func ParseRetryAfterS(text string) int {
 	}
 	return 0
 }
+
+// extractStructuredErrorText pulls error fields from JSON / NDJSON stdout lines so
+// random numbers in ordinary stdout prose (e.g., "401 items") do not poison host error classification.
+func extractStructuredErrorText(stdout string) string {
+	trimmed := strings.TrimSpace(stdout)
+	if trimmed == "" {
+		return ""
+	}
+	var parts []string
+	collectObj := func(obj map[string]any) {
+		isErrObj := false
+		if b, ok := obj["is_error"].(bool); ok && b {
+			isErrObj = true
+		}
+		if t, ok := obj["type"].(string); ok && strings.Contains(strings.ToLower(t), "error") {
+			isErrObj = true
+		}
+		if _, ok := obj["error"]; ok {
+			isErrObj = true
+		}
+		if _, ok := obj["code"]; ok {
+			isErrObj = true
+		}
+		if _, ok := obj["reason"]; ok {
+			isErrObj = true
+		}
+		if !isErrObj {
+			return
+		}
+		for _, k := range []string{"error", "code", "reason", "message", "detail", "result"} {
+			v, exists := obj[k]
+			if !exists || v == nil {
+				continue
+			}
+			switch x := v.(type) {
+			case string:
+				if strings.TrimSpace(x) != "" {
+					parts = append(parts, x)
+				}
+			case float64:
+				parts = append(parts, strconv.FormatInt(int64(x), 10))
+			default:
+				if b, err := json.Marshal(x); err == nil {
+					parts = append(parts, string(b))
+				}
+			}
+		}
+	}
+
+	if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") {
+		var obj map[string]any
+		if json.Unmarshal([]byte(trimmed), &obj) == nil {
+			collectObj(obj)
+		}
+	}
+	for _, line := range strings.Split(trimmed, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var obj map[string]any
+		if json.Unmarshal([]byte(line), &obj) == nil {
+			collectObj(obj)
+		}
+	}
+	return strings.Join(parts, "\n")
+}
+
 func ClassifyOutcome(res ProcResult) Outcome {
 	if res.ExitCode == 0 && res.Err == nil && !res.Killed {
 		return Outcome{Status: "completed", Reason: "ok", Output: res.Stdout, Stderr: res.Stderr, Truncated: res.Truncated}
 	}
-	out := Outcome{Status: "outcome_unknown", FailureClass: "outcome_unknown", Reason: "unrecognized_host_outcome", Output: res.Stdout, Stderr: res.Stderr, ExitCode: res.ExitCode, Truncated: res.Truncated}
-	raw := fmt.Sprintf("%s\n%s\n%v", res.Stdout, res.Stderr, res.Err)
-	out.RetryAfterS = ParseRetryAfterS(raw)
+	out := Outcome{
+		Status:       "outcome_unknown",
+		FailureClass: "outcome_unknown",
+		Reason:       "unrecognized_host_outcome",
+		Output:       res.Stdout,
+		Stderr:       res.Stderr,
+		ExitCode:     res.ExitCode,
+		Truncated:    res.Truncated,
+	}
+	if !res.Killed && res.ExitCode == -1 && (errors.Is(res.Err, exec.ErrNotFound) || errors.Is(res.Err, os.ErrNotExist) || errors.Is(res.Err, os.ErrPermission)) {
+		out.Status, out.FailureClass, out.Reason = "failed", "fatal", "fatal_host_error"
+		return out
+	}
+	if errors.Is(res.Err, exec.ErrWaitDelay) {
+		out.Reason = "wait_delay_exceeded"
+		return out
+	}
+
+	errStr := ""
+	if res.Err != nil {
+		errStr = res.Err.Error()
+	}
+	structuredOut := extractStructuredErrorText(res.Stdout)
+	errSurface := strings.TrimSpace(strings.Join([]string{res.Stderr, errStr, structuredOut}, "\n"))
+	out.RetryAfterS = ParseRetryAfterS(errSurface)
+	if errors.Is(res.Err, context.DeadlineExceeded) {
+		out.Status, out.FailureClass, out.Reason = "failed", "retryable", "transient_host_error"
+		return out
+	}
 	for _, r := range failRules {
-		if r.re.MatchString(raw) || (r.rsn == "rate_limited" && out.RetryAfterS > 0) || (r.rsn == "transient_host_error" && errors.Is(res.Err, context.DeadlineExceeded)) {
+		if r.re.MatchString(errSurface) || (r.rsn == "rate_limited" && out.RetryAfterS > 0) {
 			out.Status, out.FailureClass, out.Reason = r.st, r.fc, r.rsn
 			return out
 		}

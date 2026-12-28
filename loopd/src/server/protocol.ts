@@ -12,6 +12,8 @@ export const PROTOCOL_ERROR_CODES: ReadonlySet<string> = new Set([
   "GATE_FAILED",
   "METHOD_NOT_FOUND",
   "PRECONDITION_FAILED",
+  "UNAUTHENTICATED",
+  "PERMISSION_DENIED",
   "UNAUTHORIZED",
   "UNAVAILABLE",
   "TIMEOUT",
@@ -24,6 +26,7 @@ export interface RpcRequest {
   id: RpcId;
   method: string;
   params: Record<string, unknown>;
+  auth_token?: string;
 }
 
 export interface RpcErrorObject {
@@ -227,14 +230,48 @@ export function parseRpcRequest(rawLine: string): ParsedRequestLine {
     };
   }
 
-  return {
-    ok: true,
-    request: {
-      id,
-      method: rawMethod,
-      params,
-    },
-  };
+  if (Object.prototype.hasOwnProperty.call(params, "auth_token")) {
+    return {
+      ok: false,
+      response: makeErrorResponse(
+        id,
+        "INVALID_ARGUMENT",
+        "auth_token must be supplied at top-level request envelope, not inside params",
+      ),
+    };
+  }
+  if (Object.prototype.hasOwnProperty.call(params, "request_digest")) {
+    return {
+      ok: false,
+      response: makeErrorResponse(
+        id,
+        "INVALID_ARGUMENT",
+        "request_digest is server-derived and cannot be supplied in params",
+      ),
+    };
+  }
+
+  const rawAuthToken = parsed["auth_token"];
+  let authToken: string | undefined;
+  if (rawAuthToken !== undefined) {
+    if (typeof rawAuthToken !== "string") {
+      return {
+        ok: false,
+        response: makeErrorResponse(
+          id,
+          "INVALID_ARGUMENT",
+          "Request 'auth_token' must be a string",
+        ),
+      };
+    }
+    authToken = rawAuthToken;
+  }
+
+  const request: RpcRequest = authToken !== undefined
+    ? { id, method: rawMethod, params, auth_token: authToken }
+    : { id, method: rawMethod, params };
+
+  return { ok: true, request };
 }
 
 export function parseRpcResponse(rawLine: string): RpcResponse {

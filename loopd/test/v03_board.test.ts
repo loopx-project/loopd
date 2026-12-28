@@ -63,8 +63,8 @@ CREATE TABLE verifier_results (id TEXT PRIMARY KEY, gate_id TEXT NOT NULL REFERE
 CREATE TABLE idempotency_receipts (effect_id TEXT PRIMARY KEY, request_digest TEXT NOT NULL, response_json TEXT NOT NULL, created_at_ms INTEGER NOT NULL);
 `;
 
-test("schema v4: lossless v2->v4 migration, 15 tables, 42 primitive RPCs, and SQLite CHECK bounds", async () => {
-  assert.equal(SCHEMA_VERSION, 4);
+test("schema v5: lossless v2->v5 migration, 15 tables, 42 primitive RPCs, and SQLite CHECK bounds", async () => {
+  assert.equal(SCHEMA_VERSION, 5);
   assert.equal(SCHEMA_TABLES.length, 15);
   assert.equal(PRIMITIVE_METHODS.length, 42);
   for (const m of ["board.register", "board.post", "board.read", "board.watch", "board.snapshot"]) {
@@ -468,7 +468,7 @@ test("board.snapshot: complete State-Panel-First view (roster, leases, DAG, budg
   } finally { await wal.close(); }
 });
 
-test("daemon UDS: schema_version=4 health and immediate UNAVAILABLE abort of parked board.watch on shutdown", async () => {
+test("daemon UDS: schema_version=5 health and immediate UNAVAILABLE abort of parked board.watch on shutdown", async () => {
   const dir = makeTempDir();
   const socketPath = path.join(dir, "loopd.sock");
   const dbPath = path.join(dir, "loopd.sqlite");
@@ -483,7 +483,7 @@ test("daemon UDS: schema_version=4 health and immediate UNAVAILABLE abort of par
       if (health.ok) {
         const res = health.result as Record<string, unknown>;
         assert.equal(res["protocol_version"], PROTOCOL_VERSION);
-        assert.equal(res["schema_version"], 4);
+        assert.equal(res["schema_version"], 5);
       }
       await client.call("goal.create", { id: "g-uds", title: "UDS Board", status: "active" });
       await client.call("board.register", { goal_id: "g-uds", agent_id: "a1" });

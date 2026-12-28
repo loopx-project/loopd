@@ -75,7 +75,7 @@ test("task v0.2 fields, not_before_ms gating in task.list(ready_only) & task.cla
     assert.deepEqual(TASK_STATUSES, [
       "pending", "claimed", "waiting_external", "waiting_human", "completed", "failed", "superseded",
     ]);
-    await router.dispatch("goal.create", { id: "g1", title: "Gating goal" });
+    await router.dispatch("goal.create", { id: "g1", title: "Gating goal", status: "active" });
 
     // Validation errors on invalid max_attempts / not_before_ms
     await expectLoopdError(
@@ -144,7 +144,7 @@ test("task v0.2 fields, not_before_ms gating in task.list(ready_only) & task.cla
 test("task.fail(auto_requeue): retryable exponential backoff, explicit delay/not_before, fatal/unknown/exhaustion, v0.1 compat", async () => {
   const { router, db, setClock, advanceClock } = createTestEnv(100_000);
   try {
-    await router.dispatch("goal.create", { id: "g1", title: "Retry goal" });
+    await router.dispatch("goal.create", { id: "g1", title: "Retry goal", status: "active" });
 
     // 1. Default auto_requeue=false preserves v0.1 behavior even for retryable
     await router.dispatch("task.add", { id: "t-compat", goal_id: "g1", title: "Compat" });
@@ -271,7 +271,7 @@ test("task.fail(auto_requeue): retryable exponential backoff, explicit delay/not
 test("task.wait: validation, lease release/keep, and sibling DAG branch independence", async () => {
   const { router, db } = createTestEnv(50_000);
   try {
-    await router.dispatch("goal.create", { id: "g1", title: "DAG wait goal" });
+    await router.dispatch("goal.create", { id: "g1", title: "DAG wait goal", status: "active" });
     await router.dispatch("task.add", { id: "root", goal_id: "g1", title: "Root" });
     await router.dispatch("task.add", { id: "b1", goal_id: "g1", title: "Branch 1 human", depends_on: ["root"] });
     await router.dispatch("task.add", { id: "b1_child", goal_id: "g1", title: "B1 downstream", depends_on: ["b1"] });
@@ -321,7 +321,7 @@ test("task.wait: validation, lease release/keep, and sibling DAG branch independ
     assert.equal(b1Lease.owner, null);
     assert.equal(b1Lease.fencing_token, 1);
 
-    // Move leased claimed b2 -> waiting_external with release_lease=false (preserves owner/token/lease)
+    // Move leased claimed b2 -> waiting_external (v0.5 Sec 5.2: claimed exit clears active ownership & releases matching lease)
     await router.dispatch("lease.acquire", { resource_key: "task:b2", owner: "w2", ttl_ms: 10_000 });
     await router.dispatch("task.claim", { id: "b2", owner: "w2", fencing_token: 1 });
     const waitB2 = (await router.dispatch("task.wait", {
@@ -334,8 +334,9 @@ test("task.wait: validation, lease release/keep, and sibling DAG branch independ
     })) as { task: TaskRecord };
     assert.equal(waitB2.task.status, "waiting_external");
     assert.equal(waitB2.task.not_before_ms, 70_000);
-    assert.equal(waitB2.task.owner, "w2");
-    assert.equal(waitB2.task.lease_fencing_token, 1);
+    assert.equal(waitB2.task.owner, null);
+    assert.equal(waitB2.task.lease_fencing_token, null);
+    assert.equal(waitB2.task.last_owner, "w2");
 
     // Sibling DAG independence: b3 MUST stay runnable while b1 is waiting_human & b2 is waiting_external!
     const ready = (await router.dispatch("task.list", { goal_id: "g1", ready_only: true })) as { tasks: TaskRecord[] };
@@ -367,7 +368,7 @@ test("task.wait: validation, lease release/keep, and sibling DAG branch independ
 test("task.requeue: handover Slot Refill preserves retry budget, failed/waiting rules, force & reset_attempts", async () => {
   const { router, db, setClock } = createTestEnv(200_000);
   try {
-    await router.dispatch("goal.create", { id: "g1", title: "Requeue goal" });
+    await router.dispatch("goal.create", { id: "g1", title: "Requeue goal", status: "active" });
 
     // 1. Handover (Slot Refill) with max_attempts=1 never burns retry budget across repeated handovers
     await router.dispatch("task.add", { id: "t-handover", goal_id: "g1", title: "Long task", max_attempts: 1 });
@@ -501,37 +502,38 @@ test("lease.sweep_expired: atomic reclamation orphans turns, releases reservatio
       "INSERT INTO budget_reservations (effect_id, goal_id, turn_id, units, status, request_digest, created_at_ms) VALUES (?, 'g1', 'turn-1', 35, 'active', ?, ?)",
     ).run("res-turn-1", sha256Hex("res-turn-1"), 1_000_000);
 
-    // Expire leases and sweep atomically
+    // Expire leases and sweep atomically (task:t-wait lease was already atomically released on claimed task.wait per Sec 5.2)
     setClock(1_002_500);
     const sweep1 = (await router.dispatch("lease.sweep_expired", { backoff_ms: 5_000 })) as SweepExpiredResult;
-    assert.equal(sweep1.swept, 3);
-    assert.deepEqual(sweep1.resource_keys, ["misc:lock", "task:t-wait", "task:t1"]);
+    assert.equal(sweep1.swept, 2);
+    assert.deepEqual(sweep1.resource_keys, ["misc:lock", "task:t1"]);
     assert.deepEqual(sweep1.reclaimed_tasks, ["t1"]);
     assert.deepEqual(sweep1.orphaned_turns, ["turn-1"]);
     assert.equal(sweep1.released_reservations, 1);
     assert.deepEqual(sweep1.resumed_tasks, []);
     assert.deepEqual(sweep1.resumed_goals, []);
 
-    // Verify turn-1 orphaned as outcome_unknown & turn-done stayed immutable
+    // Verify turn-1 orphaned as outcome_unknown/lease_expired & turn-done stayed immutable
     const t1Turn = db
       .prepare("SELECT status, failure_class, progress_made, settled_at_ms FROM turns WHERE id = 'turn-1'")
       .get() as { status: string; failure_class: string; progress_made: number; settled_at_ms: number };
     assert.deepEqual({ ...t1Turn }, {
       status: "outcome_unknown",
-      failure_class: "outcome_unknown",
+      failure_class: "lease_expired",
       progress_made: 0,
       settled_at_ms: 1_002_500,
     });
     const doneTurn = db.prepare("SELECT status FROM turns WHERE id = 'turn-done'").get() as { status: string };
     assert.equal(doneTurn.status, "completed");
 
-    // Verify reservation released & reserved_units restored to 0
+    // Verify reservation conservatively debited (settled) & reserved_units restored to 0, spent_units = 35
     const resRow = db.prepare("SELECT status, resolved_at_ms FROM budget_reservations WHERE effect_id = 'res-turn-1'").get() as {
       status: string; resolved_at_ms: number;
     };
-    assert.deepEqual({ ...resRow }, { status: "released", resolved_at_ms: 1_002_500 });
-    const budgetRow = db.prepare("SELECT reserved_units FROM budgets WHERE goal_id = 'g1'").get() as { reserved_units: number };
+    assert.deepEqual({ ...resRow }, { status: "settled", resolved_at_ms: 1_002_500 });
+    const budgetRow = db.prepare("SELECT spent_units, reserved_units FROM budgets WHERE goal_id = 'g1'").get() as { spent_units: number; reserved_units: number };
     assert.equal(budgetRow.reserved_units, 0);
+    assert.equal(budgetRow.spent_units, 35);
 
     // Verify task t1 reclaimed to pending with backoff 5_000 & t-wait stayed waiting_external
     const t1After1 = (await router.dispatch("task.get", { id: "t1" })) as { task: TaskRecord };
@@ -596,7 +598,7 @@ test("lease.sweep_expired: atomic reclamation orphans turns, releases reservatio
     };
     const kinds = ledger.events.map((e) => e.kind);
     assert.ok(kinds.includes("turn.orphaned"));
-    assert.ok(kinds.includes("budget.released"));
+    assert.ok(kinds.includes("budget.spent"));
     assert.ok(kinds.includes("circuit_breaker.tripped"));
     const reclaimedEvents = ledger.events.filter((e) => e.kind === "task.reclaimed");
     assert.equal(reclaimedEvents.length, 2);
@@ -699,7 +701,7 @@ test("lease.sweep_expired: wakes timer-only waiting_external tasks/goals and nev
 test("if_ledger_seq freshness gate rejects stale writes across all mutating task RPCs and permits fresh writes", async () => {
   const { router, db } = createTestEnv(800_000);
   try {
-    await router.dispatch("goal.create", { id: "g1", title: "Freshness goal" });
+    await router.dispatch("goal.create", { id: "g1", title: "Freshness goal", status: "active" });
     const seq1 = latestGoalSeq(db, "g1");
     assert.ok(seq1 >= 1);
 
@@ -786,7 +788,7 @@ test("if_ledger_seq freshness gate rejects stale writes across all mutating task
 test("lease.sweep_expired: exponential backoff scaling, backoff_ms=0, explicit now_ms, and task.supersede release_lease", async () => {
   const { router, db, setClock } = createTestEnv(10_000);
   try {
-    await router.dispatch("goal.create", { id: "g1", title: "Backoff & supersede goal" });
+    await router.dispatch("goal.create", { id: "g1", title: "Backoff & supersede goal", status: "active" });
     await router.dispatch("task.add", { id: "t-scale", goal_id: "g1", title: "Scale backoff", max_attempts: 5 });
 
     // Attempts 1, 2, 3 with base backoff_ms=1_000 -> +1_000, +2_000, +4_000
@@ -850,7 +852,7 @@ test("lease.sweep_expired: exponential backoff scaling, backoff_ms=0, explicit n
 test("review-v02 regressions: ready_only excludes exhausted tasks, cooperative wait & force requeue avoid deadlock, timer-wake clears kept lease", async () => {
   const { router, db, setClock, advanceClock } = createTestEnv(50_000);
   try {
-    await router.dispatch("goal.create", { id: "g1", title: "Regression goal" });
+    await router.dispatch("goal.create", { id: "g1", title: "Regression goal", status: "active" });
 
     // 1a. ready_only excludes any pending task whose attempt_count >= max_attempts (prevents runner spin-loop)
     await router.dispatch("task.add", { id: "t-exh-ready", goal_id: "g1", title: "Exhausted pending", max_attempts: 1 });
@@ -888,11 +890,12 @@ test("review-v02 regressions: ready_only excludes exhausted tasks, cooperative w
     })) as { task: TaskRecord };
     assert.equal(pw.task.attempt_count, 1);
 
-    // 1c. force=true requeue on exhausted failed task sets attempt_count = max_attempts - 1 so it is immediately ready & claimable
+    // 1c. v0.5 Sec 5.3: force=true does NOT bypass attempt exhaustion; reset_attempts=true is the sole explicit override!
     await router.dispatch("task.add", { id: "t-force-exh", goal_id: "g1", title: "Force exhausted", max_attempts: 1 });
     await router.dispatch("task.claim", { id: "t-force-exh", owner: "w1" });
     await router.dispatch("task.fail", { id: "t-force-exh", owner: "w1", failure_class: "retryable" });
-    const forcedExh = (await router.dispatch("task.requeue", { id: "t-force-exh", force: true })) as { task: TaskRecord };
+    await expectLoopdError(router.dispatch("task.requeue", { id: "t-force-exh", force: true }), "CONFLICT");
+    const forcedExh = (await router.dispatch("task.requeue", { id: "t-force-exh", reset_attempts: true })) as { task: TaskRecord };
     assert.equal(forcedExh.task.status, "pending");
     assert.equal(forcedExh.task.attempt_count, 0);
     const readyForced = (await router.dispatch("task.list", { goal_id: "g1", ready_only: true })) as { tasks: TaskRecord[] };
@@ -900,7 +903,7 @@ test("review-v02 regressions: ready_only excludes exhausted tasks, cooperative w
     const claimedForced = (await router.dispatch("task.claim", { id: "t-force-exh", owner: "w2" })) as { task: TaskRecord };
     assert.equal(claimedForced.task.attempt_count, 1);
 
-    // 2. lease.sweep_expired timer-wake clears stale owner, lease_fencing_token, and active kept lease (preserving monotonic token)
+    // 2. Claimed task.wait clears owner/token/lease immediately (Sec 5.2), and timer-wake resumes pending cleanly!
     setClock(100_000);
     await router.dispatch("task.add", { id: "tb", goal_id: "g1", title: "Keep lease wait", max_attempts: 1 });
     const lKeep = (await router.dispatch("lease.acquire", { resource_key: "task:tb", owner: "w-keep", ttl_ms: 60_000 })) as {
@@ -916,8 +919,9 @@ test("review-v02 regressions: ready_only excludes exhausted tasks, cooperative w
       fencing_token: 1,
       release_lease: false,
     })) as { task: TaskRecord };
-    assert.equal(waitingTb.task.owner, "w-keep");
-    assert.equal(waitingTb.task.lease_fencing_token, 1);
+    assert.equal(waitingTb.task.owner, null);
+    assert.equal(waitingTb.task.lease_fencing_token, null);
+    assert.equal(waitingTb.task.last_owner, "w-keep");
     assert.equal(waitingTb.task.attempt_count, 0);
 
     // Wake at +50ms (while 60s lease is still live!): owner/token/lease MUST all be cleared while preserving fencing_token=1!

@@ -90,6 +90,7 @@ describe("loopd/storage WAL Group Commit Engine", () => {
           "wait_spec_json",
           "max_no_progress_turns",
           "no_progress_streak",
+          "candidate_json",
         ],
         tasks: [
           "id",
@@ -110,6 +111,9 @@ describe("loopd/storage WAL Group Commit Engine", () => {
           "last_failure_class",
           "role",
           "tags_json",
+          "last_owner",
+          "last_owner_verified",
+          "candidate_json",
         ],
         task_deps: ["task_id", "depends_on_id"],
         leases: [
@@ -132,6 +136,7 @@ describe("loopd/storage WAL Group Commit Engine", () => {
           "failure_class",
           "progress_made",
           "runaway_state_json",
+          "worktree_path",
         ],
         ledger_events: [
           "seq",
@@ -203,6 +208,7 @@ describe("loopd/storage WAL Group Commit Engine", () => {
           "request_digest",
           "response_json",
           "created_at_ms",
+          "binding_json",
         ],
         board_members: [
           "goal_id",
@@ -238,6 +244,7 @@ describe("loopd/storage WAL Group Commit Engine", () => {
           "lease_token_sha256",
           "expires_at_ms",
           "updated_at_ms",
+          "issued_enforced",
         ],
       };
 
