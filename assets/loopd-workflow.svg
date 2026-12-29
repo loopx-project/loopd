@@ -73,7 +73,7 @@
   <rect x="0" y="0" width="1280" height="460" class="bg" />
 
   <!-- Header -->
-  <text x="24" y="31" class="title">loopd v0.4 — Multi-Worker Execution, Crash Recovery &amp; Independent Review</text>
+  <text x="24" y="31" class="title">loopd v0.5.1 — Multi-Worker Delivery, Crash Recovery &amp; Review</text>
   <text x="24" y="51" class="sub">Deterministic lifecycle from role-routed parallel worktrees to fail-closed verification, auto-reclaim, and runaway escalation</text>
   <rect x="976" y="16" width="280" height="28" rx="6" class="pill-top" />
   <text x="1116" y="34" text-anchor="middle" class="pill-top-t">5 Delivery Stages · 2 Fault-Recovery Loops</text>
@@ -116,7 +116,7 @@
 
     <rect x="276" y="128" width="234" height="46" rx="6" class="box-i" />
     <text x="286" y="145" class="bt">Worker-1 (--role-filter builder)</text>
-    <text x="286" y="162" class="bm">worktree-1 · codex/claude · -pgid</text>
+    <text x="286" y="162" class="bm">worktree-1 · codex/claude · PG</text>
 
     <rect x="276" y="180" width="234" height="46" rx="6" class="box-i" />
     <text x="286" y="197" class="bt">Worker-2 (--tag-filter backend)</text>
@@ -136,12 +136,12 @@
     <rect x="564" y="78" width="190" height="3.5" rx="1.75" fill="#0F766E" />
     <circle cx="572" cy="100" r="10.5" class="step-t" />
     <text x="572" y="104" text-anchor="middle" class="step-n">3</text>
-    <text x="589" y="104" class="st-title">Branch &amp; Evidence</text>
+    <text x="589" y="104" class="st-title">Ref &amp; Evidence</text>
     <line x1="552" y1="118" x2="766" y2="118" class="stage-div" />
 
     <rect x="562" y="128" width="194" height="42" rx="6" class="box-t" />
-    <text x="572" y="145" class="bt-mono">loopd-work/&lt;task&gt;</text>
-    <text x="572" y="161" class="bs">Preserved local git branch</text>
+    <text x="572" y="145" class="bt-mono">refs/loopd/recovery/*</text>
+    <text x="572" y="161" class="bs">Private ZERO_OID CAS ref</text>
 
     <rect x="562" y="178" width="194" height="42" rx="6" class="box-t" />
     <text x="572" y="195" class="bt-mono">artifact://sha256/…</text>
@@ -214,7 +214,7 @@
     <circle cx="354" cy="355" r="9" class="step-r" />
     <text x="354" y="359" text-anchor="middle" class="step-n">A</text>
     <text x="370" y="359" class="br-t">Built-in lease.sweep_expired</text>
-    <text x="348" y="378" class="bs">3s auto-reclaim (--sweep-interval-ms)</text>
+    <text x="348" y="378" class="bs">Auto-reclaim (--sweep-interval-ms)</text>
     <text x="348" y="396" class="bm">turn → outcome_unknown · old token stale</text>
 
     <!-- Arrow right-to-left -->
@@ -223,7 +223,7 @@
     <!-- F1-B: Atomic Backoff Requeue -->
     <rect x="24" y="336" width="282" height="74" rx="8" class="box-a-d" />
     <text x="38" y="357" class="ba-t">Atomic Backoff Requeue</text>
-    <text x="38" y="376" class="bs">Budget hold refunded · task requeued</text>
+    <text x="38" y="376" class="bs">Conservative debit · task requeued</text>
     <text x="38" y="395" class="bm">Fresh fencing_token++ stops split-brain</text>
 
     <!-- Return arrow up into Stage 1 -->
@@ -255,7 +255,7 @@
     <!-- F2-B: waiting_human -->
     <rect x="996" y="336" width="260" height="74" rx="8" class="box-p-d" />
     <text x="1010" y="357" class="bp-t">Escalate → waiting_human</text>
-    <text x="1010" y="376" class="bs">Preserves branches &amp; failure evidence</text>
+    <text x="1010" y="376" class="bs">Retains worktrees &amp; failure evidence</text>
     <text x="1010" y="395" class="bm">Resumes on human approve / redirect</text>
 
     <!-- Return arrow up into Stage 5 -->
@@ -266,6 +266,6 @@
   <!-- ==================== FOOTER INVARIANT STRIP ==================== -->
   <rect x="24" y="424" width="1232" height="24" rx="6" class="foot-bar" />
   <text x="640" y="440" text-anchor="middle" class="foot-t">
-    Hard Execution Invariants: <tspan class="foot-hi">-pgid</tspan> Zero Orphans · <tspan class="foot-hi">fencing_token++</tspan> Anti-Split-Brain · <tspan class="foot-hi">SELF_REVIEW_FORBIDDEN</tspan> · <tspan class="foot-hi">artifact://sha256</tspan> Evidence
+    Hard Invariants: <tspan class="foot-hi">Subreaper PG</tspan> · <tspan class="foot-hi">fencing_token++</tspan> · <tspan class="foot-hi">SELF_REVIEW_FORBIDDEN</tspan> · <tspan class="foot-hi">Candidate Barrier</tspan> · <tspan class="foot-hi">artifact://sha256</tspan>
   </text>
 </svg>
