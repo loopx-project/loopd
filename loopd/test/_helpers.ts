@@ -11,6 +11,7 @@ import {
   createPrimitivesRouter,
   sha256Hex,
   type AuthLeaseResult,
+  type BudgetStatusRecord,
   type GoalRecord,
   type PrimitivesRouterOptions,
   type StorageBackend,
@@ -101,7 +102,7 @@ export interface RouterHelpers {
   err(method: string, params: Record<string, unknown>, code: string, reason?: string, authToken?: string): Promise<LoopdError>;
   getGoal(id: string, authToken?: string): Promise<GoalRecord>;
   getTask(id: string, authToken?: string): Promise<TaskRecord>;
-  getBudget(goalId: string, authToken?: string): Promise<{ limit_units: number; spent_units: number; reserved_units: number; remaining_units: number }>;
+  getBudget(goalId: string, authToken?: string): Promise<BudgetStatusRecord>;
   acquireAndClaim(
     taskId: string,
     owner: string | undefined,
@@ -127,7 +128,7 @@ function attachRouterHelpers(router: PrimitivesRouter): RouterHelpers {
   const getGoal = async (id: string, authToken?: string) => (await call<{ goal: GoalRecord }>("goal.get", { id }, authToken)).goal;
   const getTask = async (id: string, authToken?: string) => (await call<{ task: TaskRecord }>("task.get", { id }, authToken)).task;
   const getBudget = async (goalId: string, authToken?: string) =>
-    (await call<{ budget: { limit_units: number; spent_units: number; reserved_units: number; remaining_units: number } }>("budget.status", { goal_id: goalId }, authToken)).budget;
+    (await call<{ budget: BudgetStatusRecord }>("budget.status", { goal_id: goalId }, authToken)).budget;
 
   const acquireAndClaim = async (taskId: string, owner: string | undefined, ttlMs = 10_000, authToken?: string) => {
     const lParams: Record<string, unknown> = { resource_key: `task:${taskId}`, ttl_ms: ttlMs };

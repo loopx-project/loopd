@@ -49,6 +49,8 @@ function rowToBudget(row: BudgetRow): BudgetStatusRecord {
     goal_id: row.goal_id, limit_units: row.limit_units, spent_units: row.spent_units,
     reserved_units: row.reserved_units,
     remaining_units: Math.max(0, row.limit_units - row.spent_units - row.reserved_units),
+    overrun_units: Math.max(0, row.spent_units - row.limit_units),
+    over_budget: row.spent_units > row.limit_units,
     updated_at_ms: row.updated_at_ms,
   };
 }
@@ -69,7 +71,7 @@ function loadBudgetOrThrow(db: DatabaseSync, goalId: string): BudgetRow {
 }
 
 function assertWithinBudget(row: BudgetRow, effectiveReserved: number, units: number, settledReserved?: number): void {
-  if (row.spent_units + effectiveReserved + units <= row.limit_units) return;
+  if (units <= row.limit_units - row.spent_units - effectiveReserved) return;
   const details: Record<string, unknown> = {
     goal_id: row.goal_id, limit_units: row.limit_units, spent_units: row.spent_units,
     reserved_units: row.reserved_units, requested_units: units,
@@ -133,7 +135,7 @@ export function createBudgetHandlers(storage: StorageBackend, clock: Clock) {
       if (!reserve) {
         const budget = storage.read((db) => rowToBudget(loadBudgetOrThrow(db, goalId)));
         return {
-          admitted: budget.spent_units + budget.reserved_units + units <= budget.limit_units,
+          admitted: units <= budget.limit_units - budget.spent_units - budget.reserved_units,
           requested_units: units, remaining_units: budget.remaining_units, budget,
         };
       }
@@ -223,6 +225,7 @@ export function createBudgetHandlers(storage: StorageBackend, clock: Clock) {
       const explicitEffectRef = optionalString(params.effect_ref, "effect_ref");
       const reservationEffectId = optionalString(params.reservation_effect_id, "reservation_effect_id");
       const kind = optionalString(params.kind, "kind") ?? "spend";
+      const allowOverrun = optionalBoolean(params.allow_overrun, "allow_overrun", false);
       const metaRaw = params.meta ?? params.metadata;
       const meta = metaRaw !== undefined && metaRaw !== null ? optionalObject(metaRaw, "meta") : undefined;
 
@@ -235,6 +238,7 @@ export function createBudgetHandlers(storage: StorageBackend, clock: Clock) {
         op: "budget.spend", goal_id: goalId, turn_id: turnId, todo_id: todoId,
         replan_id: replanId, effect_ref: effectRef, units, kind,
       };
+      if (allowOverrun) digestInput.allow_overrun = true;
       if (meta !== undefined) digestInput.meta = meta;
       if (reservationEffectId !== null) digestInput.reservation_effect_id = reservationEffectId;
       const requestDigest = sha256Hex(canonicalJson(digestInput));
@@ -255,23 +259,44 @@ export function createBudgetHandlers(storage: StorageBackend, clock: Clock) {
             .get(reservationEffectId) as { effect_id: string; goal_id: string; turn_id: string | null; units: number; status: BudgetReservationStatus } | undefined;
           if (!resRow) throw new LoopdError("NOT_FOUND", `Budget reservation not found: ${reservationEffectId}`, { reservation_effect_id: reservationEffectId });
           assertTurnOwnershipIfEnforced(db, ctx, resRow.turn_id);
+          if (allowOverrun && ctx.authMode === "enforce" && resRow.turn_id === null) {
+            assertPersistedOwnership(ctx, null, `budget_reservation:${reservationEffectId}`);
+          }
           if (resRow.goal_id !== goalId || resRow.status !== "active") {
             throw new LoopdError("CONFLICT", `Budget reservation ${reservationEffectId} cannot be settled for goal ${goalId} (status=${resRow.status})`, {
               reservation_effect_id: reservationEffectId, goal_id: goalId, reservation_goal_id: resRow.goal_id, status: resRow.status,
             });
           }
+          if (allowOverrun && turnId !== null && resRow.turn_id !== turnId) {
+            throw new LoopdError("CONFLICT", `Budget reservation ${reservationEffectId} belongs to turn ${resRow.turn_id ?? "none"}, not ${turnId}`, {
+              reason: "RESERVATION_TURN_MISMATCH", reservation_effect_id: reservationEffectId, turn_id: turnId, reservation_turn_id: resRow.turn_id,
+            });
+          }
           resUnits = resRow.units;
           settleMode = "by_effect";
-        } else if (turnId !== null && budgetRow.reserved_units > 0) {
+        } else if (turnId !== null && (allowOverrun || budgetRow.reserved_units > 0)) {
           const activeRows = prepareCached(db, "SELECT units FROM budget_reservations WHERE goal_id = ? AND turn_id = ? AND status = 'active'")
             .all(goalId, turnId) as unknown as Array<{ units: number }>;
           for (const row of activeRows) resUnits += row.units;
           if (activeRows.length > 0) settleMode = "by_turn";
         }
 
-        // CRITICAL NO DOUBLE-COUNT CHECK: subtract reservations being settled before checking cap.
+        // CRITICAL NO DOUBLE-COUNT CHECK: subtract reservations being settled before checking cap or overflow.
         const effectiveReserved = Math.max(0, budgetRow.reserved_units - resUnits);
-        assertWithinBudget(budgetRow, effectiveReserved, units, resUnits);
+        if (allowOverrun) {
+          if (settleMode === "none") {
+            throw new LoopdError("CONFLICT", "ACTIVE_RESERVATION_REQUIRED", {
+              reason: "ACTIVE_RESERVATION_REQUIRED", goal_id: goalId, turn_id: turnId,
+            });
+          }
+          if (units > Number.MAX_SAFE_INTEGER - budgetRow.spent_units - effectiveReserved) {
+            throw new LoopdError("INVALID_ARGUMENT", "Budget total exceeds safe integer range", {
+              field: "units", reason: "BUDGET_UNITS_OVERFLOW",
+            });
+          }
+        } else {
+          assertWithinBudget(budgetRow, effectiveReserved, units, resUnits);
+        }
 
         const now = clock();
         if (settleMode === "by_effect") {
@@ -286,12 +311,15 @@ export function createBudgetHandlers(storage: StorageBackend, clock: Clock) {
         prepareCached(db, "INSERT INTO budget_entries (effect_id, goal_id, turn_id, todo_id, replan_id, effect_ref, units, kind, request_digest, voided, created_at_ms) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)")
           .run(effectId, goalId, turnId, todoId, replanId, effectRef, units, kind, requestDigest, now);
 
+        const budget = rowToBudget({ ...budgetRow, spent_units: nextSpent, reserved_units: effectiveReserved, updated_at_ms: now });
         appendLedgerEvent(db, {
           goal_id: goalId, turn_id: turnId, kind: "budget.spent",
           payload: {
             effect_id: effectId, effect_ref: effectRef, todo_id: todoId, replan_id: replanId,
             units, kind, spent_units: nextSpent, reserved_units: effectiveReserved,
-            settled_reserved_units: resUnits, limit_units: budgetRow.limit_units, request_digest: requestDigest,
+            settled_reserved_units: resUnits, limit_units: budgetRow.limit_units,
+            allow_overrun: allowOverrun, overrun_units: budget.overrun_units, over_budget: budget.over_budget,
+            request_digest: requestDigest,
           },
           digest: requestDigest, created_at_ms: now,
         });
@@ -301,8 +329,7 @@ export function createBudgetHandlers(storage: StorageBackend, clock: Clock) {
             effect_id: effectId, effect_ref: effectRef, goal_id: goalId, turn_id: turnId,
             todo_id: todoId, replan_id: replanId, units, kind, request_digest: requestDigest, voided: false, created_at_ms: now,
           },
-          budget: rowToBudget({ ...budgetRow, spent_units: nextSpent, reserved_units: effectiveReserved, updated_at_ms: now }),
-          settled_reserved_units: resUnits, request_digest: requestDigest, replayed: false,
+          budget, settled_reserved_units: resUnits, request_digest: requestDigest, replayed: false,
         };
         storeIdempotencyReceipt(db, effectId, requestDigest, response, now, binding);
         return response;

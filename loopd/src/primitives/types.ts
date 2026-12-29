@@ -218,7 +218,8 @@ export interface LedgerEventRecord {
 
 export interface BudgetStatusRecord {
   goal_id: string; limit_units: number; spent_units: number;
-  reserved_units: number; remaining_units: number; updated_at_ms: number;
+  reserved_units: number; remaining_units: number;
+  overrun_units: number; over_budget: boolean; updated_at_ms: number;
 }
 
 export interface BudgetEntryRecord {
