@@ -8,7 +8,7 @@
 
 ---
 
-## Shipped Baseline (`v0.1`–`v0.5.1`)
+## Shipped Baseline (`v0.1`–`v0.5.2`)
 
 | Release | Delivered Capabilities | Verified Baseline |
 | --- | --- | --- |
@@ -18,6 +18,7 @@
 | **`v0.4`** | Built-in `--sweep-interval-ms` lease reaper, multi-worker `loop-runner --workers N`, `artifact://sha256` bundles, `SELF_REVIEW_FORBIDDEN`, `auth.{status,lease,revoke}`, 6-signal `RunawayGuard`, `scripts/experiment_ratchet.mjs` | `7,250` core LOC baseline, `0` runtime deps, 5 required CI checks + DCO |
 | **`v0.5`** *(PR #12)* | **Agent Delivery & Recovery Kernel** (Schema v5 / `PRAGMA user_version = 5`, 9 namespaces / 45 RPCs): `--auth-mode enforce` + `--admin-token` + principal binding + `UNAUTHENTICATED`/`PERMISSION_DENIED`/`GATE_FAILED`; opt-in **Candidate Delivery Barrier** (`CandidateManifest`, `spec.delivery` task/integration gates, atomic `goal.transition` proving `V(B+A)=1 & V(B+C)=1` never satisfies `V(B+A+C)`); 5 kernel P1 fixes + `allowHalfOpen` + `--sync normal\|full` + `rowid DESC` latest verify; fail-closed Go runner (P0 worktree retention, private `refs/loopd/recovery/<K>`, end-to-end SHA-256 + strict JSON verdict, Go `1.24.0`); commit-only fail-closed ratchet + forbidden-set monotonicity + 4 oracle/negative-control DST suites | `8,282 / 8,750` core LOC (`<= 12k` hard cap), `84` kernel unit tests, `58` DSTs, `5` long-horizon, `45` ratchet self-tests, `14` bench neg controls, 3-block ABBA, trailer DCO |
 | **`v0.5.1`** *(PR #13)* | **Runner P1 Fixes Driven by Live Testing** (`cmd/loop-runner/**` only; zero kernel/schema/ratchet changes): (1) streaming Codex NDJSON & strict Claude JSON reviewer extraction feeding unchanged `ParseReviewVerdict` (still requiring exit `0`); (2) Linux `PR_SET_CHILD_SUBREAPER` PG watchdog with single-owner `SIGTERM`, immediate parent-death `SIGKILL -pgid`, and `/proc` adopted-child reaping (honest OS/escaped-PG boundary); (3) real token metering (`U = ceil(T/1000)`, descriptor-anchored `0600` `LOOPD_USAGE_FILE`, `meter=reserve_fallback` + reason, full overrun spend without clipping + `unreconciled_exposure`/`outcome_unknown` on refusal) | Unchanged ratchet PASS, Go `-race` Linux + `CGO_ENABLED=0` Linux/Darwin + `84` unit / `58` DST PASS, runner-specific `v0.5.1` live re-verification PASS (distinct from Week 4 `n=1` A/B pilot **CONDITIONAL PASS**; 18–72h multi-sample autonomy and hardened A+ superiority proof remain open for `v0.6`) |
+| **`v0.5.2`** *(PR #16)* | **Monotonic Post-Turn Budget Settlement** (`0` new RPCs / Schema v5 / unchanged ratchet): opt-in reservation-backed `budget.spend(..., allow_overrun: true)`, derived `overrun_units`/`over_budget` status & ledger fields (frozen `board.snapshot.budget` untouched), strict `budget.admit` rejection under debt (incl. `0`-unit), `loop-runner` opt-in & `loopctl budget spend --allow-overrun` | Unchanged ratchet PASS, K01–K12 kernel + Go `-race` + overrun shadow oracle + compiled C4a (`1094/150`) & Row 7 (`2071/2000` delivery) DSTs PASS |
 
 ---
 

@@ -136,14 +136,14 @@ Callers supply a unique `effect_id` string; the daemon independently computes `r
 
 | Code | Meaning | Retryable | Primary Triggers & `details.reason` |
 | --- | --- | --- | --- |
-| `INVALID_ARGUMENT` | Malformed frame, `params.auth_token`/`params.request_digest`, invalid `CandidateManifest`, `evidence._loopd`, invalid/killed `@mention`, invalid `artifact://sha256/...` URI, `auth.lease` cap violation, `body > 64 KiB`, frame `> 4 MiB` | No | Any RPC |
+| `INVALID_ARGUMENT` | Malformed frame, `params.auth_token`/`params.request_digest`, non-boolean (excluding omitted/`null`) `allow_overrun`, `BUDGET_UNITS_OVERFLOW`, invalid `CandidateManifest`, `evidence._loopd`, invalid/killed `@mention`, invalid `artifact://sha256/...` URI, `auth.lease` cap violation, `body > 64 KiB`, frame `> 4 MiB` | No | Any RPC |
 | `UNAUTHENTICATED` | Missing, malformed, unknown, expired, revoked, superseded, or non-enforced credential under `--auth-mode enforce` (`INVALID_CREDENTIAL`) | Re-auth | Any protected RPC |
-| `PERMISSION_DENIED` | Insufficient scope (`SCOPE_REQUIRED`), explicit/persisted actor mismatch (`PRINCIPAL_MISMATCH`), or cross-principal receipt (`RECEIPT_PRINCIPAL_MISMATCH`) | No | Enforced RPCs |
+| `PERMISSION_DENIED` | Insufficient scope (`SCOPE_REQUIRED`), explicit/persisted actor mismatch (`PRINCIPAL_MISMATCH`, including ownerless reservation on `budget.spend(..., allow_overrun: true)` under `enforce`), or cross-principal receipt (`RECEIPT_PRINCIPAL_MISMATCH`) | No | Enforced RPCs |
 | `NOT_FOUND` | Referenced `goal_id`, `task_id`, `turn_id`, `gate_id`, `resource_key`, `principal`, or `effect_id` does not exist | No | `*.get`, mutations, `auth.revoke` (enforce) |
-| `CONFLICT` | `expected_version` / `if_ledger_seq` / `if_channel_seq` mismatch, `EFFECT_ID_REUSED`, `RUNNING_TURN`, `CLAIM_ACTIVE`, `ATTEMPTS_EXHAUSTED`, `BLOCK_TARGET_NOT_PENDING`, `DEPENDENCY_SUPERSEDED`, `DEPENDENCIES_UNSATISFIED`, `GOAL_NOT_RUNNABLE`, `GOAL_TERMINAL`, `ILLEGAL_GOAL_TRANSITION`, `TURN_NOT_FOUND`/`TURN_GOAL_MISMATCH`/`TURN_NOT_RUNNING`, active peer lease | Re-read first | Mutating RPCs |
+| `CONFLICT` | `expected_version` / `if_ledger_seq` / `if_channel_seq` mismatch, `EFFECT_ID_REUSED`, `ACTIVE_RESERVATION_REQUIRED`, `RESERVATION_TURN_MISMATCH`, `RUNNING_TURN`, `CLAIM_ACTIVE`, `ATTEMPTS_EXHAUSTED`, `BLOCK_TARGET_NOT_PENDING`, `DEPENDENCY_SUPERSEDED`, `DEPENDENCIES_UNSATISFIED`, `GOAL_NOT_RUNNABLE`, `GOAL_TERMINAL`, `ILLEGAL_GOAL_TRANSITION`, `TURN_NOT_FOUND`/`TURN_GOAL_MISMATCH`/`TURN_NOT_RUNNING`, active peer lease | Re-read first | Mutating RPCs |
 | `LEASE_EXPIRED` | Lease expired or supplied `fencing_token` stale/mismatched (`LEASE_NOT_CURRENT`, including same-owner ABA reuse) | Re-acquire | `lease.renew/release`, `task.*`, `turn.settle` |
 | `CYCLE_DETECTED` | Dependency edge introduces a cycle (including self-dependency) in `task_deps` | No | `task.add`, `task.supersede`, `verify.decide_human` (`redirect`) |
-| `BUDGET_EXCEEDED` | Requested spend/reservation/limit violates `spent_units + reserved_units + units <= limit_units` | No | `budget.configure`, `budget.admit` (`reserve: true`), `budget.spend` |
+| `BUDGET_EXCEEDED` | Admission violates `U <= L - S - R` (incl. `U = 0` when `S + R > L`), legacy capped spend (`allow_overrun !== true`) violates `U <= L - S - max(0, R - A)`, or `budget.configure` violates `newL >= S + R` | No | `budget.configure`, `budget.admit` (`reserve: true`), `budget.spend` (capped) |
 | `GATE_FAILED` | Delivery/verification barrier failure: `DELIVERY_INPUT_REQUIRED`, `CANDIDATE_REQUIRED`, `REPO_MISMATCH`, `BASE_MISMATCH`, `SUBJECT_MISMATCH`, `ARTIFACT_MISMATCH`, `VERIFIER_MISMATCH`, `INPUTS_MISMATCH`, `INTEGRATION_GATE_REQUIRED`, `RESULT_MISSING`, `RESULT_FAILED`, `SELF_REVIEW_FORBIDDEN`, `AUTHOR_UNKNOWN` | After re-verify | `task.complete`, `verify.record_result`, `verify.decide_human`, `verify.evaluate`, `goal.transition` |
 | `METHOD_NOT_FOUND` | Unknown RPC method name | No | Router dispatch |
 | `UNAVAILABLE` | Daemon shutting down, poisoned writer rollback, watch head error, or concurrent watcher cap (`512`) reached | Backoff/reconnect | `turn.watch`, `board.watch`, shutdown |
@@ -318,38 +318,18 @@ Ledger event shape: `{"seq","goal_id","turn_id","kind","payload","digest","creat
 
 ### 5.6 `budget.*` (6 RPCs)
 
-Budget status shape: `{"goal_id","limit_units","spent_units","reserved_units","remaining_units","updated_at_ms"}` where `remaining_units = max(0, limit_units - spent_units - reserved_units)`.
+Invariant (`v0.5.2`): **admission controls future expenditure (`budget.admit`); settlement records incurred expenditure monotonically (`budget.spend`); delivery stays independently governed by `verify.*`/`goal.transition`**. `spent_units` decreases only via admin `budget.void`.
 
-- **`budget.configure`** (write)
-  - Params: `{"goal_id":string,"limit_units":number}` (`limit_units >= 0`)
-  - Result: `{"budget":BudgetStatus}`
-  - Semantics: Creates or updates budget ceiling for `goal_id`; rejects if `limit_units < spent_units + reserved_units` (`BUDGET_EXCEEDED`).
-  - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `BUDGET_EXCEEDED`.
-- **`budget.admit`** (read when `!reserve`, write when `reserve: true`)
-  - Params: `{"goal_id":string,"units":number,"reserve?":boolean,"effect_id?":string,"turn_id?":string}` (`units >= 0`)
-  - Result (read-only): `{"admitted":boolean,"requested_units":number,"remaining_units":number,"budget":BudgetStatus}`
-  - Result (`reserve: true`): `{"admitted":true,"reserved":true,"requested_units":number,"remaining_units":number,"reservation":BudgetReservation,"budget":BudgetStatus,"effect_id":string,"request_digest":string,"replayed":boolean}`
-  - Semantics: When `reserve: true`, checks `idempotency_receipts` first (so exact replay succeeds even after turn settlement). When `turn_id` is provided on a new reservation, verifies inside the write tx that the turn exists (`CONFLICT/TURN_NOT_FOUND`), belongs to `goal_id` (`CONFLICT/TURN_GOAL_MISMATCH`), and has `status === "running"` (`CONFLICT/TURN_NOT_RUNNING`) before enforcing `spent_units + reserved_units + units <= limit_units` (`BUDGET_EXCEEDED`).
-  - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`, `BUDGET_EXCEEDED`.
-- **`budget.spend`** (write)
-  - Params: `{"effect_id":string,"goal_id":string,"units":number,"turn_id?":string,"todo_id?":string,"replan_id?":string,"kind?":string,"reservation_effect_id?":string}` (`todo_id` and `replan_id` are deprecated for new callers)
-  - Result: `{"entry":BudgetEntry,"budget":BudgetStatus,"settled_reserved_units":number,"request_digest":string,"replayed":boolean}`
-  - Semantics: Checks idempotency receipt first (`CONFLICT/EFFECT_ID_REUSED` on mismatch). Resolves active reservations (`reservation_effect_id` or `(goal_id, turn_id)`), enforces `spent_units + (reserved_units - resUnits) + units <= limit_units`, marks resolved reservations `'settled'`, persists `effect_ref = effect_id` (`INV-5`), emits `budget.spent`, and stores receipt.
-  - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`, `BUDGET_EXCEEDED`.
-- **`budget.void`** (write)
-  - Params: `{"effect_id":string,"reason?":string}`
-  - Result: `{"entry":BudgetEntry,"budget":BudgetStatus,"voided":true}`
-  - Semantics: Atomically flips `voided: 0 -> 1` and decrements `budgets.spent_units` by `entry.units` **at most once**. Attempting to void an already-voided `effect_id` fails with `CONFLICT` (never double-refunds).
-  - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`.
-- **`budget.release`** (write)
-  - Params: `{"effect_id?":string,"turn_id?":string,"reason?":string}` (at least one of `effect_id` or `turn_id` required)
-  - Result: `{"released_count":number,"released_units":number,"already_released?":boolean,"budget":BudgetStatus|null}`
-  - Semantics: Releases active `budget_reservations`, decrements `budgets.reserved_units` (clamped `>= 0`), and emits `budget.released`. By explicit `effect_id`: `NOT_FOUND` if missing, `CONFLICT` if already `'settled'`, idempotent no-op (`already_released: true`) if already `'released'`. By `turn_id`: releases all active reservations bound to `turn_id`.
-  - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`.
-- **`budget.status`** (read)
-  - Params: `{"goal_id":string}`
-  - Result: `{"budget":BudgetStatus}`
-  - Errors: `INVALID_ARGUMENT`, `NOT_FOUND`.
+`BudgetStatus`: `{"goal_id","limit_units","spent_units","reserved_units","remaining_units","overrun_units","over_budget","updated_at_ms"}` (`remaining_units = max(0, limit_units - spent_units - reserved_units)`, `overrun_units = max(0, spent_units - limit_units)`, `over_budget = spent_units > limit_units`; debt measures actual `spent_units`, not reservations; frozen `board.snapshot.budget` keeps its 4 fields).
+
+- **`budget.configure`** (write): params `{"goal_id":string,"limit_units":number}` (`>= 0`); result `{"budget":BudgetStatus}`. Rejects `limit_units < spent_units + reserved_units` (`BUDGET_EXCEEDED`, incl. insufficient raises under debt); raising `>= spent + reserved` clears debt. Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `BUDGET_EXCEEDED`.
+- **`budget.admit`** (read when `!reserve`, write when `reserve: true`): params `{"goal_id":string,"units":number,"reserve?":boolean,"effect_id?":string,"turn_id?":string}` (`units >= 0`; no `allow_overrun`). Result (read): `{"admitted":boolean,"requested_units":number,"remaining_units":number,"budget":BudgetStatus}`; (`reserve: true`): adds `"reserved":true,"reservation":BudgetReservation,"effect_id","request_digest","replayed"`. Both paths enforce `units <= limit_units - spent_units - reserved_units` (never `<= remaining_units`): when `spent + reserved > limit`, every fresh admission rejects (including `units: 0`); `S === L` admits `0` iff `R === 0`. `reserve: true` checks `idempotency_receipts` first (exact historical replay succeeds under debt), then validates `turn_id` (`TURN_NOT_FOUND`/`TURN_GOAL_MISMATCH`/`TURN_NOT_RUNNING`), ownership/fencing, and freshness. Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`, `BUDGET_EXCEEDED`.
+- **`budget.spend`** (write): params `{"effect_id":string,"goal_id":string,"units":number,"turn_id?":string,"todo_id?":string,"replan_id?":string,"kind?":string,"reservation_effect_id?":string,"allow_overrun?":boolean}` (omitted or `null` defaults to `false`; any other non-boolean -> `INVALID_ARGUMENT`; `todo_id`/`replan_id` deprecated); result `{"entry":BudgetEntry,"budget":BudgetStatus,"settled_reserved_units":number,"request_digest":string,"replayed":boolean}`.
+  - **Digest & replay**: `allow_overrun: true` enters `request_digest`; omitted/`null`/`false` omit it for legacy parity (`true` vs omitted/`null`/`false` on same `effect_id` -> `CONFLICT/EFFECT_ID_REUSED`). Checks `idempotency_receipts` **first** in write tx before reservation/ownership/overflow checks; exact replay returns verbatim stored response (`replayed: true`) after settlement/void/reconfigure/restart; rejected fresh calls never consume `effect_id`.
+  - **Eligibility & arithmetic**: `reservation_effect_id` settles that hold (`NOT_FOUND` if missing, `CONFLICT` if wrong goal/inactive; never falls back to turn lookup); `turn_id` alone settles active `(goal_id, turn_id)` holds. `allow_overrun: true` requires settling >=1 active reservation row (incl. 0-unit holds; else `CONFLICT/ACTIVE_RESERVATION_REQUIRED`), matching `turn_id` when both selectors are given (`CONFLICT/RESERVATION_TURN_MISMATCH`), and rejects ownerless holds (`turn_id === null`) with `PERMISSION_DENIED` under `enforce`. `effectiveReserved = max(0, reserved - settled)`, `nextSpent = spent + units`: legacy `allow_overrun !== true` enforces `units <= limit - spent - effectiveReserved` (`BUDGET_EXCEEDED`); `allow_overrun === true` bypasses policy cap after safe-int guard `units <= MAX_SAFE_INTEGER - spent - effectiveReserved` (`INVALID_ARGUMENT/BUDGET_UNITS_OVERFLOW`), settles holds, writes `budget_entries` (`effect_ref = effect_id`), appends `budget.spent` (adding `allow_overrun` and cumulative post-tx `overrun_units`, `over_budget`), and stores receipt. Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`, `PERMISSION_DENIED`, `BUDGET_EXCEEDED`.
+- **`budget.void`** (write; `admin` under `enforce`): params `{"effect_id":string,"reason?":string}`; result `{"entry":BudgetEntry,"budget":BudgetStatus,"voided":true}`. Flips `voided: 0 -> 1` and sets `spent_units = max(0, spent_units - entry.units)` at most once without reopening reservations or receipts (double-void -> `CONFLICT`). Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`.
+- **`budget.release`** (write): params `{"effect_id?":string,"turn_id?":string,"reason?":string}` (either required); result `{"released_count":number,"released_units":number,"already_released?":boolean,"budget":BudgetStatus|null}`. Releases active holds, preserves `spent_units`/debt, and emits `budget.released` (`NOT_FOUND` missing, `CONFLICT` settled, `already_released: true` if already released). (`outcome_unknown` and `lease.sweep_expired` conservatively debit remaining active sibling holds uncapped under debt.) Errors: `INVALID_ARGUMENT`, `NOT_FOUND`, `CONFLICT`.
+- **`budget.status`** (read): params `{"goal_id":string}`; result `{"budget":BudgetStatus}`. Errors: `INVALID_ARGUMENT`, `NOT_FOUND`.
 
 ### 5.7 `verify.*` (5 RPCs)
 

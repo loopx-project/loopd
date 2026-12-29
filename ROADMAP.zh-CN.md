@@ -8,7 +8,7 @@
 
 ---
 
-## 已交付基线（`v0.1`–`v0.5.1`）
+## 已交付基线（`v0.1`–`v0.5.2`）
 
 | 版本 | 已交付能力 | 实测基线 |
 | --- | --- | --- |
@@ -18,6 +18,7 @@
 | **`v0.4`** | 内置 `--sweep-interval-ms` 租约回收器、多工作器 `loop-runner --workers N`、`artifact://sha256` 证据包、`SELF_REVIEW_FORBIDDEN`、`auth.{status,lease,revoke}`、6 信号 `RunawayGuard`、`scripts/experiment_ratchet.mjs` | `7,250` 核心 LOC 基线、`0` 运行时依赖、5 项必过 CI 检查 + DCO |
 | **`v0.5`** *（PR #12）* | **可信交付与恢复内核**（Schema v5 / `PRAGMA user_version = 5`，9 命名空间 / 45 RPC）：`--auth-mode enforce` + `--admin-token` + 主体绑定 + `UNAUTHENTICATED`/`PERMISSION_DENIED`/`GATE_FAILED`；可选**候选交付屏障**（`CandidateManifest`、`spec.delivery` 任务/集成门禁、原子 `goal.transition` 确保 `V(B+A)=1` 且 `V(B+C)=1` 绝不放行 `V(B+A+C)`）；5 项内核 P1 修复 + `allowHalfOpen` + `--sync normal\|full` + `rowid DESC` 排序；失败关闭 Go Runner（P0 工作树保全、私有 `refs/loopd/recovery/<K>`、端到端 SHA-256 与严格 JSON 判定、Go `1.24.0`）；仅提交对象失败关闭棘轮 + 禁止集单调性 + 4 套独立 Oracle/负对照 DST | 核心内核 `8,282 / 8,750` LOC（硬顶 `12k`）、`84` 项内核单测、`58` 项 DST、`5` 项长程混沌、`45` 项棘轮自测、`14` 项压测负对照、3 组 ABBA、Git Trailer DCO |
 | **`v0.5.1`** *（PR #13）* | **真实演练驱动的 Runner P1 修复**（仅改 `cmd/loop-runner/**`，零内核/Schema/棘轮变更）：（1）流式 Codex NDJSON 与严格 Claude JSON 评审提取，继续经由未改动 `ParseReviewVerdict` 校验（仍要求进程退出码 `0`）；（2）Linux `PR_SET_CHILD_SUBREAPER` 进程组看门狗，单一来源 `SIGTERM`、父进程 `SIGKILL` 立即清扫 `-pgid` 并经 `/proc` 回收孤儿后代（诚实声明 OS 与脱离 PG 边界）；（3）真实 Token 计量（`U = ceil(T/1000)`、描述符锚定 `0600` `LOOPD_USAGE_FILE`、`meter=reserve_fallback` + `reason`、超额不静默截断，被内核拒绝时标 `unreconciled_exposure` 并以 `outcome_unknown` 保留保守扣账） | 未改棘轮门禁 PASS、Linux `-race` 与 Linux/Darwin `CGO_ENABLED=0` 及 `84` 单测/`58` DST 通过、针对 `v0.5.1` Runner 修复的真实复验通过（区别于第 4 周 `n=1` A/B 试点的 **CONDITIONAL PASS** 结论；18–72 小时多样本自治与优于加固版 A+ 对照组的证明待 `v0.6` 验证） |
+| **`v0.5.2`** *（PR #16）* | **回合后单调预算结算**（零新增 RPC / Schema v5 / 未改棘轮）：显式预留绑定 `budget.spend(..., allow_overrun: true)`、`overrun_units`/`over_budget` 派生欠账字段（冻结 `board.snapshot.budget` 不变）、欠账下 `budget.admit` 严格拒入（含 `0` 单位）、`loop-runner` 启用与 `loopctl budget spend --allow-overrun` | 未改棘轮 PASS、K01–K12 内核单测 + Go `-race` + 超额阴影 Oracle + 编译版 C4a（`1094/150`）与 Row 7（`2071/2000` 交付）DST 全绿 |
 
 ---
 

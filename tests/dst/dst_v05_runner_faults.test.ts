@@ -93,7 +93,7 @@ const canonJson = (v: unknown): string => {
   return `{${Object.keys(o).sort().map((k) => `${JSON.stringify(k)}:${canonJson(o[k])}`).join(",")}}`;
 };
 
-interface ObservedRpc { method: string; effectId: string; paramsJson: string; tsMs: number; deliveredOk?: boolean; deliveredReplayed?: boolean; }
+interface ObservedRpc { method: string; effectId: string; paramsJson: string; tsMs: number; deliveredOk?: boolean; deliveredReplayed?: boolean; errorCode?: string; }
 interface RunnerFaultProxy {
   socketPath: string; requests: ObservedRpc[]; renewSuccessTs: number[];
   firstRenewRejectSeq: number | null; firstRenewRejectTs: number | null;
@@ -141,6 +141,7 @@ async function startRunnerUdsProxy(proxySock: string, targetSock: string, opts: 
           if (tr) {
             tr.deliveredOk = resp.ok;
             tr.deliveredReplayed = Boolean(resp.result?.replayed);
+            if (!resp.ok && resp.error?.code) tr.errorCode = String(resp.error.code);
             if (tr.method === "lease.renew") {
               if (resp.ok === true) renewSuccessTs.push(Date.now());
               else {
@@ -182,9 +183,10 @@ function assertRunnerFaultOutcome(obs: RunnerFaultObs): void {
   } else assert.equal(obs.positiveResultsRecorded, 0, "subject mismatch must never record positive verification result");
 }
 
-function writeValidBundle(artDir: string, repoDir: string, baseSha: string, candidateSha: string): { digest: string; uri: string } {
+function writeValidBundle(artDir: string, repoDir: string, baseSha: string, candidateSha: string, repoId = "local", integrationOf?: Array<{ task_id: string; candidate_sha: string }>): { digest: string; uri: string } {
   const diffRaw = execFileSync("git", ["-C", repoDir, "diff", "--binary", "--full-index", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", baseSha, candidateSha, "--"], { maxBuffer: 8 * 1024 * 1024 });
-  const mRaw = Buffer.from(`${JSON.stringify({ base_sha: baseSha, candidate_sha: candidateSha, diff_bytes: diffRaw.byteLength, diff_sha256: sha256Hex(diffRaw), format: 1, repo_id: "local", verifier_version: "v1" })}\n`, "utf8");
+  const mObj: Record<string, unknown> = { base_sha: baseSha, candidate_sha: candidateSha, diff_bytes: diffRaw.byteLength, diff_sha256: sha256Hex(diffRaw), format: 1, ...(integrationOf ? { integration_of: integrationOf } : {}), repo_id: repoId, verifier_version: "v1" };
+  const mRaw = Buffer.from(`${JSON.stringify(mObj)}\n`, "utf8");
   const digest = sha256Hex(mRaw), bDir = path.join(artDir, "sha256", digest);
   mkdirSync(bDir, { recursive: true }); writeFileSync(path.join(bDir, "manifest.json"), mRaw); writeFileSync(path.join(bDir, "diff.patch"), diffRaw);
   return { digest, uri: `artifact://sha256/${digest}` };
@@ -515,5 +517,134 @@ test("DST v0.5 runner_faults #3: P1-03..05 complete review fault matrix with exa
       assert.ok(measuredMismatchObs);
       assert.throws(() => assertRunnerFaultOutcome({ ...measuredMismatchObs!, positiveResultsRecorded: 1 }), /never record positive/);
     } finally { admin.close(); }
+  } finally { await stopDaemon(sock, daemon); safeRmDir(tmpDir); }
+});
+
+test("DST v0.5.2 runner_faults #4: compiled loop-runner regressions R01 (C4a 1094/150) & R02 (Clean Row 7 2071/2000 delivery)", async (t) => {
+  const tmpDir = shortTmpDir("ldst-v52-rf4-"), sock = path.join(tmpDir, "d.sock"), dbPath = path.join(tmpDir, "loopd.sqlite");
+  const runnerBin = resolveGoBin(tmpDir, "loop-runner", path.join("cmd", "loop-runner"));
+  let daemon: DaemonHandle | null = null;
+  const barCmd = (r: string, g: string, body: string) => `printf 'r\\n'>${JSON.stringify(r)} && i=0; while [ ! -f ${JSON.stringify(g)} ] && [ $i -lt 400 ]; do sleep 0.02; i=$((i+1)); done; [ -f ${JSON.stringify(g)} ] && ${body}`;
+  const tokCmd = (n: number) => `printf '{"total_tokens":${n}}\\n'>"$LOOPD_USAGE_FILE"`;
+  const rFlags = (role: string, tag: string, ex: string[] = []) => ["--reserve-units", "10", "--role-filter", role, "--tag-filter", tag, ...ex];
+  try {
+    daemon = await spawnDaemon(sock, dbPath, ["--sweep-interval-ms", "0"]);
+    let a = await UdsRpcClient.connect(sock);
+    const chkB = async (g: string, exp: [number, number, number, number, number, boolean], l: string) => {
+      const b = unwrapObj(await a.callOk("budget.status", { goal_id: g }), "budget");
+      assert.deepEqual([Number(b.limit_units), Number(b.spent_units), Number(b.reserved_units), Number(b.remaining_units), Number(b.overrun_units), Boolean(b.over_budget)], exp, l);
+    };
+    const chkDeny = async (g: string, pfx: string, u2: number) => {
+      for (const u of [0, u2]) {
+        assert.equal((await a.callOk("budget.admit", { goal_id: g, units: u })).admitted, false);
+        await a.callErr("budget.admit", { goal_id: g, units: u, reserve: true, effect_id: `${pfx}-${u}` }, "BUDGET_EXCEEDED");
+      }
+    };
+    try {
+      await t.test("R01: C4a-shaped concurrent 1094/150 overrun accounting, t-int admit_rejected & post-restart persistence", async () => {
+        const g = "g-r01", repo = path.join(tmpDir, "r1"), art = path.join(tmpDir, "a1"), bDir = path.join(tmpDir, "b1");
+        initGitRepo(repo); mkdirSync(bDir, { recursive: true });
+        await a.callOk("goal.create", { id: g, title: g, status: "active" });
+        await a.callOk("budget.configure", { goal_id: g, limit_units: 150 });
+        await chkB(g, [150, 0, 0, 150, 0, false], "r01_cfg");
+        for (const [id, tag, deps] of [["t-f1", "f1", []], ["t-f2", "f2", []], ["t-int", "int", ["t-f1", "t-f2"]]] as const) {
+          await a.callOk("task.add", { id, goal_id: g, title: id, role: "builder", tags: [tag], max_attempts: 1, ...(deps.length ? { depends_on: [...deps] } : {}) });
+        }
+        const f1R = path.join(bDir, "1r"), f1G = path.join(bDir, "1g"), f2R = path.join(bDir, "2r"), f2G = path.join(bDir, "2g");
+        const p1 = spawnProc(runnerBin, bArgs(sock, g, "b-f1", repo, art, barCmd(f1R, f1G, `printf 'f1\\n'>f1.txt && ${tokCmd(357000)}`), rFlags("builder", "f1")));
+        const p2 = spawnProc(runnerBin, bArgs(sock, g, "b-f2", repo, art, barCmd(f2R, f2G, `printf 'f2\\n'>f2.txt && ${tokCmd(737000)}`), rFlags("builder", "f2")));
+        await waitUntil(async () => existsSync(f1R) && existsSync(f2R), "both admitted", 8000);
+        await chkB(g, [150, 0, 20, 130, 0, false], "r01_both");
+        writeFileSync(f1G, "g"); assertAppExit(await p1, 0, "t-f1"); await chkB(g, [150, 357, 10, 0, 207, true], "r01_f1");
+        writeFileSync(f2G, "g"); assertAppExit(await p2, 0, "t-f2"); await chkB(g, [150, 1094, 0, 0, 944, true], "r01_f2");
+        for (const id of ["t-f1", "t-f2"]) assert.equal(unwrapObj(await a.callOk("task.get", { id }), "task").status, "completed");
+
+        const intRan = path.join(bDir, "ir"), pSock = path.join(tmpDir, "p1.sock"), proxy = await startRunnerUdsProxy(pSock, sock);
+        let intAdmit: ObservedRpc | undefined;
+        try {
+          assertAppExit(await spawnProc(runnerBin, bArgs(pSock, g, "b-int", repo, art, `touch ${JSON.stringify(intRan)}`, rFlags("builder", "int"))), 1, "t-int");
+          assert.equal(existsSync(intRan), false);
+          const ads = proxy.requests.filter((r) => r.method === "budget.admit");
+          assert.equal(ads.length, 1); intAdmit = ads[0];
+          assert.equal(intAdmit!.deliveredOk, false); assert.equal(intAdmit!.errorCode, "BUDGET_EXCEEDED");
+          assert.equal(proxy.requests.some((r) => r.method === "budget.spend"), false);
+        } finally { await proxy.close(); }
+
+        await chkB(g, [150, 1094, 0, 0, 944, true], "r01_int");
+        const chkDb = () => withRoDb(dbPath, (db) => {
+          const b = db.prepare("SELECT limit_units,spent_units,reserved_units FROM budgets WHERE goal_id=?").get(g) as { limit_units: number; spent_units: number; reserved_units: number };
+          assert.deepEqual([b.limit_units, b.spent_units, b.reserved_units], [150, 1094, 0]);
+          assert.deepEqual((db.prepare("SELECT units FROM budget_entries WHERE goal_id=? AND voided=0 ORDER BY rowid").all(g) as Array<{ units: number }>).map((r) => Number(r.units)), [357, 737]);
+          assert.deepEqual((db.prepare("SELECT status,units FROM budget_reservations WHERE goal_id=? ORDER BY rowid").all(g) as Array<{ status: string; units: number }>).map((r) => [r.status, Number(r.units)]), [["settled", 10], ["settled", 10]]);
+          const tr = db.prepare("SELECT id,status,failure_class FROM turns WHERE task_id='t-int' ORDER BY rowid DESC LIMIT 1").get() as { id: string; status: string; failure_class: string | null };
+          assert.deepEqual([tr.status, tr.failure_class], ["failed", "admit_rejected"]);
+          const ap = JSON.parse(intAdmit!.paramsJson) as Record<string, unknown>;
+          assert.deepEqual([ap.goal_id, ap.turn_id, ap.reserve, ap.units, "allow_overrun" in ap], [g, tr.id, true, 10, false]);
+        });
+        chkDb();
+        const evs = ((await a.callOk("turn.ledger", { goal_id: g, kind: "budget.spent", limit: 10 })).events as Array<{ payload: Record<string, unknown> }>).map((e) => e.payload);
+        assert.deepEqual(evs.map((p) => [p.units, p.allow_overrun, p.overrun_units, p.over_budget]), [[357, true, 207, true], [737, true, 944, true]]);
+
+        a.close(); await stopDaemon(sock, daemon); daemon = await spawnDaemon(sock, dbPath, ["--sweep-interval-ms", "0"]); a = await UdsRpcClient.connect(sock);
+        await chkB(g, [150, 1094, 0, 0, 944, true], "r01_rst"); chkDb(); await chkDeny(g, "r01p", 10);
+      });
+
+      await t.test("R02: Clean Row 7-shaped 2071/2000 passing formal review settles monotonically & completes delivery", async () => {
+        const g = "g-r02", repoId = "local/row7", ver = "v1", repo = path.join(tmpDir, "r2"), art = path.join(tmpDir, "a2"), bDir = path.join(tmpDir, "b2");
+        const baseSha = initGitRepo(repo); mkdirSync(bDir, { recursive: true });
+        await a.callOk("goal.create", { id: g, title: g, status: "active" });
+        await a.callOk("budget.configure", { goal_id: g, limit_units: 2000 });
+        await a.callOk("task.add", { id: "t-build", goal_id: g, title: "Build", role: "builder", tags: ["b"], max_attempts: 1 });
+        for (const [id, scope, tid] of [["gate-task", "task", "t-build"], ["gate-int", "integration", undefined]] as const) {
+          await a.callOk("verify.register_gate", { id, goal_id: g, name: id, kind: "automated", required: true, require_independent_reviewer: true, ...(tid ? { task_id: tid } : {}), spec: { delivery: { scope, repo_id: repoId, expected_base_sha: baseSha, verifier_version: ver } } });
+        }
+        const delivFlags = ["--repo-id", repoId, "--verifier-version", ver];
+        assertAppExit(await spawnProc(runnerBin, bArgs(sock, g, "builder-r7", repo, art, `printf 'fix\\n'>fix.txt && ${tokCmd(1958000)}`, rFlags("builder", "b", delivFlags))), 0, "r02 build");
+        await chkB(g, [2000, 1958, 0, 42, 0, false], "r02_pre");
+
+        const candLeaf = unwrapObj(await a.callOk("task.get", { id: "t-build" }), "task").candidate as Record<string, string>;
+        const leafUri = `artifact://sha256/${candLeaf.artifact_digest}`, intOf = [{ task_id: "t-build", candidate_sha: candLeaf.candidate_sha }];
+        const intB = writeValidBundle(art, repo, baseSha, candLeaf.candidate_sha!, repoId, intOf);
+        const candInt = { repo_id: repoId, base_sha: baseSha, candidate_sha: candLeaf.candidate_sha!, artifact_digest: intB.digest, verifier_version: ver, integration_of: intOf };
+        const delivReq = { expected_base_sha: baseSha, expected_subject_sha: candInt.candidate_sha, candidate: candInt };
+        await a.callOk("verify.record_result", { gate_id: "gate-int", goal_id: g, passed: true, actor: "int-rev-r7", subject_sha: candInt.candidate_sha, candidate: candInt, artifact_refs: [intB.uri], evidence: { ok: true } });
+        await a.callErr("verify.evaluate", { goal_id: g, ...delivReq, strict: true }, "GATE_FAILED");
+
+        await a.callOk("task.add", { id: "t-rev", goal_id: g, title: "Rev", role: "reviewer", tags: ["r"], depends_on: ["t-build"], max_attempts: 1, payload: { gate_id: "gate-task", target_task_id: "t-build", subject_sha: candLeaf.candidate_sha, artifact_refs: [leafUri], candidate: candLeaf } });
+        const rR = path.join(bDir, "rr"), rG = path.join(bDir, "rg"), pSock = path.join(tmpDir, "p2.sock"), proxy = await startRunnerUdsProxy(pSock, sock);
+        try {
+          const revP = spawnProc(runnerBin, bArgs(pSock, g, "reviewer-r7", repo, art, barCmd(rR, rG, `${tokCmd(113000)} && printf '{"passed":true,"summary":"ok"}'`), rFlags("reviewer", "r", ["--mode", "reviewer", "--gate-id", "gate-task", ...delivFlags])));
+          await waitUntil(async () => existsSync(rR), "rev admitted", 8000);
+          await chkB(g, [2000, 1958, 10, 32, 0, false], "r02_ad");
+          writeFileSync(rG, "g"); assertAppExit(await revP, 0, "r02 rev");
+          const sps = proxy.requests.filter((r) => r.method === "budget.spend");
+          assert.equal(sps.length, 1); assert.equal(sps[0]!.deliveredOk, true);
+          assert.match(sps[0]!.paramsJson, /"allow_overrun":true/); assert.match(sps[0]!.paramsJson, /"units":113\b/);
+        } finally { await proxy.close(); }
+
+        await chkB(g, [2000, 2071, 0, 0, 71, true], "r02_post");
+        withRoDb(dbPath, (db) => {
+          const b = db.prepare("SELECT spent_units,reserved_units FROM budgets WHERE goal_id=?").get(g) as { spent_units: number; reserved_units: number };
+          assert.deepEqual([b.spent_units, b.reserved_units], [2071, 0]);
+          assert.ok(b.spent_units !== 1968 && b.spent_units !== 2000 && b.spent_units !== 2081);
+          assert.deepEqual((db.prepare("SELECT units FROM budget_entries WHERE goal_id=? AND voided=0 ORDER BY rowid").all(g) as Array<{ units: number }>).map((r) => Number(r.units)), [1958, 113]);
+          const tr = db.prepare("SELECT status,failure_class FROM turns WHERE task_id='t-rev' ORDER BY rowid DESC LIMIT 1").get() as { status: string; failure_class: string | null };
+          assert.deepEqual([tr.status, tr.failure_class], ["completed", null]);
+        });
+        const tRes = (await a.callOk("verify.list_results", { goal_id: g, gate_id: "gate-task" })).results as Array<Record<string, unknown>>;
+        assert.equal(tRes.length, 1); assert.deepEqual([tRes[0]!.passed, tRes[0]!.subject_sha, tRes[0]!.actor, tRes[0]!.artifact_refs], [true, candLeaf.candidate_sha, "reviewer-r7", [leafUri]]);
+        assert.equal(unwrapObj(await a.callOk("task.get", { id: "t-rev" }), "task").status, "completed");
+
+        await a.callOk("turn.begin", { id: "t-r7-probe", goal_id: g, agent_id: "probe" });
+        await a.callErr("budget.admit", { goal_id: g, units: 0, reserve: true, effect_id: "r7p0", turn_id: "t-r7-probe" }, "BUDGET_EXCEEDED");
+        await a.callOk("turn.settle", { turn_id: "t-r7-probe", effect_id: "r7ps", status: "canceled" });
+
+        assert.equal((await a.callOk("verify.evaluate", { goal_id: g, ...delivReq, strict: true })).passed, true);
+        await a.callOk("goal.transition", { id: g, to_status: "verifying" });
+        const comp = await a.callOk("goal.transition", { id: g, to_status: "completed", ...delivReq });
+        assert.equal(unwrapObj(comp, "goal").status, "completed"); assert.deepEqual(comp.candidate, candInt);
+        await chkB(g, [2000, 2071, 0, 0, 71, true], "r02_done"); await chkDeny(g, "r02f", 1);
+      });
+    } finally { a.close(); }
   } finally { await stopDaemon(sock, daemon); safeRmDir(tmpDir); }
 });
