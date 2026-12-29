@@ -705,3 +705,101 @@ func TestV04SubcommandsFlagsAndValidation(t *testing.T) {
 		})
 	})
 }
+
+func TestV052BudgetAllowOverrunAndStatus(t *testing.T) {
+	srv := startEchoUDS(t)
+	runCLICases(t, srv, []cliCase{
+		{
+			name:   "budget spend omits allow_overrun when flag omitted",
+			args:   S{"budget", "spend", "--goal", "g1", "--effect-id", "eff-1", "--units", "50", "--turn", "turn-1", "--todo", "td-1", "--replan", "rp-1", "--kind", "llm", "--reservation-effect-id", "res-1"},
+			method: "budget.spend",
+			expect: M{"goal_id": "g1", "effect_id": "eff-1", "units": float64(50), "turn_id": "turn-1", "todo_id": "td-1", "replan_id": "rp-1", "kind": "llm", "reservation_effect_id": "res-1"},
+			absent: S{"allow_overrun"},
+		},
+		{
+			name:   "budget spend omits allow_overrun when explicitly false",
+			args:   S{"budget", "spend", "--goal", "g1", "--effect-id", "eff-2", "--units", "50", "--turn", "turn-1", "--reservation-effect-id", "res-1", "--allow-overrun=false"},
+			method: "budget.spend",
+			expect: M{"goal_id": "g1", "effect_id": "eff-2", "units": float64(50), "turn_id": "turn-1", "reservation_effect_id": "res-1"},
+			absent: S{"allow_overrun"},
+		},
+		{
+			name:   "budget spend forwards allow_overrun true with bare flag and selectors",
+			args:   S{"budget", "spend", "--goal", "g1", "--effect-id", "eff-3", "--units", "357", "--turn", "turn-1", "--reservation-effect-id", "res-1", "--allow-overrun"},
+			method: "budget.spend",
+			expect: M{"goal_id": "g1", "effect_id": "eff-3", "units": float64(357), "turn_id": "turn-1", "reservation_effect_id": "res-1", "allow_overrun": true},
+		},
+		{
+			name:   "budget spend forwards allow_overrun=true with turn selector only",
+			args:   S{"budget", "spend", "--goal", "g1", "--effect-id", "eff-4", "--units", "737", "--turn", "turn-2", "--allow-overrun=true"},
+			method: "budget.spend",
+			expect: M{"goal_id": "g1", "effect_id": "eff-4", "units": float64(737), "turn_id": "turn-2", "allow_overrun": true},
+			absent: S{"reservation_effect_id"},
+		},
+		{
+			name:   "budget spend forwards allow_overrun without local reservation check",
+			args:   S{"budget", "spend", "--goal", "g1", "--effect-id", "eff-5", "--units", "10", "--allow-overrun"},
+			method: "budget.spend",
+			expect: M{"goal_id": "g1", "effect_id": "eff-5", "units": float64(10), "allow_overrun": true},
+			absent: S{"turn_id", "reservation_effect_id"},
+		},
+	})
+
+	t.Run("invalid allow-overrun value and help", func(t *testing.T) {
+		assertBadCLI(t, []badCase{
+			{"invalid bool", S{"budget", "spend", "--goal", "g1", "--effect-id", "e1", "--units", "5", "--allow-overrun=maybe"}},
+			{"trailing arg after allow-overrun", S{"budget", "spend", "--goal", "g1", "--effect-id", "e1", "--units", "5", "--allow-overrun", "extra"}},
+		})
+		code, stdout, stderr := runCLI(S{"budget", "spend", "--help"}, "")
+		if code != ExitOK || !strings.Contains(stdout, "--allow-overrun") || stderr != "" {
+			t.Fatalf("budget spend --help: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+	})
+
+	t.Run("error propagation and budget status JSON passthrough", func(t *testing.T) {
+		errSrv := startTestUDSServer(t, func(req recordedReq) ([]byte, time.Duration, bool) {
+			if req.Method == "budget.spend" {
+				b, _ := json.Marshal(M{
+					"id": req.ID, "ok": false,
+					"error": M{"code": "CONFLICT", "message": "Active reservation required", "details": M{"reason": "ACTIVE_RESERVATION_REQUIRED"}},
+				})
+				return b, 0, false
+			}
+			return okFrame(req.ID, M{
+				"budget": M{
+					"goal_id": "g1", "limit_units": 150, "spent_units": 1094,
+					"reserved_units": 0, "remaining_units": 0,
+					"overrun_units": 944, "over_budget": true, "updated_at_ms": 1700000000000,
+				},
+			}), 0, false
+		})
+
+		code, stdout, stderr := runCLI(S{"--socket", errSrv.socketPath, "budget", "spend", "--goal", "g1", "--effect-id", "eff-nores", "--units", "10", "--allow-overrun"}, "")
+		if code != ExitRPCError || stdout != "" {
+			t.Fatalf("expected ExitRPCError and empty stdout, got code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		var errObj M
+		if err := json.Unmarshal([]byte(stderr), &errObj); err != nil {
+			t.Fatalf("unmarshal stderr JSON: %v (%q)", err, stderr)
+		}
+		details, _ := errObj["details"].(M)
+		if errObj["code"] != "CONFLICT" || details["reason"] != "ACTIVE_RESERVATION_REQUIRED" {
+			t.Fatalf("unexpected propagated error: %#v", errObj)
+		}
+
+		code, stdout, stderr = runCLI(S{"--socket", errSrv.socketPath, "budget", "status", "g1"}, "")
+		if code != ExitOK || stderr != "" {
+			t.Fatalf("budget status failed: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		var stObj M
+		if err := json.Unmarshal([]byte(stdout), &stObj); err != nil {
+			t.Fatalf("unmarshal status JSON: %v (%q)", err, stdout)
+		}
+		b, _ := stObj["budget"].(M)
+		if b["goal_id"] != "g1" || b["limit_units"].(float64) != 150 || b["spent_units"].(float64) != 1094 ||
+			b["reserved_units"].(float64) != 0 || b["remaining_units"].(float64) != 0 ||
+			b["overrun_units"].(float64) != 944 || b["over_budget"] != true {
+			t.Fatalf("unexpected budget status JSON: %#v", b)
+		}
+	})
+}
