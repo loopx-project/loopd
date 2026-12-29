@@ -59,223 +59,166 @@
     .foot-t { fill: #374151; font-size: 11.2px; font-weight: 600; }
     .foot-hi { fill: #111827; font-weight: 700; }
   </style>
-
-  <defs>
-    <marker id="ab" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#2563EB" /></marker>
-    <marker id="at" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#0F766E" /></marker>
-    <marker id="ag" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#059669" /></marker>
-    <marker id="aa" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#D97706" /></marker>
-    <marker id="ab-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M9 1.5 L1 5 L9 8.5 z" fill="#2563EB" /></marker>
-    <marker id="at-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M9 1.5 L1 5 L9 8.5 z" fill="#0F766E" /></marker>
-  </defs>
-
-  <rect x="0" y="0" width="1280" height="620" class="bg" />
-
-  <!-- Header -->
-  <text x="24" y="30" class="title">loopd v0.4 — System Architecture</text>
-  <text x="24" y="50" class="sub">Single-runtime Node.js 24 control-plane daemon, static Go CLI &amp; multi-worker supervisor over local AF_UNIX NDJSON</text>
-  <rect x="920" y="15" width="336" height="28" rx="6" class="pill-top" />
-  <text x="1088" y="33" text-anchor="middle" class="pill-top-t">Node 24 · Go 1.26 · SQLite WAL · 0 Runtime Deps</text>
-  <line x1="24" y1="62" x2="1256" y2="62" class="rule" />
-
-  <!-- ==================== LAYER 1: CLIENTS & EXTERNAL RUNNERS ==================== -->
-  <g id="layer-1">
-    <rect x="24" y="72" width="1232" height="90" rx="10" class="tier" />
-    <rect x="24" y="84" width="4" height="66" rx="2" fill="#2563EB" />
-
-    <rect x="38" y="86" width="26" height="20" rx="5" class="l-badge-b" />
-    <text x="51" y="100" text-anchor="middle" class="l-badge-n">L1</text>
-    <text x="70" y="100" class="l-title">Clients &amp;</text>
-    <text x="38" y="118" class="l-title">Runners</text>
-    <text x="38" y="136" class="l-sub">Static Go + Node</text>
-    <text x="38" y="150" class="l-sub">Zero external deps</text>
-    <line x1="174" y1="82" x2="174" y2="152" class="tier-div" />
-
-    <!-- Card 1.1: loopctl -->
-    <rect x="188" y="83" width="296" height="68" rx="8" class="card-b" />
-    <text x="202" y="103" class="ct-mono">loopctl</text>
-    <rect x="382" y="89" width="90" height="20" rx="5" class="tag-b" />
-    <text x="427" y="103" text-anchor="middle" class="tag-b-t">4.94 ms P95</text>
-    <text x="202" y="123" class="cs">Static Go binary (CGO_ENABLED=0)</text>
-    <text x="202" y="140" class="cm">9 namespaces · 45 RPCs · 71.5x</text>
-
-    <!-- Card 1.2: loop-runner -->
-    <rect x="498" y="83" width="420" height="68" rx="8" class="card-b" />
-    <text x="512" y="103" class="ct-mono">loop-runner --workers N</text>
-    <rect x="812" y="89" width="94" height="20" rx="5" class="tag-b" />
-    <text x="859" y="103" text-anchor="middle" class="tag-b-t">Go Supervisor</text>
-    <text x="512" y="123" class="cs">Adapters: codex | claude | cmd · --role / --tag routing</text>
-    <text x="512" y="140" class="cm">Detached worktree · -pgid zero-orphan · │ anti-spoof</text>
-
-    <!-- Card 1.3: experiment_ratchet.mjs -->
-    <rect x="932" y="83" width="310" height="68" rx="8" class="card-b" />
-    <text x="946" y="103" class="ct-mono">experiment_ratchet.mjs</text>
-    <rect x="1146" y="89" width="84" height="20" rx="5" class="tag-b" />
-    <text x="1188" y="103" text-anchor="middle" class="tag-b-t">ABBA Loop</text>
-    <text x="946" y="123" class="cs">Isolated worktree rounds · median/ABBA</text>
-    <text x="946" y="140" class="cm">Fail-closed KEEP/REVERT · &lt;1 KB Frontier</text>
-  </g>
-
-  <!-- Connectors L1 <-> L2 (strictly between outer borders y=162 and y=192) -->
-  <line x1="336" y1="164" x2="336" y2="190" class="wire-b" marker-start="url(#ab-start)" marker-end="url(#ab)" />
-  <line x1="708" y1="164" x2="708" y2="190" class="wire-b" marker-start="url(#ab-start)" marker-end="url(#ab)" />
-  <line x1="1087" y1="164" x2="1087" y2="190" class="wire-b" marker-start="url(#ab-start)" marker-end="url(#ab)" />
-  <text x="522" y="181" text-anchor="middle" class="lbl">NDJSON / AF_UNIX (0600)</text>
-  <text x="898" y="181" text-anchor="middle" class="lbl">Lease Token Auth · Pipelined RPC</text>
-
-  <!-- ==================== LAYER 2: LOCAL UDS BOUNDARY ==================== -->
-  <g id="layer-2">
-    <rect x="24" y="192" width="1232" height="66" rx="10" class="tier" />
-    <rect x="24" y="202" width="4" height="46" rx="2" fill="#0F766E" />
-
-    <rect x="38" y="204" width="26" height="20" rx="5" class="l-badge-t" />
-    <text x="51" y="218" text-anchor="middle" class="l-badge-n">L2</text>
-    <text x="70" y="218" class="l-title">Local UDS</text>
-    <text x="38" y="235" class="l-title">Boundary</text>
-    <text x="38" y="249" class="l-sub">Zero TCP exposure</text>
-    <line x1="174" y1="201" x2="174" y2="249" class="tier-div" />
-
-    <!-- Card 2.1: AF_UNIX Transport -->
-    <rect x="188" y="201" width="638" height="48" rx="8" class="card-t" />
-    <text x="202" y="221" class="ct-mono">AF_UNIX 0600 NDJSON Transport</text>
-    <rect x="692" y="207" width="122" height="20" rx="5" class="tag-t" />
-    <text x="753" y="221" text-anchor="middle" class="tag-t-t">0.32 ms warm RPC</text>
-    <text x="202" y="239" class="cm">4 MiB max frame · pipelined persistent socket · graceful SIGTERM/SIGINT drain</text>
-
-    <!-- Card 2.2: auth fencing -->
-    <rect x="840" y="201" width="402" height="48" rx="8" class="card-t" />
-    <text x="854" y="221" class="ct-mono">auth.{status,lease,revoke}</text>
-    <rect x="1140" y="207" width="90" height="20" rx="5" class="tag-t" />
-    <text x="1185" y="221" text-anchor="middle" class="tag-t-t">SHA-256 Only</text>
-    <text x="854" y="239" class="cm">Opaque short-lived leases · monotonic generation</text>
-  </g>
-
-  <!-- Connectors L2 <-> L3 (strictly between outer borders y=258 and y=288) -->
-  <line x1="480" y1="260" x2="480" y2="286" class="wire-t" marker-start="url(#at-start)" marker-end="url(#at)" />
-  <line x1="1040" y1="260" x2="1040" y2="286" class="wire-t" marker-start="url(#at-start)" marker-end="url(#at)" />
-  <text x="760" y="277" text-anchor="middle" class="lbl-t">Validated RPC Dispatch · 9 Namespaces · 45 Methods · Schema v4</text>
-
-  <!-- ==================== LAYER 3: LOOPD SINGLE-RUNTIME KERNEL ==================== -->
-  <g id="layer-3">
-    <rect x="24" y="288" width="1232" height="176" rx="10" class="tier" />
-    <rect x="24" y="300" width="4" height="152" rx="2" fill="#4F46E5" />
-
-    <!-- Left label column -->
-    <rect x="38" y="302" width="26" height="20" rx="5" class="l-badge-i" />
-    <text x="51" y="316" text-anchor="middle" class="l-badge-n">L3</text>
-    <text x="70" y="316" class="l-title">loopd</text>
-    <text x="38" y="334" class="l-title">Kernel</text>
-    <text x="38" y="352" class="l-sub">Single-Runtime</text>
-    <text x="38" y="366" class="l-sub">Node.js 24 ESM</text>
-
-    <rect x="38" y="382" width="124" height="24" rx="6" class="anchor" />
-    <text x="100" y="398" text-anchor="middle" class="anchor-t">7.25k Core LOC</text>
-    <rect x="38" y="411" width="124" height="20" rx="5" class="tag-i" />
-    <text x="100" y="425" text-anchor="middle" class="tag-i-t">9 NS · 45 RPCs</text>
-    <rect x="38" y="435" width="124" height="20" rx="5" class="tag-i" />
-    <text x="100" y="449" text-anchor="middle" class="tag-i-t">0 Runtime Deps</text>
-    <line x1="174" y1="298" x2="174" y2="454" class="tier-div" />
-
-    <!-- Row 1: goal, task, lease -->
-    <rect x="188" y="299" width="342" height="46" rx="7" class="card-i" />
-    <text x="200" y="317" class="ct-mono">goal</text>
-    <text x="240" y="317" class="cs">9-state FSM + Circuit Breaker</text>
-    <text x="200" y="335" class="cm">optimistic CAS · max_no_progress_turns</text>
-
-    <rect x="544" y="299" width="342" height="46" rx="7" class="card-i" />
-    <text x="556" y="317" class="ct-mono">task</text>
-    <text x="596" y="317" class="cs">Acyclic DAG + Role/Tag Routing</text>
-    <text x="556" y="335" class="cm">role/tags claim · backoff · failure taxonomy</text>
-
-    <rect x="900" y="299" width="342" height="46" rx="7" class="card-i" />
-    <text x="912" y="317" class="ct-mono">lease</text>
-    <text x="958" y="317" class="cs">Monotonic fencing_token + Reaper</text>
-    <text x="912" y="335" class="cm">built-in sweep_expired (--sweep-interval-ms)</text>
-
-    <!-- Row 2: turn, budget, verify -->
-    <rect x="188" y="353" width="342" height="46" rx="7" class="card-i" />
-    <text x="200" y="371" class="ct-mono">turn</text>
-    <text x="240" y="371" class="cs">effect_id CAS + 6-Signal RunawayGuard</text>
-    <text x="200" y="389" class="cm">UTF-16 SHA-256 · late_outcome · watch</text>
-
-    <rect x="544" y="353" width="342" height="46" rx="7" class="card-i" />
-    <text x="556" y="371" class="ct-mono">budget</text>
-    <text x="610" y="371" class="cs">Concurrent reserved_units Holds</text>
-    <text x="556" y="389" class="cm">atomic admit / spend / void · single refund</text>
-
-    <rect x="900" y="353" width="342" height="46" rx="7" class="card-i" />
-    <text x="912" y="371" class="ct-mono">verify</text>
-    <text x="966" y="371" class="cs">Anti-Self-Review &amp; Human Gates</text>
-    <text x="912" y="389" class="cm">subject_sha · SELF_REVIEW_FORBIDDEN</text>
-
-    <!-- Row 3: Coordination Bus (board.*) + system.* -->
-    <rect x="188" y="407" width="810" height="47" rx="7" class="card-p" />
-    <text x="200" y="425" class="ct-mono">board.*</text>
-    <text x="260" y="425" class="ct">Coordination Bus — State-Panel-First</text>
-    <rect x="856" y="411" width="130" height="19" rx="5" class="tag-p" />
-    <text x="921" y="424" text-anchor="middle" class="tag-p-t">Zero-Herd Watch</text>
-    <text x="200" y="443" class="cm">if_channel_seq CAS · body_cut cursor clamp · Park Blocked · visibility_filter (all|human|agent)</text>
-
-    <rect x="1012" y="407" width="230" height="47" rx="7" class="card-n" />
-    <text x="1024" y="425" class="ct-mono">system.*</text>
-    <text x="1090" y="425" class="cs">Admin &amp; Stats</text>
-    <text x="1024" y="443" class="cm">health · stats · shutdown</text>
-  </g>
-
-  <!-- Connectors L3 <-> L4 (strictly between outer borders y=464 and y=494) -->
-  <line x1="364" y1="465" x2="364" y2="492" class="wire-g" marker-end="url(#ag)" />
-  <text x="454" y="483" text-anchor="middle" class="lbl-g">Serialized Write Queue</text>
-
-  <line x1="744" y1="493" x2="744" y2="466" class="wire-g" marker-end="url(#ag)" />
-  <text x="826" y="483" text-anchor="middle" class="lbl-g">4x query_only Reads</text>
-
-  <line x1="1088" y1="465" x2="1088" y2="492" class="wire-a-d" marker-end="url(#aa)" />
-  <text x="1174" y="483" text-anchor="middle" class="lbl-a">Commit &amp; Evidence Refs</text>
-
-  <!-- ==================== LAYER 4: STORAGE & IMMUTABLE EVIDENCE ==================== -->
-  <g id="layer-4">
-    <rect x="24" y="494" width="1232" height="84" rx="10" class="tier" />
-    <rect x="24" y="506" width="4" height="60" rx="2" fill="#059669" />
-
-    <rect x="38" y="508" width="26" height="20" rx="5" class="l-badge-g" />
-    <text x="51" y="522" text-anchor="middle" class="l-badge-n">L4</text>
-    <text x="70" y="522" class="l-title">Storage &amp;</text>
-    <text x="38" y="540" class="l-title">Evidence</text>
-    <text x="38" y="556" class="l-sub">Zero file locks</text>
-    <text x="38" y="569" class="l-sub">Crash-durable WAL</text>
-    <line x1="174" y1="504" x2="174" y2="568" class="tier-div" />
-
-    <!-- Card 4.1: Single-Writer WAL Actor -->
-    <rect x="188" y="504" width="370" height="64" rx="8" class="card-g" />
-    <text x="202" y="523" class="ct">Single-Writer WAL Actor</text>
-    <rect x="396" y="509" width="150" height="20" rx="5" class="tag-g" />
-    <text x="471" y="523" text-anchor="middle" class="tag-g-t">12,291 ops/s · 0 BUSY</text>
-    <text x="202" y="542" class="cm">64-op / 2 ms group commit · per-op SAVEPOINT</text>
-    <text x="202" y="558" class="cs">Zero O_EXCL / flock lockfiles · synchronous=NORMAL</text>
-
-    <!-- Batch commit arrow Actor -> SQLite -->
-    <line x1="558" y1="536" x2="585" y2="536" class="wire-g" marker-end="url(#ag)" />
-
-    <!-- Card 4.2: ReadPool + SQLite WAL -->
-    <rect x="588" y="504" width="332" height="64" rx="8" class="card-g" />
-    <text x="602" y="523" class="ct">ReadPool + SQLite WAL</text>
-    <rect x="782" y="509" width="126" height="20" rx="5" class="tag-g" />
-    <text x="845" y="523" text-anchor="middle" class="tag-g-t">Schema v4 · 15 Tables</text>
-    <text x="602" y="542" class="cm">4x query_only=ON pool · node:sqlite built-in</text>
-    <text x="602" y="558" class="cs">Non-blocking concurrent reads · WAL durability</text>
-
-    <!-- Card 4.3: Durable Branches & Artifacts -->
-    <rect x="936" y="504" width="306" height="64" rx="8" class="card-a" />
-    <text x="950" y="523" class="ct">Durable Git &amp; Artifacts</text>
-    <rect x="1126" y="509" width="104" height="20" rx="5" class="tag-a" />
-    <text x="1178" y="523" text-anchor="middle" class="tag-a-t">Immutable Refs</text>
-    <text x="950" y="542" class="cm">loopd-work/* preserved local branches</text>
-    <text x="950" y="558" class="cm">artifact://sha256/&lt;64hex&gt; bundles</text>
-  </g>
-
-  <!-- ==================== FOOTER SCOREBOARD STRIP ==================== -->
-  <rect x="24" y="588" width="1232" height="24" rx="6" class="foot-bar" />
-  <text x="640" y="604" text-anchor="middle" class="foot-t">
-    Verified v0.4 Benchmarks (Linux x64): <tspan class="foot-hi">4.94 ms</tspan> CLI P95 (71.5x) · <tspan class="foot-hi">0.32 ms</tspan> warm goal.get · <tspan class="foot-hi">12,291 ops/s</tspan> @ 64 agents (173.1x, 0 SQLITE_BUSY) · <tspan class="foot-hi">7,250</tspan> core LOC
-  </text>
+<defs>
+<marker id="ab" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#2563EB" /></marker>
+<marker id="at" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#0F766E" /></marker>
+<marker id="ag" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#059669" /></marker>
+<marker id="aa" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M1 1.5 L9 5 L1 8.5 z" fill="#D97706" /></marker>
+<marker id="ab-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M9 1.5 L1 5 L9 8.5 z" fill="#2563EB" /></marker>
+<marker id="at-start" viewBox="0 0 10 10" refX="1.5" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M9 1.5 L1 5 L9 8.5 z" fill="#0F766E" /></marker>
+</defs>
+<rect x="0" y="0" width="1280" height="620" class="bg" />
+<text x="24" y="30" class="title">loopd v0.5.1 — System Architecture</text>
+<text x="24" y="50" class="sub">Single-runtime Node.js 24 control-plane daemon, static Go CLI &amp; multi-worker supervisor over local AF_UNIX NDJSON</text>
+<rect x="920" y="15" width="336" height="28" rx="6" class="pill-top" />
+<text x="1088" y="33" text-anchor="middle" class="pill-top-t">Node 24 · Go 1.24+ · SQLite WAL · 0 Runtime Deps</text>
+<line x1="24" y1="62" x2="1256" y2="62" class="rule" />
+<g id="layer-1">
+<rect x="24" y="72" width="1232" height="90" rx="10" class="tier" />
+<rect x="24" y="84" width="4" height="66" rx="2" fill="#2563EB" />
+<rect x="38" y="86" width="26" height="20" rx="5" class="l-badge-b" />
+<text x="51" y="100" text-anchor="middle" class="l-badge-n">L1</text>
+<text x="70" y="100" class="l-title">Clients &amp;</text>
+<text x="38" y="118" class="l-title">Runners</text>
+<text x="38" y="136" class="l-sub">Static Go + Node</text>
+<text x="38" y="150" class="l-sub">Zero external deps</text>
+<line x1="174" y1="82" x2="174" y2="152" class="tier-div" />
+<rect x="188" y="83" width="296" height="68" rx="8" class="card-b" />
+<text x="202" y="103" class="ct-mono">loopctl</text>
+<rect x="382" y="89" width="90" height="20" rx="5" class="tag-b" />
+<text x="427" y="103" text-anchor="middle" class="tag-b-t">4.94 ms P95</text>
+<text x="202" y="123" class="cs">Static Go binary (CGO_ENABLED=0)</text>
+<text x="202" y="140" class="cm">9 namespaces · 45 RPCs · 71.5x</text>
+<rect x="498" y="83" width="420" height="68" rx="8" class="card-b" />
+<text x="512" y="103" class="ct-mono">loop-runner --workers N</text>
+<rect x="812" y="89" width="94" height="20" rx="5" class="tag-b" />
+<text x="859" y="103" text-anchor="middle" class="tag-b-t">Go Supervisor</text>
+<text x="512" y="123" class="cs">Adapters: codex | claude | cmd · --role / --tag routing</text>
+<text x="512" y="140" class="cm">Detached worktree · subreaper PG · token meter</text>
+<rect x="932" y="83" width="310" height="68" rx="8" class="card-b" />
+<text x="946" y="103" class="ct-mono">experiment_ratchet.mjs</text>
+<rect x="1146" y="89" width="84" height="20" rx="5" class="tag-b" />
+<text x="1188" y="103" text-anchor="middle" class="tag-b-t">ABBA Loop</text>
+<text x="946" y="123" class="cs">Isolated worktree rounds · median/ABBA</text>
+<text x="946" y="140" class="cm">Fail-closed KEEP/REVERT · &lt;1 KB Frontier</text>
+</g>
+<line x1="336" y1="164" x2="336" y2="190" class="wire-b" marker-start="url(#ab-start)" marker-end="url(#ab)" />
+<line x1="708" y1="164" x2="708" y2="190" class="wire-b" marker-start="url(#ab-start)" marker-end="url(#ab)" />
+<line x1="1087" y1="164" x2="1087" y2="190" class="wire-b" marker-start="url(#ab-start)" marker-end="url(#ab)" />
+<text x="522" y="181" text-anchor="middle" class="lbl">NDJSON / AF_UNIX (0600)</text>
+<text x="898" y="181" text-anchor="middle" class="lbl">Lease Token Auth · Pipelined RPC</text>
+<g id="layer-2">
+<rect x="24" y="192" width="1232" height="66" rx="10" class="tier" />
+<rect x="24" y="202" width="4" height="46" rx="2" fill="#0F766E" />
+<rect x="38" y="204" width="26" height="20" rx="5" class="l-badge-t" />
+<text x="51" y="218" text-anchor="middle" class="l-badge-n">L2</text>
+<text x="70" y="218" class="l-title">Local UDS</text>
+<text x="38" y="235" class="l-title">Boundary</text>
+<text x="38" y="249" class="l-sub">Zero TCP exposure</text>
+<line x1="174" y1="201" x2="174" y2="249" class="tier-div" />
+<rect x="188" y="201" width="638" height="48" rx="8" class="card-t" />
+<text x="202" y="221" class="ct-mono">AF_UNIX 0600 NDJSON Transport</text>
+<rect x="692" y="207" width="122" height="20" rx="5" class="tag-t" />
+<text x="753" y="221" text-anchor="middle" class="tag-t-t">0.32 ms warm RPC</text>
+<text x="202" y="239" class="cm">4 MiB max frame · pipelined persistent socket · graceful SIGTERM/SIGINT drain</text>
+<rect x="840" y="201" width="402" height="48" rx="8" class="card-t" />
+<text x="854" y="221" class="ct-mono">auth.{status,lease,revoke}</text>
+<rect x="1140" y="207" width="90" height="20" rx="5" class="tag-t" />
+<text x="1185" y="221" text-anchor="middle" class="tag-t-t">SHA-256 Only</text>
+<text x="854" y="239" class="cm">Opaque short-lived leases · monotonic generation</text>
+</g>
+<line x1="480" y1="260" x2="480" y2="286" class="wire-t" marker-start="url(#at-start)" marker-end="url(#at)" />
+<line x1="1040" y1="260" x2="1040" y2="286" class="wire-t" marker-start="url(#at-start)" marker-end="url(#at)" />
+<text x="760" y="277" text-anchor="middle" class="lbl-t">Validated RPC Dispatch · 9 Namespaces · 45 Methods · Schema v5</text>
+<g id="layer-3">
+<rect x="24" y="288" width="1232" height="176" rx="10" class="tier" />
+<rect x="24" y="300" width="4" height="152" rx="2" fill="#4F46E5" />
+<rect x="38" y="302" width="26" height="20" rx="5" class="l-badge-i" />
+<text x="51" y="316" text-anchor="middle" class="l-badge-n">L3</text>
+<text x="70" y="316" class="l-title">loopd</text>
+<text x="38" y="334" class="l-title">Kernel</text>
+<text x="38" y="352" class="l-sub">Single-Runtime</text>
+<text x="38" y="366" class="l-sub">Node.js 24 ESM</text>
+<rect x="38" y="382" width="124" height="24" rx="6" class="anchor" />
+<text x="100" y="398" text-anchor="middle" class="anchor-t">8.28k Core LOC</text>
+<rect x="38" y="411" width="124" height="20" rx="5" class="tag-i" />
+<text x="100" y="425" text-anchor="middle" class="tag-i-t">9 NS · 45 RPCs</text>
+<rect x="38" y="435" width="124" height="20" rx="5" class="tag-i" />
+<text x="100" y="449" text-anchor="middle" class="tag-i-t">0 Runtime Deps</text>
+<line x1="174" y1="298" x2="174" y2="454" class="tier-div" />
+<rect x="188" y="299" width="342" height="46" rx="7" class="card-i" />
+<text x="200" y="317" class="ct-mono">goal</text>
+<text x="240" y="317" class="cs">9-state FSM + Circuit Breaker</text>
+<text x="200" y="335" class="cm">optimistic CAS · max_no_progress_turns</text>
+<rect x="544" y="299" width="342" height="46" rx="7" class="card-i" />
+<text x="556" y="317" class="ct-mono">task</text>
+<text x="596" y="317" class="cs">Acyclic DAG + Role/Tag Routing</text>
+<text x="556" y="335" class="cm">role/tags claim · backoff · failure taxonomy</text>
+<rect x="900" y="299" width="342" height="46" rx="7" class="card-i" />
+<text x="912" y="317" class="ct-mono">lease</text>
+<text x="958" y="317" class="cs">Monotonic fencing_token + Reaper</text>
+<text x="912" y="335" class="cm">built-in sweep_expired (--sweep-interval-ms)</text>
+<rect x="188" y="353" width="342" height="46" rx="7" class="card-i" />
+<text x="200" y="371" class="ct-mono">turn</text>
+<text x="240" y="371" class="cs">effect_id CAS + 6-Signal RunawayGuard</text>
+<text x="200" y="389" class="cm">UTF-16 SHA-256 · late_outcome · watch</text>
+<rect x="544" y="353" width="342" height="46" rx="7" class="card-i" />
+<text x="556" y="371" class="ct-mono">budget</text>
+<text x="610" y="371" class="cs">Concurrent reserved_units Holds</text>
+<text x="556" y="389" class="cm">atomic admit / spend / void · single refund</text>
+<rect x="900" y="353" width="342" height="46" rx="7" class="card-i" />
+<text x="912" y="371" class="ct-mono">verify</text>
+<text x="966" y="371" class="cs">Anti-Self-Review &amp; Human Gates</text>
+<text x="912" y="389" class="cm">subject_sha · SELF_REVIEW_FORBIDDEN</text>
+<rect x="188" y="407" width="810" height="47" rx="7" class="card-p" />
+<text x="200" y="425" class="ct-mono">board.*</text>
+<text x="260" y="425" class="ct">Optional / Frozen State-Panel Bus</text>
+<rect x="856" y="411" width="130" height="19" rx="5" class="tag-p" />
+<text x="921" y="424" text-anchor="middle" class="tag-p-t">Zero-Herd Watch</text>
+<text x="200" y="443" class="cm">if_channel_seq CAS · body_cut cursor clamp · Park Blocked · visibility_filter (all|human|agent)</text>
+<rect x="1012" y="407" width="230" height="47" rx="7" class="card-n" />
+<text x="1024" y="425" class="ct-mono">system.*</text>
+<text x="1090" y="425" class="cs">Admin &amp; Stats</text>
+<text x="1024" y="443" class="cm">health · stats · shutdown</text>
+</g>
+<line x1="364" y1="465" x2="364" y2="492" class="wire-g" marker-end="url(#ag)" />
+<text x="454" y="483" text-anchor="middle" class="lbl-g">Serialized Write Queue</text>
+<line x1="744" y1="493" x2="744" y2="466" class="wire-g" marker-end="url(#ag)" />
+<text x="826" y="483" text-anchor="middle" class="lbl-g">4x query_only Reads</text>
+<line x1="1088" y1="465" x2="1088" y2="492" class="wire-a-d" marker-end="url(#aa)" />
+<text x="1174" y="483" text-anchor="middle" class="lbl-a">Commit &amp; Evidence Refs</text>
+<g id="layer-4">
+<rect x="24" y="494" width="1232" height="84" rx="10" class="tier" />
+<rect x="24" y="506" width="4" height="60" rx="2" fill="#059669" />
+<rect x="38" y="508" width="26" height="20" rx="5" class="l-badge-g" />
+<text x="51" y="522" text-anchor="middle" class="l-badge-n">L4</text>
+<text x="70" y="522" class="l-title">Storage &amp;</text>
+<text x="38" y="540" class="l-title">Evidence</text>
+<text x="38" y="556" class="l-sub">Zero file locks</text>
+<text x="38" y="569" class="l-sub">Crash-durable WAL</text>
+<line x1="174" y1="504" x2="174" y2="568" class="tier-div" />
+<rect x="188" y="504" width="370" height="64" rx="8" class="card-g" />
+<text x="202" y="523" class="ct">Single-Writer WAL Actor</text>
+<rect x="396" y="509" width="150" height="20" rx="5" class="tag-g" />
+<text x="471" y="523" text-anchor="middle" class="tag-g-t">12,291 ops/s · 0 BUSY</text>
+<text x="202" y="542" class="cm">64-op / 2 ms group commit · per-op SAVEPOINT</text>
+<text x="202" y="558" class="cs">Zero O_EXCL / flock lockfiles · --sync normal|full</text>
+<line x1="558" y1="536" x2="585" y2="536" class="wire-g" marker-end="url(#ag)" />
+<rect x="588" y="504" width="332" height="64" rx="8" class="card-g" />
+<text x="602" y="523" class="ct">ReadPool + SQLite WAL</text>
+<rect x="782" y="509" width="126" height="20" rx="5" class="tag-g" />
+<text x="845" y="523" text-anchor="middle" class="tag-g-t">Schema v5 · 15 Tables</text>
+<text x="602" y="542" class="cm">4x query_only=ON pool · node:sqlite built-in</text>
+<text x="602" y="558" class="cs">Non-blocking concurrent reads · WAL durability</text>
+<rect x="936" y="504" width="306" height="64" rx="8" class="card-a" />
+<text x="950" y="523" class="ct">Durable Git &amp; Artifacts</text>
+<rect x="1126" y="509" width="104" height="20" rx="5" class="tag-a" />
+<text x="1178" y="523" text-anchor="middle" class="tag-a-t">Immutable Refs</text>
+<text x="950" y="542" class="cm">refs/loopd/recovery/* private refs</text>
+<text x="950" y="558" class="cm">artifact://sha256/&lt;64hex&gt; bundles</text>
+</g>
+<rect x="24" y="588" width="1232" height="24" rx="6" class="foot-bar" />
+<text x="640" y="604" text-anchor="middle" class="foot-t">
+    Verified v0.5.1 Baseline (Linux x64): <tspan class="foot-hi">4.94 ms</tspan> CLI P95 (71.5x) · <tspan class="foot-hi">0.32 ms</tspan> warm goal.get · <tspan class="foot-hi">12,291 ops/s</tspan> @ 64 agents (173.1x, 0 SQLITE_BUSY) · <tspan class="foot-hi">8,282</tspan> core LOC
+</text>
 </svg>

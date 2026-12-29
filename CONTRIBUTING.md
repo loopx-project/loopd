@@ -1,41 +1,40 @@
 # Contributing to loopd
 
-Keep contributions small, deterministic, and aligned with the Unix daemon scope in [README.md](README.md), [PROTOCOL.md](PROTOCOL.md), and [ROADMAP.md](ROADMAP.md). Explicit non-goals (Workbench/UI, desktop installers, chat bots, Python runtime wrappers, dual-language bridges, and unexecuted formal theater) are not accepted.
+Keep contributions small, deterministic, and aligned with the Unix kernel scope in [README.md](README.md), [PROTOCOL.md](PROTOCOL.md), and [ROADMAP.md](ROADMAP.md). Explicit non-goals (Workbench/UI, desktop installers, chat bots, Python runtime harnesses, dual-language bridges, and unexecuted formal theater) are not accepted.
 
 ## Prerequisites and Build
 
-- **Node.js `>= 24.21.0`** (built-in `node:sqlite` and `node:crypto`; `package.json` has only `typescript` and `@types/node` devDeps)
-- **Go `>= 1.26`** (stdlib only; zero external modules in `cmd/loopctl/` & `cmd/loop-runner/`)
-- **System `python3`** (stdlib only for `scripts/ratchet_check.py`; zero `pip` or third-party packages)
+- **Node.js `>= 24.19.0`** (built-in `node:sqlite` and `node:crypto`; `package.json` has only `typescript` and `@types/node` devDeps)
+- **Go `>= 1.24.0`** (stdlib only; zero external modules in `cmd/loopctl/` & `cmd/loop-runner/`)
+- **System `python3`** (stdlib only for `scripts/ratchet_check.py`; zero third-party packages)
 
 ```bash
 npm ci
-make build-loopd build-loopctl   # compiles loopd/dist/ and static bin/loopctl (both gitignored)
+make build   # compiles loopd/dist/, static bin/loopctl, and bin/loop-runner (all gitignored)
 ```
 
-Never commit compiled binaries, `loopd/dist/`, `bin/`, or `.svg` assets.
+Never commit compiled binaries (`loopd/dist/`, `bin/`); `.svg` files are banned outside `assets/` (`assets/` allows at most 3 pure-vector SVGs, `<= 32 KiB` each).
 
 ## Bug Fixes and Anti-Entropy Policy
 
-- **DST-first**: Reproduce every state, lease, budget, CLI, or durability bug with a deterministic failing test in `tests/dst/` (reproducible via `DST_SEED`) against the real SQLite WAL engine, live `loopd` UDS daemon, or compiled `loopctl` binary before fixing. Do not add unexecuted formal proof files or mock-only tests.
-- **Monotonic ratchet ceilings**: Stay within `.github/ratchet.json` `v0.3` ceilings (`max_loopd_core_loc: 6400` / `HARD_KERNEL_CAP_LOC = 8000`, `max_total_loc: 26584`, `max_total_bytes: 1207638` / `HARD_TOTAL_CAP_BYTES = 1.5 MiB`); forbidden legacy paths (`loopx/`, `packages/`, `docs/`, `man/`, `pyproject.toml`, etc.) may never return. Lower ceilings via `python3 scripts/ratchet_check.py --update-ceilings`; raising ceilings within a milestone is prohibited.
-- **Zero forbidden primitives**: `loopd/src/` must never contain `O_EXCL`, `flock`, `.ts-effect.lock`, or `.localeCompare()`.
+- **DST-first**: Reproduce every state, lease, budget, delivery, CLI, or runner bug with a deterministic failing test in `tests/dst/` (reproducible via `DST_SEED`) against the real SQLite WAL engine, live `loopd` daemon, or compiled Go binaries before fixing. Do not add unexecuted formal proof files or mock-only tests.
+- **Monotonic ratchet ceilings**: Stay within `.github/ratchet.json` `v0.5` ceilings (`max_loopd_core_loc: 8,750` / `HARD_KERNEL_CAP_LOC = 12,000`, `max_total_loc: 42,000` / `45,000`, `max_total_bytes: 1,950,000` / `2.2 MiB`); forbidden legacy paths (`loopx/`, `packages/`, `docs/`, `man/`, `pyproject.toml`, etc.) may never return or be removed from forbidden sets. Lower ceilings via `python3 scripts/ratchet_check.py --update-ceilings`; raising ceilings within a milestone is prohibited.
+- **Zero forbidden primitives**: `loopd/src/` and eval suites must never contain `O_EXCL`, `flock`, `.ts-effect.lock`, or `.localeCompare()`.
 
 ## Blocking CI and Merge Policy
 
 Every PR must pass all required checks before merge:
-- `.github/workflows/ci.yml`: `ratchet-gate`, `loopd-build-and-dst`, `loopctl-go`, and `latency-gate` (`bench_loopd.mjs --ci-gate`: `loopctl` P95 `< 15 ms`, `0` `SQLITE_BUSY`).
-- `.github/workflows/dco.yml`: `Sign-off` verifying `Signed-off-by` on every commit.
+- `.github/workflows/ci.yml`: `ratchet-gate`, `loopd-build-and-dst`, `loopctl-go`, and `latency-gate` (`bench_loopd.mjs --ci-gate`: per-cmd & aggregate P95 `< 15 ms`, `0` `SQLITE_BUSY`, frozen `16/32/64` tiers).
+- `.github/workflows/dco.yml`: `Sign-off` verifying author-matched `Signed-off-by` trailers on every commit.
 - **Strictly prohibited**: `wait_for_ci=false`, `--admin` self-merge / branch-protection bypasses, and `runtime-main-*` / `desktop-main-*` tags.
 
 ## Local Verification Before Pushing
 
 ```bash
-npm ci && make build-loopd build-loopctl
-make test-go
-node --no-warnings --experimental-sqlite --experimental-strip-types --test loopd/test/*.test.ts tests/dst/*.test.ts
-node --no-warnings scripts/bench_loopd.mjs --ci-gate
-python3 scripts/ratchet_check.py && git diff --check
+npm ci && make build test dst bench ratchet
+node --no-warnings --experimental-sqlite --experimental-strip-types --test tests/long_horizon/*.test.ts
+node --no-warnings scripts/experiment_ratchet.mjs --self-test
+git diff --check
 ```
 
 ## Public/Private Boundaries, License, and DCO
