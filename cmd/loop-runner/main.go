@@ -1209,7 +1209,14 @@ func (r *Runner) runTask(ctx context.Context, task Task, bs *boardState, repoMu 
 
 	if budgetReserved && adapterRan && !adapterStartFailed && !(ctx.Err() != nil && out.Status == "outcome_unknown") {
 		spendUnits := int64(r.Cfg.ReserveUnits)
-		spendParams := M{"effect_id": effectID(turnID, "budget.spend"), "goal_id": r.Cfg.GoalID, "units": spendUnits, "turn_id": turnID, "reservation_effect_id": resEff}
+		spendParams := M{
+			"effect_id":             effectID(turnID, "budget.spend"),
+			"goal_id":               r.Cfg.GoalID,
+			"units":                 spendUnits,
+			"turn_id":               turnID,
+			"reservation_effect_id": resEff,
+			"allow_overrun":         true,
+		}
 		if hasUsageAcct {
 			spendUnits = usageAcct.ChargedUnits
 			spendParams["units"], spendParams["meta"] = spendUnits, usageAcct.ToMap()

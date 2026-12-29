@@ -1648,9 +1648,10 @@ func runBudget(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 		"spend": func(a []string) int {
 			var goalID, effectID, turnID, todoID, replanID, kind, reservationEffectID string
 			var units optInt64
-			return runSubRPC(cfg, "budget spend", "loopctl budget spend --goal <goal_id> --effect-id <id> --units <n> [--turn <id>] [--todo <id>] [--replan <id>] [--kind <kind>] [--reservation-effect-id <id>]", "budget.spend", a,
+			var allowOverrun optBool
+			return runSubRPC(cfg, "budget spend", "loopctl budget spend --goal <goal_id> --effect-id <id> --units <n> [--turn <id>] [--todo <id>] [--replan <id>] [--kind <kind>] [--reservation-effect-id <id>] [--allow-overrun]", "budget.spend", a,
 				func(fs *flag.FlagSet) {
-					bindFlags(fs, &goalID, "goal,goal-id", &effectID, "effect-id", &units, "units", &turnID, "turn,turn-id", &todoID, "todo,todo-id", &replanID, "replan,replan-id", &kind, "kind", &reservationEffectID, "reservation-effect-id")
+					bindFlags(fs, &goalID, "goal,goal-id", &effectID, "effect-id", &units, "units", &turnID, "turn,turn-id", &todoID, "todo,todo-id", &replanID, "replan,replan-id", &kind, "kind", &reservationEffectID, "reservation-effect-id", &allowOverrun, "allow-overrun")
 				},
 				func(pos []string) (map[string]any, error) {
 					if err := rejectExtraPos(pos); err != nil {
@@ -1661,6 +1662,9 @@ func runBudget(cfg *globalConfig, args []string, stdout, stderr io.Writer) int {
 					}
 					p := map[string]any{"goal_id": goalID, "effect_id": effectID, "units": units.val}
 					setOpts(p, "turn_id", turnID, "todo_id", todoID, "replan_id", replanID, "kind", kind, "reservation_effect_id", reservationEffectID)
+					if allowOverrun.set && allowOverrun.val {
+						p["allow_overrun"] = true
+					}
 					return p, nil
 				}, stdout, stderr)
 		},

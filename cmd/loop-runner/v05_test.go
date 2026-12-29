@@ -1482,3 +1482,199 @@ func TestV051LiveP1Fixes(t *testing.T) {
 		}
 	})
 }
+
+func TestV052MonotonicBudgetSpend(t *testing.T) {
+	overResp := func(g string, lim, eu, sp, ov, set int64, rep bool) M {
+		return M{"entry": M{"goal_id": g, "units": eu}, "budget": M{"goal_id": g, "limit_units": lim, "spent_units": sp, "reserved_units": 0, "remaining_units": 0, "overrun_units": ov, "over_budget": true}, "settled_reserved_units": set, "replayed": rep}
+	}
+	chkSpend := func(t *testing.T, p M, g string, units float64) {
+		t.Helper()
+		tid, _ := p["turn_id"].(string)
+		if tid == "" || p["goal_id"] != g || p["effect_id"] != effectID(tid, "budget.spend") || p["reservation_effect_id"] != effectID(tid, "budget.admit") || p["units"].(float64) != units || p["allow_overrun"] != true {
+			t.Fatalf("bad spend params: %#v", p)
+		}
+	}
+
+	t.Run("worker_over_budget_measured_and_fallback", func(t *testing.T) {
+		repo, _ := initTestGitRepo(t)
+		artDir := t.TempDir()
+		var mu sync.Mutex
+		var gotAdmit, gotSpend M
+		statusCalls := 0
+		ms, cap := startSingleTaskMock(t, "g-ovw", mkTask("t-ovw", "g-ovw", `printf '{"total_tokens":356001}' > "$LOOPD_USAGE_FILE" && echo done > f1.txt`), func(m string, p M) (any, *RPCError, bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			switch m {
+			case "budget.admit":
+				gotAdmit = p
+				return M{"admitted": true}, nil, true
+			case "budget.spend":
+				gotSpend = p
+				return overResp("g-ovw", 150, 357, 357, 207, 10, false), nil, true
+			case "budget.status":
+				statusCalls++
+			}
+			return nil, nil, false
+		})
+		r, _ := mkRunner(ms.sock, "g-ovw", "bw", func(c *Config) { c.Repo, c.ArtifactDir, c.RepoID, c.ReserveUnits = repo, artDir, "local/ex", 10 })
+		mustRun(t, r)
+		mu.Lock()
+		admitP, spendP, stCalls := gotAdmit, gotSpend, statusCalls
+		mu.Unlock()
+		if _, has := admitP["allow_overrun"]; has || admitP["reserve"] != true || admitP["units"].(float64) != 10 {
+			t.Fatalf("admit: %#v", admitP)
+		}
+		chkSpend(t, spendP, "g-ovw", 357)
+		if meta, _ := spendP["meta"].(M); meta["meter"] != "measured" || meta["source"] != "cmd_usage_file" || meta["adapter_reported"] != true || meta["total_tokens"].(float64) != 356001 || meta["reserved_units"].(float64) != 10 || meta["charged_units"].(float64) != 357 || meta["overrun"] != true || meta["overrun_units"].(float64) != 347 || meta["unreconciled_exposure"] != nil {
+			t.Fatalf("meta: %#v", meta)
+		}
+		resM, _ := cap.settle["result"].(M)
+		ua, _ := resM["usage_accounting"].(M)
+		if stCalls != 0 || cap.settle["status"] != "completed" || cap.complete == nil || cap.fail != nil || cap.complete["candidate"] == nil || resM["unreconciled_spend"] != nil || resM["budget_spend_error"] != nil || resM["unreconciled_units"] != nil || ua["charged_units"].(float64) != 357 || ua["unreconciled_exposure"] != nil {
+			t.Fatalf("worker complete: st=%d settle=%#v complete=%#v fail=%#v", stCalls, cap.settle, cap.complete, cap.fail)
+		}
+
+		// Reserve fallback also opts in and completes cleanly under over-budget response.
+		var fbSpend M
+		msFB, capFB := startSingleTaskMock(t, "g-ovfb", mkTask("t-ovfb", "g-ovfb", `true`), func(m string, p M) (any, *RPCError, bool) {
+			if m == "budget.spend" {
+				mu.Lock()
+				fbSpend = p
+				mu.Unlock()
+				return overResp("g-ovfb", 5, 10, 10, 5, 10, false), nil, true
+			}
+			return nil, nil, false
+		})
+		rFB, _ := mkRunner(msFB.sock, "g-ovfb", "bfb", func(c *Config) { c.ReserveUnits = 10 })
+		mustRun(t, rFB)
+		mu.Lock()
+		fbP := fbSpend
+		mu.Unlock()
+		chkSpend(t, fbP, "g-ovfb", 10)
+		if fbMeta, _ := fbP["meta"].(M); capFB.complete == nil || capFB.settle["status"] != "completed" || fbMeta["meter"] != "reserve_fallback" || fbMeta["charged_units"].(float64) != 10 {
+			t.Fatalf("fallback: spend=%#v settle=%#v complete=%#v", fbP, capFB.settle, capFB.complete)
+		}
+	})
+
+	t.Run("formal_reviewer_over_budget_pass_and_negative_review", func(t *testing.T) {
+		repo, baseSHA := initTestGitRepo(t)
+		artDir := t.TempDir()
+		digest, uri, _ := seedBundle(t, repo, artDir, baseSHA, "local/ex")
+		target := mkCandTarget("t-int", "g-r7", mkCand("local/ex", baseSHA, digest))
+		var mu sync.Mutex
+		runRev := func(tid, owner, verdict string) (M, *mockCapture, error) {
+			var got M
+			tk := mkRevTask(tid, "g-r7", "t-int", "gate-1", `printf '{"total_tokens":112001}' > "$LOOPD_USAGE_FILE" && printf '`+verdict+`'`, M{"subject_sha": baseSHA, "artifact_refs": []string{uri}})
+			ms, cap := startReviewMock(t, "g-r7", "gate-1", "t-int", target, tk, func(m string, p M) (any, *RPCError, bool) {
+				if m == "budget.spend" {
+					mu.Lock()
+					got = p
+					mu.Unlock()
+					return overResp("g-r7", 2000, 113, 2071, 71, 10, false), nil, true
+				}
+				return nil, nil, false
+			})
+			r, _ := mkRevRunner(ms.sock, "g-r7", owner, repo, artDir, "local/ex", func(c *Config) { c.ReserveUnits = 10 })
+			err := r.Run(bg)
+			mu.Lock()
+			sp := got
+			mu.Unlock()
+			return sp, cap, err
+		}
+		spP, capP, errP := runRev("t-rev-pass", "rev-1", `{"passed":true,"summary":"looks good","issues":[]}`)
+		if errP != nil {
+			t.Fatalf("pass rev: %v", errP)
+		}
+		chkSpend(t, spP, "g-r7", 113)
+		if capP.verify == nil || capP.verify["passed"] != true || capP.verify["subject_sha"] != baseSHA || capP.settle["status"] != "completed" || capP.complete == nil || capP.fail != nil {
+			t.Fatalf("pass rev state: verify=%#v settle=%#v complete=%#v fail=%#v", capP.verify, capP.settle, capP.complete, capP.fail)
+		}
+		spN, capN, errN := runRev("t-rev-neg", "rev-2", `{"passed":false,"summary":"missing edge test","issues":["add test"]}`)
+		if errN == nil || !strings.Contains(errN.Error(), "review_rejected") {
+			t.Fatalf("neg rev err=%v", errN)
+		}
+		chkSpend(t, spN, "g-r7", 113)
+		if capN.verify == nil || capN.verify["passed"] != false || capN.settle["status"] != "failed" || capN.settle["failure_class"] != "review_rejected" || capN.fail == nil || capN.fail["failure_class"] != "review_rejected" || capN.fail["auto_requeue"] != false || capN.complete != nil {
+			t.Fatalf("neg rev state: verify=%#v settle=%#v fail=%#v complete=%#v", capN.verify, capN.settle, capN.fail, capN.complete)
+		}
+	})
+
+	t.Run("admit_denied_replay_and_true_failures", func(t *testing.T) {
+		ranMarker := filepath.Join(t.TempDir(), "should_not_exist")
+		var mu sync.Mutex
+		var adP M
+		msD, capD := startSingleTaskMock(t, "g-deny", mkTask("t-deny", "g-deny", fmt.Sprintf("touch %q", ranMarker)), func(m string, p M) (any, *RPCError, bool) {
+			if m == "budget.admit" {
+				mu.Lock()
+				adP = p
+				mu.Unlock()
+				return nil, errM("BUDGET_EXCEEDED", "goal in debt"), true
+			}
+			return nil, nil, false
+		})
+		rD, _ := mkRunner(msD.sock, "g-deny", "bd", func(c *Config) { c.ReserveUnits = 10 })
+		if err := rD.Run(bg); err == nil || !strings.Contains(err.Error(), "admit_rejected") {
+			t.Fatalf("admit err=%v", err)
+		}
+		if _, err := os.Stat(ranMarker); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("adapter ran: %v", err)
+		}
+		mu.Lock()
+		adCopy := adP
+		mu.Unlock()
+		if _, has := adCopy["allow_overrun"]; has || capD.spend != nil || capD.complete != nil || capD.settle["failure_class"] != "admit_rejected" || capD.fail["failure_class"] != "admit_rejected" || capD.fail["auto_requeue"] != false {
+			t.Fatalf("admit deny: %#v %#v %#v", adCopy, capD.settle, capD.fail)
+		}
+
+		var frames []string
+		var allowVals []any
+		sockRep := startRawUDS(t, func(conn net.Conn, req rawReqFrame) {
+			if req.Method == "budget.spend" {
+				b, _ := json.Marshal(req.Params)
+				mu.Lock()
+				frames, allowVals = append(frames, string(b)), append(allowVals, req.Params["allow_overrun"])
+				n := len(frames)
+				mu.Unlock()
+				if n == 1 {
+					return
+				}
+				writeOKFrame(conn, req.ID, overResp("g-rep2", 150, 737, 1094, 944, 10, true))
+				return
+			}
+			rawStdReply(conn, req, "g-rep2", mkTask("t-rep2", "g-rep2", `printf '{"total_tokens":736001}' > "$LOOPD_USAGE_FILE"`))
+		})
+		rRep, _ := mkRunner(sockRep, "g-rep2", "br2", func(c *Config) { c.ReserveUnits = 10 })
+		mustRun(t, rRep)
+		mu.Lock()
+		fCopy, aCopy := append([]string(nil), frames...), append([]any(nil), allowVals...)
+		mu.Unlock()
+		if len(fCopy) != 2 || fCopy[0] != fCopy[1] || aCopy[0] != true || aCopy[1] != true {
+			t.Fatalf("replay: allow=%v frames=%v", aCopy, fCopy)
+		}
+
+		for _, tc := range []struct {
+			code, msg, wantFC string
+			wantRec           bool
+		}{
+			{"CONFLICT", "ACTIVE_RESERVATION_REQUIRED", "spend_rejected", false},
+			{"NOT_FOUND", "missing reservation", "spend_rejected", false},
+			{"PERMISSION_DENIED", "wrong owner", "lease_lost", true},
+			{"UNAVAILABLE", "daemon restarting", "rpc_outcome_unknown", true},
+		} {
+			msF, capF := startSingleTaskMock(t, "g-err", mkTask("t-err", "g-err", `printf '{"total_tokens":15000}' > "$LOOPD_USAGE_FILE"`), errOv("budget.spend", tc.code, tc.msg))
+			rF, _ := mkRunner(msF.sock, "g-err", "be", func(c *Config) { c.ReserveUnits = 5 })
+			err := rF.Run(bg)
+			if err == nil || capF.complete != nil {
+				t.Fatalf("%s: err=%v complete=%#v", tc.code, err, capF.complete)
+			}
+			if tc.wantRec {
+				var re *RecoveryError
+				if !errors.As(err, &re) || re.FailureClass != tc.wantFC || capF.settle != nil {
+					t.Fatalf("%s: err=%v settle=%#v", tc.code, err, capF.settle)
+				}
+			} else if resM, _ := capF.settle["result"].(M); capF.settle["status"] != "outcome_unknown" || capF.settle["failure_class"] != tc.wantFC || capF.fail["failure_class"] != tc.wantFC || resM["unreconciled_spend"] != true || resM["usage_accounting"].(M)["unreconciled_exposure"] != true {
+				t.Fatalf("%s: settle=%#v fail=%#v", tc.code, capF.settle, capF.fail)
+			}
+		}
+	})
+}

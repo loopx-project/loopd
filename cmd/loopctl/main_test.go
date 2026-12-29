@@ -705,3 +705,52 @@ func TestV04SubcommandsFlagsAndValidation(t *testing.T) {
 		})
 	})
 }
+
+func TestV052BudgetAllowOverrunAndStatus(t *testing.T) {
+	srv := startEchoUDS(t)
+	spArgs := func(eid, units string, extra ...string) S {
+		return append(S{"budget", "spend", "--goal", "g1", "--effect-id", eid, "--units", units}, extra...)
+	}
+	runCLICases(t, srv, []cliCase{
+		{name: "omits allow_overrun when unset", args: spArgs("eff-1", "50", "--turn", "turn-1", "--todo", "td-1", "--replan", "rp-1", "--kind", "llm", "--reservation-effect-id", "res-1"), method: "budget.spend", expect: M{"goal_id": "g1", "effect_id": "eff-1", "units": float64(50), "turn_id": "turn-1", "todo_id": "td-1", "replan_id": "rp-1", "kind": "llm", "reservation_effect_id": "res-1"}, absent: S{"allow_overrun"}},
+		{name: "omits allow_overrun when false", args: spArgs("eff-2", "50", "--turn", "turn-1", "--reservation-effect-id", "res-1", "--allow-overrun=false"), method: "budget.spend", expect: M{"goal_id": "g1", "effect_id": "eff-2", "units": float64(50), "turn_id": "turn-1", "reservation_effect_id": "res-1"}, absent: S{"allow_overrun"}},
+		{name: "forwards bare allow-overrun", args: spArgs("eff-3", "357", "--turn", "turn-1", "--reservation-effect-id", "res-1", "--allow-overrun"), method: "budget.spend", expect: M{"goal_id": "g1", "effect_id": "eff-3", "units": float64(357), "turn_id": "turn-1", "reservation_effect_id": "res-1", "allow_overrun": true}},
+		{name: "forwards allow-overrun=true with turn", args: spArgs("eff-4", "737", "--turn", "turn-2", "--allow-overrun=true"), method: "budget.spend", expect: M{"goal_id": "g1", "effect_id": "eff-4", "units": float64(737), "turn_id": "turn-2", "allow_overrun": true}, absent: S{"reservation_effect_id"}},
+		{name: "defers reservation check to daemon", args: spArgs("eff-5", "10", "--allow-overrun"), method: "budget.spend", expect: M{"goal_id": "g1", "effect_id": "eff-5", "units": float64(10), "allow_overrun": true}, absent: S{"turn_id", "reservation_effect_id"}},
+	})
+
+	t.Run("invalid allow-overrun and help", func(t *testing.T) {
+		assertBadCLI(t, []badCase{
+			{"invalid bool", spArgs("e1", "5", "--allow-overrun=maybe")},
+			{"trailing arg", spArgs("e1", "5", "--allow-overrun", "extra")},
+		})
+		if code, stdout, stderr := runCLI(S{"budget", "spend", "--help"}, ""); code != ExitOK || !strings.Contains(stdout, "--allow-overrun") || stderr != "" {
+			t.Fatalf("help: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+	})
+
+	t.Run("error propagation and status JSON passthrough", func(t *testing.T) {
+		errSrv := startTestUDSServer(t, func(req recordedReq) ([]byte, time.Duration, bool) {
+			if req.Method == "budget.spend" {
+				return errFrame(req.ID, "CONFLICT", "Active reservation required", M{"reason": "ACTIVE_RESERVATION_REQUIRED"}), 0, false
+			}
+			return okFrame(req.ID, M{"budget": M{"goal_id": "g1", "limit_units": 150, "spent_units": 1094, "reserved_units": 0, "remaining_units": 0, "overrun_units": 944, "over_budget": true, "updated_at_ms": 1700000000000}}), 0, false
+		})
+		code, stdout, stderr := runCLI(append(S{"--socket", errSrv.socketPath}, spArgs("eff-nores", "10", "--allow-overrun")...), "")
+		var errObj M
+		if code != ExitRPCError || stdout != "" || json.Unmarshal([]byte(stderr), &errObj) != nil {
+			t.Fatalf("spend err: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		if det, _ := errObj["details"].(M); errObj["code"] != "CONFLICT" || det["reason"] != "ACTIVE_RESERVATION_REQUIRED" {
+			t.Fatalf("errObj: %#v", errObj)
+		}
+		code, stdout, stderr = runCLI(S{"--socket", errSrv.socketPath, "budget", "status", "g1"}, "")
+		var stObj M
+		if code != ExitOK || stderr != "" || json.Unmarshal([]byte(stdout), &stObj) != nil {
+			t.Fatalf("status: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+		}
+		if b, _ := stObj["budget"].(M); b["goal_id"] != "g1" || b["limit_units"].(float64) != 150 || b["spent_units"].(float64) != 1094 || b["reserved_units"].(float64) != 0 || b["remaining_units"].(float64) != 0 || b["overrun_units"].(float64) != 944 || b["over_budget"] != true {
+			t.Fatalf("budget JSON: %#v", b)
+		}
+	})
+}

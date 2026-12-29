@@ -1,6 +1,6 @@
 # loopd
 
-[English](README.md) · **简体中文** · `v0.5.1` · `Node.js >= 24.19.0` · `Go >= 1.24.0` · `SQLite WAL (Schema v5, 15 表)` · `9 命名空间 / 45 RPC` · `0 运行时依赖` · `Apache-2.0`
+[English](README.md) · **简体中文** · `v0.5.2` · `Node.js >= 24.19.0` · `Go >= 1.24.0` · `SQLite WAL (Schema v5, 15 表)` · `9 命名空间 / 45 RPC` · `0 运行时依赖` · `Apache-2.0`
 
 **面向长程 AI 执行的可信交付裁决与故障恢复内核（Agent Delivery & Recovery Kernel）**：本地控制面守护进程、静态 Go UDS 命令行工具（`loopctl`）与故障加固型多工作器监督器（`loop-runner`）。
 
@@ -13,7 +13,7 @@
 - **单写者 SQLite WAL 组提交与诚实持久性边界** — 写操作经由单写者 Actor 批量提交（`64-op / 2 ms`，单操作 `SAVEPOINT` 隔离），并发读由 `4x query_only` 连接池承载（`12,291 ops/s`，`0 SQLITE_BUSY`）。默认 `--sync normal`（`PRAGMA synchronous=NORMAL`）保障进程崩溃/`SIGKILL` 可恢复；`--sync full`（`PRAGMA synchronous=FULL`）增加断电持久性。调用方提供 `effect_id`，服务端按 UTF-16 排序计算区域无关 SHA-256 `request_digest`（CI 禁止 `.localeCompare()`、`O_EXCL`、`flock`）。
 - **单调 fencing token 与统一原子回收** — 每次 `lease.acquire` 按资源键递增 `fencing_token`，拦截旧持有者（含同主体 ABA 复租）。过期租约覆盖与 `--sweep-interval-ms` 定时清扫共用同一事务回收逻辑：协作退出释放未用预留，`outcome_unknown` 执行保守扣账。
 - **可选候选交付屏障与真实主体绑定（`v0.5`）** — 普通探索任务零强制流程。启用候选交付后，系统在 `task.complete` / `verify.*` / `goal.transition(verifying -> completed)` 绑定 `{repo_id, base_sha, candidate_sha, artifact_digest, verifier_version}` 与 `integration_of`，确保 `V(B+A)=1` 且 `V(B+C)=1` 绝不能替代 `V(B+A+C)` 集成验收。`--auth-mode trusted_local`（默认）适用于同 UID 可信协作；`--auth-mode enforce` 要求 64 位十六进制 `--admin-token`，逐帧校验顶层 `auth_token`、绑定操作主体并强制 `GATE_FAILED/SELF_REVIEW_FORBIDDEN`。
-- **失败关闭的 Go Runner（`v0.5.1`）与冻结看板** — `loop-runner` 在独立 worktree 中运行并经 `ZERO_OID` CAS 写入私有引用 `refs/loopd/recovery/<K>`（不改写共享 `loopd-work/*` 分支）；保存失败时保留工作树且不上报 `completed`（`cleanup_allowed=false`）；流式生成 `<artifact-dir>/sha256/<D>/{manifest.json,diff.patch}`。内置评审器流式解包 Codex NDJSON 与 Claude JSON 信封，在完成端到端 SHA-256（Linux `O_NOFOLLOW`）与 `HEAD == SubjectSHA` 校验后，交由未改动的严格单对象 JSON `{"passed":bool}` 解析器裁决（要求进程退出码 `0`）。Linux 端通过 `PR_SET_CHILD_SUBREAPER` 进程组看门狗在单 PID `SIGKILL` 时清扫整棵子进程树（仅覆盖本机 PG/subreaper 边界；非 Linux 使用进程组强杀）。真实 Token 计量按 `U = ceil(T/1000)` 记账（`cmd` 走 `LOOPD_USAGE_FILE`，缺失/非法时走 `meter=reserve_fallback`，超额绝不静默截断）。`board.*` 保持可选且冻结。
+- **失败关闭的 Go Runner（`v0.5.2`）与冻结看板** — `loop-runner` 在独立 worktree 中运行并经 `ZERO_OID` CAS 写入私有引用 `refs/loopd/recovery/<K>`（不改写共享 `loopd-work/*` 分支）；保存失败时保留工作树且不上报 `completed`（`cleanup_allowed=false`）；流式生成 `<artifact-dir>/sha256/<D>/{manifest.json,diff.patch}`。内置评审器流式解包 Codex NDJSON 与 Claude JSON 信封，在完成端到端 SHA-256（Linux `O_NOFOLLOW`）与 `HEAD == SubjectSHA` 校验后，交由未改动的严格单对象 JSON `{"passed":bool}` 解析器裁决（要求进程退出码 `0`）。Linux 端通过 `PR_SET_CHILD_SUBREAPER` 进程组看门狗在单 PID `SIGKILL` 时清扫整棵子进程树（仅覆盖本机 PG/subreaper 边界；非 Linux 使用进程组强杀）。真实 Token 计量按 `U = ceil(T/1000)` 记账（`cmd` 走 `LOOPD_USAGE_FILE`，缺失/非法时走 `meter=reserve_fallback`，超额单调结算且绝不静默截断）。`board.*` 保持可选且冻结。
 
 **能力范围**：Node 24 守护进程 + 静态 Go `loopctl`/`loop-runner`、9 命名空间 / 45 RPC（[PROTOCOL.md](PROTOCOL.md)）、代理与独立 Oracle DST（`tests/dst/`）、0 Token 混沌测试（`tests/long_horizon/`）及 `scripts/experiment_ratchet.mjs`。
 **明确非目标**：不含 GUI/工作台、桌面应用、IM 机器人、厂商模型 SDK、Meta Model/Bellman 剪枝、KV-Cache 卸载引擎、远端共识、Python 桥接或未执行的纯形式化证明演示。
@@ -62,7 +62,7 @@ node --no-warnings scripts/experiment_ratchet.mjs --self-test
 | `task` | `add`, `get`, `list`, `claim`, `complete`, `fail`, `supersede`, `wait`, `requeue` | 无环 DAG、`candidate` 清单、退出 `claimed` 原子清理、历史作者 `last_owner` |
 | `lease` | `acquire`, `renew`, `release`, `sweep_expired` | 单调 `fencing_token`、统一过期回收、`CLAIM_ACTIVE` 保护 |
 | `turn` | `begin`, `record_event`, `settle`, `recover`, `ledger`, `watch` | `effect_id` + `request_digest` 幂等、`worktree_path`、`RunawayGuard`、`late_outcome` |
-| `budget` | `configure`, `admit`, `spend`, `void`, `release`, `status` | 并发 `reserved_units`、运行态回合准入校验、`outcome_unknown` 保守扣账 |
+| `budget` | `configure`, `admit`, `spend`, `void`, `release`, `status` | 并发预留、严格准入、超额单调结算、`outcome_unknown` 保守扣账 |
 | `verify` | `register_gate`, `record_result`, `decide_human`, `list_results`, `evaluate` | `spec.delivery` 任务/集成门禁、`rowid DESC` 最新判定、`SELF_REVIEW_FORBIDDEN` |
 | `board` | `register`, `post`, `read`, `watch`, `snapshot` | *（可选 / 冻结）* 状态面板总线、`if_channel_seq`、`visibility_filter`、`@mention` |
 | `auth` | `status`, `lease`, `revoke` | SHA-256 哈希租约、单调 `generation`、`--auth-mode enforce` 权限范围 |
