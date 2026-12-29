@@ -91,8 +91,8 @@ node --no-warnings scripts/experiment_ratchet.mjs --self-test
 | 版本 | 核心演进方向 |
 | --- | --- |
 | **`v0.5` / `v0.5.1`** | *（已交付）* **可信交付与恢复内核**：`--auth-mode enforce`、候选交付屏障（`V(B+A+C)`）、5 项内核 P1 修复、P0 工作树保全、私有 `refs/loopd/recovery/<K>`、流式 Codex/Claude 评审提取、Linux subreaper 进程组看门狗、真实 Token 计量、4 套独立 Oracle/负对照 DST |
-| **`v0.6`** | **18–72 小时多样本 A/B 与私有 Verifier 契约**：对比加固版 A+（Git+CI+SQL）的多仓 18–72 小时 A/B 验证、外部私有 Verifier 契约、有界增量 `context.project`、`SO_PEERCRED`/FD 传密、暂缓 P2 工程易用性 |
-| **`v0.7+`** | *（以 `v0.6` 真实 A/B 为前提）* `history-300` 规模压测、可选流式推送与远端 CAS 镜像；Meta Model、Bellman 剪枝、远端共识与 Go/Rust 重写继续暂缓 |
+| **`v0.6`** | **面向加固版 A+ 的集成交付实证验证**：外部四权分离集成参考路径与四态私有 Verifier（`verify.*`）、`--auth-token-fd`/`0600` 凭证卫生、多仓 18–72 小时配对实证与 Runner-vs-Daemon 消融（冻结 9/45 协议与 `8,750` LOC） |
+| **`v0.7+`** | *（不预定功能 / 证据门控）* 仅保留有实证收益的优化；`context.project`、`SSE`、远端 CAS、Meta Model/Bellman、联邦与重写继续暂缓或冻结 |
 | **`v1.0`** | 冻结 `PROTOCOL.md` v1 线缆协议、跨版本 SQLite Schema 迁移矩阵（`v1 → vN`）、黑盒 `loopd-conformance` 套件 |
 
 ## 文档与许可证
