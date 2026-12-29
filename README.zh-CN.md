@@ -2,7 +2,7 @@
 
 [English](README.md) · **简体中文** · `v0.5.1` · `Node.js >= 24.19.0` · `Go >= 1.24.0` · `SQLite WAL (Schema v5, 15 表)` · `9 命名空间 / 45 RPC` · `0 运行时依赖` · `Apache-2.0`
 
-**面向长程 AI 执行的可信交付裁决与故障恢复内核（Agent Delivery & Recovery Kernel）**：Unix 风格控制面守护进程、静态 Go UDS 命令行工具（`loopctl`）与故障加固型多工作器监督器（`loop-runner`）。
+**面向长程 AI 执行的可信交付裁决与故障恢复内核（Agent Delivery & Recovery Kernel）**：本地控制面守护进程、静态 Go UDS 命令行工具（`loopctl`）与故障加固型多工作器监督器（`loop-runner`）。
 
 ![loopd 系统架构](assets/loopd-architecture.svg)
 
