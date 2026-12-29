@@ -91,8 +91,8 @@ Full milestones, exit criteria, and deferred work: [ROADMAP.md](ROADMAP.md) · [
 | Release | Key Deliverables |
 | --- | --- |
 | **`v0.5` / `v0.5.1`** | *(Shipped)* **Agent Delivery & Recovery Kernel**: `--auth-mode enforce`, Candidate Delivery Barrier (`V(B+A+C)`), 5 kernel P1 fixes, P0 worktree retention, private `refs/loopd/recovery/<K>`, streaming Codex/Claude reviewer extraction, Linux subreaper PG watchdog, real token metering, 4 oracle/negative-control DST suites |
-| **`v0.6`** | **18–72h Multi-Sample A/B & Private Verifier Contract**: multi-repo 18–72h A/B vs. hardened A+ Git+CI+SQL, external private verifier contract, bounded `context.project`, `SO_PEERCRED`/FD credential handoff, deferred P2 runner/daemon ergonomics |
-| **`v0.7+`** | *(Gated on `v0.6` A/B)* `history-300` scaling stress, optional streaming/remote CAS mirror; Meta Model, Bellman pruning, remote consensus, and Go/Rust daemon rewrites remain deferred |
+| **`v0.6`** | **Verified Integrated Delivery vs. Hardened A+**: 4-authority external integration + 4-state Private Verifier (`verify.*`), `--auth-token-fd`/`0600` hygiene, multi-repo 18–72h paired A+ + Runner-vs-Daemon ablation (`9/45`, `8,750` LOC frozen) |
+| **`v0.7+`** | *(Unscheduled / evidence-gated)* Evidence-backed optimizations only; `context.project`, `SSE`, Remote CAS, Meta Model/Bellman, federation, and daemon rewrites remain frozen/deferred |
 | **`v1.0`** | Frozen `PROTOCOL.md` v1 wire contract, cross-version SQLite migration matrix (`v1 → vN`), black-box `loopd-conformance` suite |
 
 ## Documentation & License
